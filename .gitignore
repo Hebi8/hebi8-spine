@@ -1,0 +1,27 @@
+# Build outputs
+bin/
+h8s
+*.exe
+*.out
+coverage.out
+
+# Local runtime data, snapshots & databases
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+*.zst
+
+# Private local rollout notes, scratch & workspace state (never commit)
+.local/
+.lody/
+scratch/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
