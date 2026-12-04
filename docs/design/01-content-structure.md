@@ -22,18 +22,18 @@
    - `root.md` 由 `core_root_immutable_insert` / `core_root_immutable_update` / `core_root_immutable_delete` 三个触发器永久锁死不可二次插入、不可修改、不可删除，同时将指纹写入 `meta['root_sha256']`；
    - Go 打开 `spine.db` 写连接的 DSN 必须强制附带 `_pragma=recursive_triggers(1)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)`，且全库 Go 代码**严禁使用 `INSERT OR REPLACE`**（防止 SQLite 默认 `recursive_triggers=0` 下绕过 `BEFORE DELETE` 篡改不可变表）。
 4. **封口便签与主干支持不可逆原地脱敏，取代链执行权威等级门禁（对应 G2 / G3）**：
-   - `event_notes` 与 `trunk_nodes` 均设 `BEFORE DELETE` 禁删触发器与 `BEFORE UPDATE` 不可变触发器；日常状态下锁死全部正文与结构列，但消费遗忘事件将 `redacted` 从 `0` 置 `1` 时允许在同一 `UPDATE` 中把敏感文本原地覆写为 `'[redacted]'`（可选文本可置空）、清空 `authority_anchor = NULL` 与 `anchors_json = '[]'`，且 `old.redacted = 1 -> new.redacted = 0` 无条件拒绝，保证原生 `VACUUM INTO` 导出的快照零敏感残留且外键完整；
+   - `event_notes` 与 `trunk_nodes` 均设行级 `redacted = 1` 形态 `CHECK`（同时覆盖 `INSERT` 与 `UPDATE`，包含锁死 `retracted_reason = ''`）、`BEFORE DELETE` 禁删触发器与 `BEFORE UPDATE` 不可变触发器；日常状态下锁死全部正文与结构列，消费遗忘事件将 `redacted` 从 `0` 置 `1` 时在同一 `UPDATE` 中把敏感文本原地覆写为 `'[redacted]'`（可选文本可置空）、清空 `authority_anchor = NULL` 与 `anchors_json = '[]'`，且 `old.redacted = 1 -> new.redacted = 0` 无条件拒绝；
    - `supersedes_id` 权威门禁：**只有有效（`retracted = 0 AND redacted = 0`）且 `status_tag == 'decided'` 的新卡**，才能在默认开场与 `h8s recall` 中遮蔽其指向的旧 `decided` 卡（`proposed_unconfirmed` / `implemented_unverified` 严禁遮蔽现行定论）。
-5. **现行槽位规则按 `decided_at > 0` 单调防倒灌、同句重放幂等且可 `retract` 退役（对应 G2）**：
-   - `slot_rules` 以拍板消息真实时间 `decided_at` 为单调时钟，仅当 `excluded.decided_at > 0 AND excluded.decided_at >= slot_rules.decided_at` 时允许更新；仅当 `excluded.statement <> slot_rules.statement` 时才将旧 `statement` 移入 `previous_statement`，并刷新 `active = 1, category, scope_filter`；
+5. **现行槽位规则按 `decided_at > 0` 单调防倒灌、等时退役优先、同句重放幂等（对应 G2）**：
+   - `slot_rules` 以拍板消息真实时间 `decided_at` 为单调时钟，仅当 `excluded.decided_at > 0` 且满足单调条件（`excluded.decided_at > slot_rules.decided_at`，或同毫秒 `excluded.decided_at = slot_rules.decided_at AND slot_rules.active = 1`，保证同毫秒 `retract` 退役不被旧证据重放复活）时允许更新；仅当 `excluded.statement <> slot_rules.statement` 时才将旧 `statement` 移入 `previous_statement`，并刷新 `active = 1, domain, category, scope_filter`；
    - 通过 `retract` 作用于 `slot:<slot_key>` 可将对应槽位 `active` 置 `0` 并刷新 `decided_at` 与 `authority_anchor`，打通红线/封条退役通道。
-6. **全表 `work / life` 域硬隔离，主干统一无主语纪实句式按域向内折叠（对应 G1 / G2）**：
-   - `trunk_nodes`、`event_notes`、`threads`、`proposals`、`open_works` 五张业务表全部带有 `domain IN ('work', 'life')`（`event_notes_immutable` 与 `trunk_nodes_immutable` 均锁死 `domain` 列）；进入 `repo:*` 代码仓时，`h8s open`（含本地 `outbox` 叠加项）与默认 `h8s recall` 全表硬过滤 `domain = 'work'`，彻底杜绝个人生活隐私串味进代码仓与第三方模型；
+6. **开放式 `domain` 域划分与可见集硬隔离，主干统一无主语纪实句式按域向内折叠（对应 G1 / G2）**：
+   - `slot_rules`、`open_works`、`trunk_nodes`、`event_notes`、`threads`、`proposals` 六张业务表全部携带显式非空 `domain` 列（SQLite DDL 仅约束 `length(trim(domain)) > 0` 且不设盲目默认值，严禁在 DDL 硬编码固定二元枚举；合法域集合 `domains` 如初始 `["work", "life"]`、确定性路由 `domain_routes`、`default_domain` 与场域可见集 `scope_visibility` 统一由 `config.json` 与 Go 单写者校验，后续扩充私人工程、生活、兴趣等细分域时**零建表迁移成本**）；进入受限场域（如 `repo:*` 默认仅允许 `["work"]`）时，`h8s open`（含全局 `*` 规则与本地 `outbox` 叠加项）及默认 `h8s recall` 全表硬过滤可见 `domains`，彻底杜绝非本域内容串味；
    - `trunk_nodes` 移除 `voice` 列，统一采用无主语干练纪实句式，天然适配 `companion` 与 `craft`，按 `(day_local, domain)` 独立折叠 `L0 -> L1 -> L2`。
 7. **可调字数与条数配额统一收归 Go 单写者层，DDL 只守结构与宪法（对应 G2 / G4）**：
-   - SQLite DDL 不写死可调字符长度 `CHECK` 与 `threads/proposals` 容量上限触发器，所有字数上限（按 `utf8.RuneCountInString` 计）与活跃条数上限、冷却锁、红线 Token 预算由 Go 单写者校验层作为**唯一配额真相源**统一强制，边缘 `h8s record` 与 Hub `h8s compile` 共用同一份配额配置，未来调参零重建表迁移成本。
-8. **边缘快照纯派生可重算，`processed_ops` 终态对账消灭毒 `op`（对应 G3 / G5）**：
-   - 彻底移除 FTS5 虚表与外挂同义词回路；Hub 对原地脱敏后的 `spine.db` 直接执行原生 `VACUUM INTO`（`journal_mode=DELETE`）+ `fsync + quick_check + sha256` 导出只读快照；
+   - SQLite DDL 不写死可调字符长度 `CHECK`、域枚举 `CHECK` 与 `threads/proposals` 容量上限触发器，所有字数上限（按 `utf8.RuneCountInString` 计）与活跃条数上限、冷却锁、红线 Token 预算由 Go 单写者校验层作为**唯一配额真相源**统一强制，边缘 `h8s record` 与 Hub `h8s compile` 共用同一份配额配置，未来调参零重建表迁移成本。
+8. **边缘快照物理只含 10 张契约表，`processed_ops` 终态对账消灭毒 `op`（对应 G3 / G5）**：
+   - 彻底移除 FTS5 虚表与外挂同义词回路；Hub 对开启 `secure_delete = ON` 并完成原地脱敏的 `spine.db` 执行 `VACUUM INTO` 导出临时库，物理 `DROP` 4 张编译器内部表（`core_diffs`、`session_bindings`、`episodes`、`tombstones`）后再 `VACUUM + journal_mode=DELETE + fsync + quick_check` 生成严格只含 10 张契约表的快照（文件级 `sha256` 记入 `latest.meta.json`，消除自引用哈希悖论）；
    - `processed_ops` 同时记录 `status IN ('applied', 'rejected')` 与 `reason`，边缘端仅在安装新版 `snapshot.db` 并核对 `processed_ops` 终态后才加 `outbox.lock` 原子清理本地 `outbox.jsonl`，既消除同步空洞，也彻底消灭永久重传的“毒 `op`”。
 
 ---
@@ -45,7 +45,7 @@
 | 锚点类型 | 语法格式 | 示例 | 用途与直达方式 |
 |---|---|---|---|
 | **原片消息锚点（首选）** | `h8c://<node>/<session_key>#id<msg_id>`（可选带源修订号 `@r<rev>`） | `h8c://desk/claude-code:9cfd2ab1#id14`<br/>`h8c://desk/codex:3503b3@r53#id14` | 精确指向某次会话的 1-based `Message.ID`；直达：`h8c show <node>/<session_key> --around <msg_id> [--rev <rev>]` |
-| **MCP 实时会话锚点（待回绑）** | `h8c://<node>/<session_key>@t<unix_ms>` | `h8c://laptop-pro/antigravity:551e70@t1796382000000` | 会话进行中调用 MCP `h8s_record` 时生成（当轮 `#id<msg_id>` 尚未入 `h8c`）；本地开场叠标 `[待核]`，Hub 收到原片后 6 小时内回绑紧邻人类 `#id<msg_id>` |
+| **MCP 实时会话锚点（待回绑）** | `h8c://<node>/<session_key>@t<unix_ms>` | `h8c://laptop-pro/antigravity:551e70@t1796382000000` | 会话进行中调用 MCP `h8s_record` 时生成（当轮 `#id<msg_id>` 尚未入 `h8c`）；本地开场叠标 `[待核]`，自 Hub 入箱时刻起 6 小时内回绑人类 `#id<msg_id>` |
 | **CLI 人工操作锚点** | `cli://<node>@t<unix_ms>` | `cli://laptop-pro@t1796382000000` | 真人在终端直接执行 `h8s record` / `h8s core edit` 时生成，天然具备人类权威 |
 | **通用会话流锚点** | `jsonl://<locator>#L<line>` | `jsonl://local/2026-12-04-a1.jsonl#L42` | 兼容非 `h8c` 的自定义 JSONL 会话源（1-based 行号） |
 | **代码提交锚点** | `git://<repo_slug>@<commit_sha7..40>` | `git://acme/sync-bus@59398ea` | 佐证工程改动落地提交（**不可**单独充当 `decided` 的 `authority_anchor`） |
@@ -55,7 +55,7 @@
 Go 写入层通用格式与按协议分流强校验正则（全部采用 Go 标准库 RE2 语法，不匹配即拒收）：
 - 通用包络：`^[a-z][a-z0-9+.-]*://[^\s\[\],]+$`
 - `h8c://` 原片消息锚点：`^h8c://[^/\s]+/[^:\s]+:[^@#\s]+(@r[1-9][0-9]*)?#id[1-9][0-9]*$`（严格拒绝 `#id0` 与旧式 `@g<gen>`）
-- `h8c://` MCP 实时待回绑锚点（仅允许出现在 `outbox.jsonl`、`hub-overlay.jsonl` 及非权威交接 `open_works.anchor` 中；进入 `decided` 便签或 `slot_rules.authority_anchor` 前必须在 Hub 回绑为 `#id<msg_id>`）：`^h8c://[^/\s]+/[^:\s]+:[^@#\s]+@t[1-9][0-9]*$`
+- `h8c://` MCP 实时待回绑锚点（仅允许出现在 `outbox.jsonl`、`hub-overlay.jsonl` 及非权威即时交接 `open_works.anchor` 中；所有 MCP `rule | note | retract | proposal` 写入主库前必须在 Hub 回绑改写为 `#id<msg_id>`）：`^h8c://[^/\s]+/[^:\s]+:[^@#\s]+@t[1-9][0-9]*$`
 - `cli://` 终端人工锚点：`^cli://[^/@\s]+@t[1-9][0-9]*$`
 - `git://`：`^git://[^@\s]+@[0-9a-f]{7,40}$`
 - `note://`：`^note://n_[0-9]{8}_[a-z0-9]+$`
@@ -125,25 +125,25 @@ Go 写入层通用格式与按协议分流强校验正则（全部采用 Go 标�
 
 #### 第 2 块：槽位规则与进行中交接层（`Rules & Open Works` · `slot_rules` + `open_works` 表）
 解决 **G1 / G2 / G3**。全局基础行为守则留在各宿主 CLI 原生全局规则文件，不在 `h8s open` 重复注入。
-1. **`slot_rules` 表（活跃 `<= 80` 条）**：四类 `category`：`redline`（红线）、`intentional`（刻意保留例外封条）、`lexicon`（私人简称词典，`<简称>=<展开词1>|<展开词2>`）、`preference`（跨会话稳定偏好）。
-   - 主权威列命名为 **`authority_anchor`**；写入/回绑期瞬时核验人类原话，不落库存储 `human_quote` 列；
-   - `redline + intentional` 按「单次开场生效集（`scope_filter = '*'` + 目标 `scope`）」校验 `<= 250 tokens`，在 `h8s open` 享有最高优先级永不退让裁剪；
+1. **`slot_rules` 表（活跃 `<= 80` 条，含显式 `domain` 列）**：四类 `category`：`redline`（红线）、`intentional`（刻意保留例外封条）、`lexicon`（私人简称词典，`<简称>=<展开词1>|<展开词2>`）、`preference`（跨会话稳定偏好）。
+   - 携带显式非空 `domain` 列，受场域 `scope_visibility` 约束（例如 `domain = 'life'` 的全局 `*` 偏好在只允许 `work` 的 `repo:*` 代码仓自动隐身）；主权威列命名为 **`authority_anchor`**，写入/回绑期瞬时核验人类原话，不落库存储 `human_quote` 列；
+   - `redline + intentional` 按「单次开场生效集（可见 `domains` 下的 `scope_filter = '*'` + 目标 `scope`）」校验 `<= 250 tokens`，在 `h8s open` 享有最高优先级永不退让裁剪；
    - 支持经 `retract(target_id="slot:<slot_key>")` 置 `active = 0`（刷新 `decided_at` 与 `authority_anchor`）主动退役旧红线释放预算；后台 `extract_episode` 只允许更新已有 `redline / intentional` 槽位，禁止静默新建。
 2. **`open_works` 表（进行中交接与活跃主线）**：
    - 字段包含 `work_key, scope, domain, node_id, actor, summary, next_step, anchor, updated_at, status`；
-   - `domain IN ('work', 'life')` 参与代码仓隐私硬隔离；距 `updated_at` 超过 `72h` 在开场标 `[陈旧 >72h]` 并降权；超过 **`14 天`**由 Stage 0/1 确定性自动归档为 `status = 'done'`。
+   - 显式非空 `domain` 参与场域可见集硬隔离；距 `updated_at` 超过 `72h` 在开场标 `[陈旧 >72h]` 并降权；超过 **`14 天`**由 Stage 0/1 确定性自动归档为 `status = 'done'`。
 
 #### 第 3 块：折叠主干层（`Trunk` · `trunk_nodes` 表）
 解决 **G1 / G2**：
 - **统一无主语干练纪实句式（移除 `voice` 列）**：所有主干条目一律使用无主语客观纪实短句，天然兼容 `companion` 与 `craft` 视图，无切换选型时的历史口吻空窗。
-- **状态幂等、按 `(day_local, domain)` 分域日折**：Stage 1 按 DB 状态查找存在未被活跃 `L0` 覆盖的有效 `event_notes` 的 `(day_local, domain)`，按 `work` 与 `life` 分域独立调用 `fold_trunk` 生成 `1 ~ 3` 条 `L0`（`<= 140` 字），同事务把同日同域旧活跃 `L0` 置 `superseded_by = <new_id>`。
-- **三级向内折叠与不可逆原地脱敏**：近 10 天 `L0` 入开场；`> 14 天` 未钉住 `L0` 按自然周折 `L1`（`<= 260` 字）；`> 90 天` `L1` 按自然月折 `L2`（`<= 350` 字）；`L1/L2` 的 `anchors_json` 继承底层代表性叶子原片锚点；`pinned = 1` 上限 `<= 8` 条；支持不可逆原地脱敏（`0 -> 1` 覆写 `summary_text = '[redacted]'`、`anchors_json = '[]'`）。
+- **状态幂等、按 `(day_local, domain)` 分域日折**：Stage 1 按 DB 状态查找存在「未被任何未取代且未脱敏 `L0`（`level = 0 AND superseded_by IS NULL AND redacted = 0`）覆盖的有效 `event_notes`」或「已覆盖便签发生撤回需重折」的 `(day_local, domain)`，按各 `domain` 独立调用 `fold_trunk` 生成 `1 ~ 3` 条 `L0`（`<= 140` 字），同事务把同日同域旧 `L0` 置 `superseded_by = <new_id>`。
+- **三级向内折叠与不可逆原地脱敏**：近 10 天 `L0` 入开场；`> 14 天` 未钉住 `L0` 按自然周折 `L1`（`<= 260` 字，`L0` 置 `folded_into` 后仍保持对底层便签的已覆盖关系，绝不触发重复日折）；`> 90 天` `L1` 按自然月折 `L2`（`<= 350` 字）；`L1/L2` 的 `anchors_json` 继承底层代表性叶子原片锚点；`pinned = 1` 上限 `<= 8` 条；支持不可逆原地脱敏（`0 -> 1` 覆写 `summary_text = '[redacted]'`、`anchors_json = '[]'`，并将同周/月未受污染下层节点的 `folded_into` 置回 `NULL` 重折）。
 
 #### 第 4 块：封口事件便签层（`Notes` · `event_notes` 表）
 解决 **G2 / G3**，零 FTS5 虚表：
-- **五要素 + 域隔离 + 五态标签**：`decision / tech_why / human_quote / premise / pain_summary` + `domain IN ('work', 'life')` + `status_tag IN ('decided', 'implemented_unverified', 'proposed_unconfirmed', 'abandoned_dead_end', 'paused_by_context')`；
+- **五要素 + 开放式域隔离 + 五态标签**：`decision / tech_why / human_quote / premise / pain_summary` + 显式非空 `domain`（由 `config.json` `domains` 校验）+ `status_tag IN ('decided', 'implemented_unverified', 'proposed_unconfirmed', 'abandoned_dead_end', 'paused_by_context')`；
 - **单卡确认硬锁与取代链权威门禁**：`decided` 必绑人类 `authority_anchor`（`redacted = 1` 时豁免）；仅有效（`retracted=0 & redacted=0`）且 `status_tag == 'decided'` 的新卡可通过 `supersedes_id` 在默认视图中遮蔽旧 `decided` 卡；
-- **原地脱敏与纯只读高召回检索**：`event_notes_immutable` 锁死 `domain` 与全部结构骨架列，同时允许 `redacted: 0 -> 1` 不可逆原地擦除敏感文本与锚点；`h8s recall` 用 `slot_rules(lexicon)` 展开后直接参数化多词大小写不敏感 `LIKE / instr` 全扫（数千条 `~1ms`，100% 命中 1/2/多字中文与特殊符号）。
+- **原地脱敏与纯只读高召回检索**：`event_notes_immutable` 与行级 `CHECK` 锁死 `domain` 与全部结构骨架列，同时允许 `redacted: 0 -> 1` 不可逆原地擦除敏感文本、锚点与 `retracted_reason`；`h8s recall` 用可见域下的 `slot_rules(lexicon)` 展开后直接参数化多词大小写不敏感 `LIKE / instr` 全扫（数千条 `~1ms`，100% 命中 1/2/多字中文与特殊符号）。
 
 #### 第 5 块：直觉印记层（`Marks` · `marks` 表）
 解决 **G1 / G4**：
@@ -153,8 +153,8 @@ Go 写入层通用格式与按协议分流强校验正则（全部采用 Go 标�
 
 #### 第 6 块：碰撞驱动自迭代层（`Threads & Proposals` · `threads` + `proposals` 表）
 解决 **G4**（仅 `enable_self_iteration = true` 时激活，零空闲空醒）：
-- **`threads`（活跃 `open <= 5` 条，含 `domain IN ('work', 'life')`）**：强制 `curiosity`、`expectation`、非空 `falsify_if`；超过 **`30 天`**无新证据自动由 Stage 0/1 置 `dormant`。
-- **`proposals`（活跃 `pending <= 2` 条，含 `domain IN ('work', 'life')`）**：
+- **`threads`（活跃 `open <= 5` 条，含显式非空 `domain`）**：强制 `curiosity`、`expectation`、非空 `falsify_if`；超过 **`30 天`**无新证据自动由 Stage 0/1 置 `dormant`。
+- **`proposals`（活跃 `pending <= 2` 条，含显式非空 `domain`）**：
   - 区分 **`kind`**（变更动作：`rule_add | rule_update | rule_retire | manual_tune`）与 **`reason`**（触发实证：`premise_falsified | stable_pattern | self_friction`）；
   - 超过 **`14 天`**未批复自动置 `expired`；被人类驳回的同 `target_key` 提案进入 **`7 天`冷却期**；
   - `payload_json` 结构约定如下：
@@ -168,7 +168,9 @@ Go 写入层通用格式与按协议分流强校验正则（全部采用 Go 标�
 
 ---
 
-## 四、标准目录布局（遵循 XDG 规范）
+## 四、标准目录布局（跨平台统一遵循字面量 XDG 规范）
+
+> **跨平台路径约定**：`h8s` 在 Linux 与 macOS 上统一采用字面量 XDG 路径（优先读取 `$H8S_{CONFIG,DATA,CACHE}_DIR`，其次 `$XDG_{CONFIG,DATA,CACHE}_HOME/hebi8-spine`，否则回退 `~/.config/hebi8-spine`、`~/.local/share/hebi8-spine`、`~/.cache/hebi8-spine`，不把自身目录塞入含空格的 `~/Library/Application Support`）；而在定位外部上游 `h8c` 目录时，优先读 `$HEBI8XC_DIR`，否则调用 `filepath.Join(os.UserConfigDir(), "hebi8xc")`（再回退 `~/.config/hebi8xc`），精准兼容 Linux `~/.config/hebi8xc` 与 macOS `~/Library/Application Support/hebi8xc`。
 
 ```text
 ~/.config/hebi8-spine/                 # $H8S_CONFIG_DIR
@@ -220,6 +222,7 @@ Go 写入层通用格式与按协议分流强校验正则（全部采用 Go 标�
 ```sql
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+PRAGMA secure_delete = ON;
 PRAGMA foreign_keys = ON;
 PRAGMA recursive_triggers = ON;
 
@@ -259,9 +262,10 @@ BEGIN
   SELECT RAISE(ABORT, 'core root.md cannot be deleted');
 END;
 
--- 2. 跨场域槽位规则、刻意保留封条与私人词典表（authority_anchor + decided_at 单调防倒灌 + retract 退役）
+-- 2. 跨场域槽位规则、刻意保留封条与私人词典表（显式 domain + authority_anchor + decided_at 单调防倒灌 + retract 退役）
 CREATE TABLE IF NOT EXISTS slot_rules (
   slot_key           TEXT PRIMARY KEY,
+  domain             TEXT NOT NULL CHECK (length(trim(domain)) > 0),
   category           TEXT NOT NULL CHECK (category IN ('redline', 'intentional', 'lexicon', 'preference')),
   scope_filter       TEXT NOT NULL DEFAULT '*',
   statement          TEXT NOT NULL,
@@ -271,14 +275,14 @@ CREATE TABLE IF NOT EXISTS slot_rules (
   decided_at         INTEGER NOT NULL CHECK (decided_at >= 0),
   active             INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1))
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS idx_slot_rules_active ON slot_rules(active, scope_filter, category)
+CREATE INDEX IF NOT EXISTS idx_slot_rules_active ON slot_rules(active, domain, scope_filter, category)
   WHERE active = 1;
 
--- 3. 进行中交接与活跃主线槽位表（含 work/life 域硬隔离；>72h 降权，>14d 自动归档 done）
+-- 3. 进行中交接与活跃主线槽位表（开放式非空 domain 硬隔离；>72h 降权，>14d 自动归档 done）
 CREATE TABLE IF NOT EXISTS open_works (
   work_key   TEXT PRIMARY KEY,
   scope      TEXT NOT NULL,
-  domain     TEXT NOT NULL DEFAULT 'work' CHECK (domain IN ('work', 'life')),
+  domain     TEXT NOT NULL CHECK (length(trim(domain)) > 0),
   node_id    TEXT NOT NULL,
   actor      TEXT NOT NULL,
   summary    TEXT NOT NULL,
@@ -295,7 +299,7 @@ CREATE TABLE IF NOT EXISTS trunk_nodes (
   id               TEXT PRIMARY KEY,
   level            INTEGER NOT NULL CHECK (level IN (0, 1, 2)),
   kind             TEXT NOT NULL CHECK (kind IN ('entry', 'fold', 'correction')),
-  domain           TEXT NOT NULL CHECK (domain IN ('work', 'life')),
+  domain           TEXT NOT NULL CHECK (length(trim(domain)) > 0),
   day_local        TEXT NOT NULL,
   occurred_at      INTEGER NOT NULL,
   covers_from      TEXT NOT NULL,
@@ -311,7 +315,8 @@ CREATE TABLE IF NOT EXISTS trunk_nodes (
   superseded_by    TEXT DEFAULT NULL,
   redacted         INTEGER NOT NULL DEFAULT 0 CHECK (redacted IN (0, 1)),
   author_model     TEXT NOT NULL,
-  created_at       INTEGER NOT NULL
+  created_at       INTEGER NOT NULL,
+  CHECK (redacted = 0 OR (summary_text = '[redacted]' AND anchors_json = '[]'))
 );
 CREATE INDEX IF NOT EXISTS idx_trunk_active ON trunk_nodes(level, domain, day_local DESC, occurred_at DESC)
   WHERE folded_into IS NULL AND superseded_by IS NULL AND redacted = 0;
@@ -358,14 +363,14 @@ BEGIN
   END;
 END;
 
--- 5. 封口事件便签表（五要素 + work/life 域隔离 + 五态标签 + 单卡权威硬锁 + 取代链 + 不可逆原地脱敏）
+-- 5. 封口事件便签表（五要素 + 开放式非空 domain 隔离 + 五态标签 + 单卡权威硬锁 + 取代链 + 不可逆原地脱敏）
 CREATE TABLE IF NOT EXISTS event_notes (
   id               TEXT PRIMARY KEY,
   occurred_at      INTEGER NOT NULL,
   day_local        TEXT NOT NULL,
   sealed_at        INTEGER NOT NULL,
   scope            TEXT NOT NULL,
-  domain           TEXT NOT NULL DEFAULT 'work' CHECK (domain IN ('work', 'life')),
+  domain           TEXT NOT NULL CHECK (length(trim(domain)) > 0),
   kind             TEXT NOT NULL CHECK (kind IN ('decision', 'pitfall', 'exploration', 'milestone')),
   status_tag       TEXT NOT NULL CHECK (status_tag IN (
     'decided',
@@ -394,7 +399,20 @@ CREATE TABLE IF NOT EXISTS event_notes (
   retracted_reason TEXT NOT NULL DEFAULT '',
   redacted         INTEGER NOT NULL DEFAULT 0 CHECK (redacted IN (0, 1)),
   CHECK (redacted = 1 OR status_tag <> 'decided' OR (authority_anchor IS NOT NULL AND length(authority_anchor) > 0)),
-  CHECK (supersedes_id IS NULL OR supersedes_id <> id)
+  CHECK (supersedes_id IS NULL OR supersedes_id <> id),
+  CHECK (
+    redacted = 0 OR (
+      title = '[redacted]'
+      AND decision = '[redacted]'
+      AND tech_why IN ('[redacted]', '')
+      AND human_quote IN ('[redacted]', '')
+      AND premise IN ('[redacted]', '')
+      AND pain_summary IN ('[redacted]', '')
+      AND anchors_json = '[]'
+      AND authority_anchor IS NULL
+      AND retracted_reason = ''
+    )
+  )
 );
 CREATE INDEX IF NOT EXISTS idx_notes_scope_time ON event_notes(scope, domain, occurred_at DESC)
   WHERE retracted = 0 AND redacted = 0;
@@ -447,8 +465,9 @@ BEGIN
       OR new.pain_summary NOT IN ('[redacted]', '')
       OR new.anchors_json <> '[]'
       OR new.authority_anchor IS NOT NULL
+      OR new.retracted_reason <> ''
     ) THEN
-      RAISE(ABORT, 'redacting event_notes must overwrite sensitive text to [redacted]/empty and clear authority_anchor and anchors_json')
+      RAISE(ABORT, 'redacting event_notes must overwrite sensitive text to [redacted]/empty and clear authority_anchor, anchors_json, and retracted_reason')
     WHEN old.redacted = 1 AND new.redacted = 1 AND (
       old.title IS NOT new.title
       OR old.decision IS NOT new.decision
@@ -476,10 +495,10 @@ CREATE TABLE IF NOT EXISTS marks (
   anchors_json     TEXT NOT NULL CHECK (json_valid(anchors_json) AND json_array_length(anchors_json) >= 1)
 ) WITHOUT ROWID;
 
--- 7. 可证伪认知挂念表（含 work/life 域硬隔离；活跃上限 <= 5 由 Go 写入层校验；>30d 无新证据自动 dormant）
+-- 7. 可证伪认知挂念表（开放式非空 domain 硬隔离；活跃上限 <= 5 由 Go 写入层校验；>30d 无新证据自动 dormant）
 CREATE TABLE IF NOT EXISTS threads (
   id              TEXT PRIMARY KEY,
-  domain          TEXT NOT NULL DEFAULT 'work' CHECK (domain IN ('work', 'life')),
+  domain          TEXT NOT NULL CHECK (length(trim(domain)) > 0),
   status          TEXT NOT NULL CHECK (status IN ('open', 'confirmed', 'falsified', 'dormant')),
   curiosity       TEXT NOT NULL,
   expectation     TEXT NOT NULL,
@@ -493,10 +512,10 @@ CREATE TABLE IF NOT EXISTS threads (
 );
 CREATE INDEX IF NOT EXISTS idx_threads_status ON threads(status, domain, heat DESC, updated_at DESC);
 
--- 8. 碰撞驱动规则与结构自迭代提案表（含 work/life 域硬隔离；活跃上限 <= 2 由 Go 写入层校验；>14d 自动 expired）
+-- 8. 碰撞驱动规则与结构自迭代提案表（开放式非空 domain 硬隔离；活跃上限 <= 2 由 Go 写入层校验；>14d 自动 expired）
 CREATE TABLE IF NOT EXISTS proposals (
   id                TEXT PRIMARY KEY,
-  domain            TEXT NOT NULL DEFAULT 'work' CHECK (domain IN ('work', 'life')),
+  domain            TEXT NOT NULL CHECK (length(trim(domain)) > 0),
   kind              TEXT NOT NULL CHECK (kind IN ('rule_add', 'rule_update', 'rule_retire', 'manual_tune')),
   reason            TEXT NOT NULL CHECK (reason IN ('premise_falsified', 'stable_pattern', 'self_friction')),
   target_key        TEXT NOT NULL DEFAULT '',
@@ -540,13 +559,15 @@ CREATE TABLE IF NOT EXISTS core_diffs (
 );
 CREATE INDEX IF NOT EXISTS idx_core_diffs_target_time ON core_diffs(target_file, created_at DESC);
 
--- 11. 会话启动绑定表（由 h8s hook 从 stdin JSON 写入 outbox.jsonl 后汇聚；主键 (node_id, session_key)）
+-- 11. 会话启动绑定表（由 h8s hook 从 stdin JSON 写入 outbox.jsonl 后汇聚；node_id 取稳定 hex ID，主键 (node_id, session_key)）
 CREATE TABLE IF NOT EXISTS session_bindings (
   node_id         TEXT NOT NULL,
+  node_name       TEXT NOT NULL DEFAULT '',
   session_key     TEXT NOT NULL,
   host            TEXT NOT NULL,
   host_session_id TEXT NOT NULL DEFAULT '',
   scope           TEXT NOT NULL,
+  domain          TEXT NOT NULL CHECK (length(trim(domain)) > 0),
   parent_ref      TEXT NOT NULL DEFAULT '',
   persona_mode    TEXT NOT NULL CHECK (persona_mode IN ('interactive', 'worker', 'off')),
   bound_at        INTEGER NOT NULL,
@@ -556,7 +577,7 @@ CREATE INDEX IF NOT EXISTS idx_session_bindings_scope ON session_bindings(scope,
 CREATE INDEX IF NOT EXISTS idx_session_bindings_host_sid ON session_bindings(host_session_id)
   WHERE host_session_id <> '';
 
--- 12. 按会话工作单元水位与编译状态表（主键基于 seq 递增，彻底免疫 h8c content.gen 换代与 Wake 重建 rowid 偏移；last_msg_id 供 control.sock after= 增量翻页）
+-- 12. 按会话工作单元水位与编译状态表（主键基于实际首 seq，prefix_hash 防等长重写；last_msg_id 供 control.sock after= 增量翻页）
 CREATE TABLE IF NOT EXISTS episodes (
   source_id          TEXT NOT NULL,
   node_id            TEXT NOT NULL,
@@ -567,8 +588,10 @@ CREATE TABLE IF NOT EXISTS episodes (
   last_msg_id        INTEGER NOT NULL CHECK (last_msg_id >= first_msg_id),
   last_msg_time      INTEGER NOT NULL DEFAULT 0 CHECK (last_msg_time >= 0),
   content_rev        INTEGER NOT NULL DEFAULT 0 CHECK (content_rev >= 0),
+  prefix_hash        TEXT NOT NULL DEFAULT '',
   scope              TEXT NOT NULL,
-  mode               TEXT NOT NULL CHECK (mode IN ('interactive', 'worker', 'scheduled', 'automated')),
+  domain             TEXT NOT NULL CHECK (length(trim(domain)) > 0),
+  mode               TEXT NOT NULL CHECK (mode IN ('interactive', 'worker', 'scheduled', 'automated', 'off')),
   status             TEXT NOT NULL CHECK (status IN ('compiled', 'skipped_quiet', 'retry_pending', 'quarantined')),
   retry_count        INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
   tool_calls         INTEGER NOT NULL DEFAULT 0 CHECK (tool_calls >= 0),

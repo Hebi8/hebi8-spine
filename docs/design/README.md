@@ -29,11 +29,11 @@
 
 `spine` 的全部数据结构与机制严格由以下 **5 条目标**正向推导，不设任何无对应目标的装饰性部件：
 
-### G1 · 跨躯壳、跨设备的连续同一性，同时按场域与域属性精准折射、不串味
-- **目标**：使用者在任意设备、任意 CLI 或工作台打开会话，面对的都是共享同一条近期经历、协作默契与未完交接的同一个连贯主体（或在 `craft` 投影视图下，面对同一份零人格的纯粹工程基线）；切入具体代码仓（`repo:*`）时全表硬过滤 `domain = 'work'`、彻底隔离个人生活隐私；派出纯执行子会话（`worker`）时自动蜕掉主体叙事、只留不可退让红线与踩坑直觉，收工后再把子会话的痛觉回传主干。
+### G1 · 跨躯壳、跨设备的连续同一性，同时按场域与开放式域属性精准折射、不串味
+- **目标**：使用者在任意设备、任意 CLI 或工作台打开会话，面对的都是共享同一条近期经历、协作默契与未完交接的同一个连贯主体（或在 `craft` 投影视图下，面对同一份零人格的纯粹工程基线）；按配置的可扩展域集合（`domains`，初始默认 `["work", "life"]`，无需改表即可平滑扩充 `personal-dev`、`hobby`、`lore` 等细分域）与场域可见集（如 `repo:*` 默认仅暴露 `["work"]`）全表硬隔离，彻底防止个人生活或无关域内容串味进代码仓与第三方模型；派出纯执行子会话（`worker`）时自动蜕掉主体叙事、只留不可退让红线与踩坑直觉，收工后再把子会话的痛觉回传主干。
 - **导出的结构**：
-  1. `SessionStart` 从宿主 Hook **stdin JSON** 一次性算出权威 `{node_id, session_key, host, host_session_id, scope, parent_ref, persona_mode}` 并写入 `session_bindings`（正确处理 Git worktree 相对 `commondir`、`path_rules` monorepo 子路径与看板 `board:<name>`；外层工作台派出的交互主线程保持 `persona_mode = 'interactive'`，不被误降为 `worker`）；
-  2. 主体优先的三段式开场拼装（段 ① 主体自身 → 段 ② 系统规则与当前场域 Lens → 段 ③ 待确认提案与当下坐标），按 `persona_mode` 无损裁剪、全表（`trunk_nodes`、`event_notes`、`threads`、`proposals`、`open_works` 及本地 `outbox` 叠加项）按 `domain` 硬隔离代码仓；
+  1. `SessionStart` 从宿主 Hook **stdin JSON** 一次性算出权威 `{node_id, node_name, session_key, host, host_session_id, scope, domain, parent_ref, persona_mode}` 并写入 `session_bindings`（正确处理 Git worktree 相对 `commondir`、`path_rules` monorepo 子路径、`domain_routes` 确定性域路由与看板 `board:<name>`；外层工作台派出的交互主线程保持 `persona_mode = 'interactive'`，不被误降为 `worker`；`persona_mode = 'off'` 静默不输出开场但仍登记 `off` 绑定供编译器跳过）；
+  2. 主体优先的三段式开场拼装（段 ① 主体自身 → 段 ② 系统规则与当前场域 Lens → 段 ③ 待确认提案与当下坐标），按 `persona_mode` 无损裁剪、全表（`slot_rules`、`trunk_nodes`、`event_notes`、`threads`、`proposals`、`open_works` 及本地 `outbox` 叠加项）按当前 `scope` 的可见 `domains` 硬过滤；
   3. 轻量 `open_works` 进行中交接槽位，填平 45 分钟静置窗口期的跨机失忆空白（`>72h` 降权、`>14d` 自动归档 `done`）。
 
 ### G2 · 长期逆熵不腐化，且开场上下文体积恒定
@@ -58,7 +58,7 @@
 ### G5 · 本地毫秒级离线可用，零守护进程同步，对厂商与人格保持通用中立
 - **目标**：会话启动热路径在断网与休眠唤醒下 `< 20ms` 返回、0 网络阻塞；边缘机无需维护本地编译环境与长驻服务端；作为 Apache-2.0 通用结构层，不绑任何厂商 SDK，不硬编码个人角色名或私有规则。
 - **导出的结构**：
-  1. **单写者 `spine.db` + 只读不可变 `snapshot.db` + 对账式 `outbox.jsonl`**：中心端经原地脱敏后以原生 `VACUUM INTO`（`journal_mode=DELETE`）+ `fsync + quick_check + sha256` 导出 `< 1 MiB` 压缩快照；边缘端默认主推免端口免额外密钥的 **`ssh <hub> h8s stdio-sync`**（并支持 Hub 对单向隔离边缘节点主动推送的对称流模式 **`h8s sync --push-edge <ssh_host>`**）；边缘端加 `sync.lock`、用 `os.CreateTemp` 写随机临时文件、校验 `epoch/rev` 单调性与 `sha256 / quick_check` 后原子替换 `snapshot.db`（`mode=ro&immutable=1`），核对新快照 `processed_ops`（无论 `applied` 还是 `rejected` 均终态落账，消灭毒 `op`）后加 `outbox.lock` 原子清理本地 `outbox.jsonl`。常驻 `h8s mcp` 与 `pkg/spine` 遵循 `outbox -> Stat(dev,ino) -> snapshot.db` 无锁线性一致读序。
+  1. **单写者 `spine.db` + 物理 10 表只读 `snapshot.db` + 基础设施无关的同步传输**：中心端经原地脱敏后通过 `VACUUM INTO` 导出临时库并物理 `DROP` 4 张编译器内部表（严格只下发 10 张快照契约表），再经 `VACUUM + journal_mode=DELETE + fsync + quick_check` 生成 `< 1 MiB` 压缩快照（`sha256` 记入 `latest.meta.json`）；边缘同步支持可插拔传输 `sync.transport ∈ {"http", "ssh", "none"}`（既可直连 `h8s serve-sync` HTTP 端点，也可走免端口 `ssh <hub> <remote_cmd>` `stdio-sync` 或由 Hub 主动发起 `h8s sync --push-edge` 调边缘 `stdio-sync --edge`，设为 `"none"` 时绝不发起任何出站同步，与底层网络拓扑彻底解耦）；边缘端加 `sync.lock`、用 `os.CreateTemp` 写随机临时文件、校验 `epoch/rev` 单调性与 `sha256 / quick_check` 后原子替换 `snapshot.db`（`mode=ro&immutable=1`），核对新快照 `processed_ops` 终态后加 `outbox.lock` 原子清理本地 `outbox.jsonl`。常驻 `h8s mcp` 与 `pkg/spine` 遵循 `outbox -> Stat(dev,ino) -> snapshot.db` 无锁线性一致读序。
   2. **极薄 2 驱动 `llm.Generator` 与 2 工具 MCP**：热路径 0 LLM；冷路径默认单模型配置块，内置 `exec`（固定注入 `H8S_MODE=off` + 编译器哨兵防自编译死循环）与 `openai_compat` 两个纯标准库零依赖驱动；`h8s mcp` 收敛为只读 `h8s_recall` 与 5 动作显式记录 `h8s_record`（`rule | note | handoff | retract | proposal`）。
 
 ---
@@ -115,7 +115,7 @@ flowchart TB
 | **定位与场景** | 跨设备 CLI、工作台与不同底层模型面对**同一个连贯主体**：有起点、有双轴心核、有连续主干、有碰撞驱动的三环自迭代；子会话自动退回纯工程态 | 同一底层承诺与经历账本上的**纯工程零人格投影视图**：只要跨机防踩坑、查历史拍板、守红线与接续工作，完全不渲染人格心核与挂念 | 按需单独开关 4 个正交能力 |
 | **`core_files['root.md']`（起点）** | 可手写起点话、填可选名字或选内置中性模板，初始化后由 DB 3 个触发器永久锁死不可改 | 可留空（为空时开场不渲染 `[起点]` 小节），或填一句工程基线 | 自由输入或 `--root-file` |
 | **`persona_core`（双轴心核）** | `true`（启用 `self.md` + `counterpart.md` 限容代谢） | `false`（不维护、不渲染心核） | `true \| false` |
-| **`enable_trunk`（折叠主干）** | `true`（开场渲染为 `[近期主干 · trunk]`，按 `work/life` 隔离） | `true`（开场渲染为 `[近期全局工程折线 · trunk]`，无口吻空窗） | `true \| false` |
+| **`enable_trunk`（折叠主干）** | `true`（开场渲染为 `[近期主干 · trunk]`，按可见 `domains` 过滤） | `true`（开场渲染为 `[近期全局工程折线 · trunk]`，无口吻空窗） | `true \| false` |
 | **`enable_marks`（直觉印记）** | `true`（跨项目机制暗礁预警与交互摩擦计数） | `true`（跨项目工程报错/暗礁直觉预警） | `true \| false` |
 | **`enable_self_iteration`（Stage 2 三环自迭代）** | `true`（碰撞达阈值时驱动 `threads`、`core_files`、`proposals` 闭环；空闲 0 Token） | `false`（仅跑 Stage 0 落账与 Stage 1 提取、日折、`marks` 沉淀） | `true \| false` |
 | **主会话开场典型体积** | `~1,500 ~ 2,000 tokens` | `~950 ~ 1,350 tokens` | 按预算上限整条退让裁剪 |
@@ -131,13 +131,10 @@ flowchart TB
 1. **`local` 单机模式（零网络、零常驻进程）**
    - 适合只有一台主力机的个人开发者。
    - 本机定时（systemd timer / launchd）或手动运行三段式 `h8s compile`，消费本机 `outbox.jsonl` 与会话源，串行更新 `spine.db`，经 `VACUUM INTO`（`journal_mode=DELETE`）+ `fsync + quick_check + sha256` 校验后原子刷新 `~/.cache/hebi8-spine/snapshot.db`。
-2. **`hub-edge` 云边多机模式（中心单写者 + 零守护进程同步 + 边缘离线全功能）**
+2. **`hub-edge` 云边多机模式（中心单写者 + 传输中立同步 + 边缘离线全功能）**
    - 适合有一台常在线中心节点（Hub）与多台随身工作机/远端节点的多设备场景。
-   - **中心端（Hub）**：单点串行加锁运行三段式 `h8s compile`（Stage 0 在收到新 `inbox/` 文件后 `<= 60s` 快速落账并出快照；Stage 1/2 定时提取日折与碰撞自迭代），彻底杜绝多机 SQLite 锁竞争与写冲突；默认主推免端口、免额外密钥的 **`ssh <hub> h8s stdio-sync`** 复用既有 SSH / 内网信任通道（Hub `stdio-sync` 只原子写 `inbox/<op_id>.json`，绝不争抢 `compile.lock`；亦可选配 `h8s serve-sync` HTTP 扩展）。
-   - **边缘端（Edge）与单向隔离节点**：
-     - 内网/随身边缘机后台静默执行 `h8s sync --quiet`（通过 SSH `stdio-sync` 上传 `outbox.jsonl` 并按 `epoch / rev / sha256` 条件拉取 `< 1 MiB` 压缩快照），校验完整性后经 `os.CreateTemp` + `os.Rename` 原子替换本地 `snapshot.db`（`mode=ro&immutable=1`），核对新快照内 `processed_ops` 后才加 `outbox.lock` 原子清理对应 `outbox` 条目；
-     - 面向不允许反向拨入内网/中枢的独立公网边缘节点，Hub 侧支持对称流模式 **`h8s sync --push-edge <ssh_host>`**，由 Hub 单向主动通过 SSH 拉取边缘 `outbox.jsonl` 并推送最新快照与对账触发。
-     - **`h8s open` / `h8s hook` / `h8s recall` 严禁发起任何网络请求**，断网飞行模式下切仓照样 `< 20ms` 毫秒级折射 Lens 与检索历史。
+   - **中心端（Hub）**：单点串行加锁运行三段式 `h8s compile`（Stage 0 在收到新 `inbox/` 或本机 `outbox.jsonl` 后 `<= 60s` 快速落账并出 10 表快照，Stage 1 在单元间隙穿插消费 `inbox/` 防长编译阻塞；Stage 1/2 定时提取日折与碰撞自迭代，并同步刷新 Hub 本机 `snapshot.db` 与清理本机 `outbox.jsonl`）；同时提供 `h8s stdio-sync`（不争抢 `compile.lock`，仅原子写 `inbox/<op_id>.json`）与可选轻量 HTTP `h8s serve-sync`。
+   - **边缘端（Edge）**：同步与底层网络拓扑解耦，按 `config.json` 的 `sync.transport` 选择 `http`（请求 `h8s serve-sync`）、`ssh`（调用 `stdio-sync`）或 `none`（纯本地/被动边缘，绝不发起出站同步，可由 Hub 侧通过 `h8s sync --push-edge` 调用边缘 `h8s stdio-sync --edge` 完成对称同步）。无论哪种传输，边缘端均经 `os.CreateTemp` + 完整校验原子替换本地 `snapshot.db`（`mode=ro&immutable=1`），核对新快照 `processed_ops` 后才加 `outbox.lock` 原子清理对应 `outbox` 条目；**`h8s open` / `h8s hook` / `h8s recall` 严禁发起任何网络请求**，断网飞行模式下切仓照样 `< 20ms` 毫秒级折射 Lens 与检索历史。
 
 ---
 
@@ -147,4 +144,4 @@ flowchart TB
 |---|---|
 | **[01-content-structure.md](01-content-structure.md)** | **核心内容结构与存储规格（设计 v2 / SQLite `schema_version = 1`）**：8 条定死的不变式、对齐 `h8c` 的锚点语法（含 `cli://` 与 MCP `@t<unix_ms>`）、6 块内容结构（心核 / 槽位规则与进行中交接 / 折叠主干 / 封口便签 / 直觉印记 / 碰撞自迭代）、Go 单写者唯一配额真相源与确定性 Token 估算器、分层反腐化与词边界凭据正则、XDG 目录树、两平面表划分、强制 `recursive_triggers(1)` DSN 纪律、以及完整 `spine.db` SQLite DDL（14 张标准表、0 张虚表、7 个宪法触发器） |
 | **[02-lifecycle-and-llm.md](02-lifecycle-and-llm.md)** | **编译生命周期与碰撞自迭代规格**：`h8c` `control.sock`（加只读 `sessions.db` 墓碑扫描）`source.Reader` 与基于 `seq` 的 `episodes` 水位（`after=last_msg_id` 翻页 + `seq` 自愈回退）、全轮次信封剥离（头尾固定边界 + 尾注整段截除 + 编译器防自激哨兵）、单便签级人类 `authority_anchor` 硬锁（含极短拍板双锚点与 MCP 6h 延迟回绑）、双通道门控与跨窗口补读上下文、状态幂等分域 `fold_trunk`、原地脱敏与派生级联、`slot_rules` `decided_at > 0` 幂等 Upsert、三段式 `h8s compile`（Stage 0/1/2）与动态表自动收口、以及 2 驱动单模型 `llm.Generator` |
-| **[03-opening-and-interfaces.md](03-opening-and-interfaces.md)** | **开场拼装、同步对账与外部接口规格**：主体优先的三段式开场拼装、不可退让红线预算与全表 `work/life` 硬隔离、stdin JSON `SessionStart` 绑定与 `persona_mode` 判定、4 份完整成品样例、`h8s` CLI 命令面、`stdio-sync` / `--push-edge` 并发锁与 `outbox` 终态对账协议、常驻进程 `pkg/spine` 线性一致读序、以及 2 工具 5 动作极简 MCP（`h8s_recall`、`h8s_record`） |
+| **[03-opening-and-interfaces.md](03-opening-and-interfaces.md)** | **开场拼装、同步对账与外部接口规格**：主体优先的三段式开场拼装、不可退让红线预算与开放式 `domain` 可见集硬隔离、stdin JSON `SessionStart`/`SubagentStart` 绑定与 `persona_mode` 判定、4 份完整成品样例、`h8s` CLI 命令面、`http / ssh / none` 可插拔同步与 `outbox` 终态对账协议、常驻进程 `pkg/spine` 线性一致读序、以及 2 工具 5 动作极简 MCP（`h8s_recall`、`h8s_record`） |
