@@ -1,6 +1,6 @@
 # hebi8/spine (`h8s`)：通用主体与连续性结构层设计
 
-状态：v2 定版（2026-12-04）  
+设计规格版本：v2 定稿（2026-12-05） · SQLite 初始存储版本：`schema_version = 1`  
 仓库与命令：`Hebi8/hebi8-spine` · 单二进制命令 `h8s` · 权威主库 `spine.db`
 
 ## 一句话定位
@@ -18,8 +18,8 @@
 | **运行形态** | 长期常驻单个进程，维护自己的行为主循环与空闲定时器 | **无常驻行为循环**：不接管宿主工具调用，不在无人说话的真空里定时空醒自嗨 |
 | **与宿主/模型的关系** | 绑定单一运行时与固定循环入口 | 各家 CLI、多机工作台与底层模型皆为临时租用的「算力躯壳」，可随时跨设备、跨模型切换 |
 | **核心职责 ① · 开口第 0 秒投射** | 依赖长会话上下文或进程内状态 | 在任意设备、任意宿主开口第 0 秒，把同一个连贯主体（我是谁、协作默契与红线、近期经历、当前未完交接）按当前环境折射投射进躯壳 |
-| **核心职责 ② · 收工后消化与自迭代** | 靠空闲反思循环或单文件追加总结 | 躯壳收工后，由单写者 `h8s compile` 将真实碰撞消化回同一根 `spine.db`；仅当真实新碰撞积累到算术阈值时，驱动一次三环自迭代闭环 |
-| **写者边界** | 常驻进程直写状态库 | **严格单写者**：只有串行加锁的 `h8s compile` 写 `spine.db`；所有运行宿主只读本地 `snapshot.db` 并向 `outbox.jsonl` 幂等追加 |
+| **核心职责 ② · 收工后消化与自迭代** | 靠空闲反思循环或单文件追加总结 | 躯壳收工后，由单写者三段式 `h8s compile`（Stage 0 落账 + Stage 1 提取与分域日折 + Stage 2 碰撞自迭代）将真实碰撞消化回同一根 `spine.db`；仅当真实新碰撞积累到算术阈值时，驱动一次三环自迭代闭环 |
+| **写者边界** | 常驻进程直写状态库 | **严格单写者**：只有串行加锁的 `h8s compile` 写 `spine.db`；所有运行宿主与嵌入式包只读本地 `snapshot.db` 的 10 张快照契约表，并向 `outbox.jsonl` 幂等追加 |
 
 ---
 
@@ -30,36 +30,36 @@
 `spine` 的全部数据结构与机制严格由以下 **5 条目标**正向推导，不设任何无对应目标的装饰性部件：
 
 ### G1 · 跨躯壳、跨设备的连续同一性，同时按场域与域属性精准折射、不串味
-- **目标**：使用者在任意设备、任意 CLI 或工作台打开会话，面对的都是共享同一条近期经历、协作默契与未完交接的同一个连贯主体（或在 `craft` 投影视图下，面对同一份零人格的纯粹工程基线）；切入具体代码仓（`repo:*`）时仅渲染 `domain = 'work'` 主干与该仓前情、彻底隔离个人生活隐私；派出纯执行子会话（`worker`）时自动蜕掉主体叙事、只留不可退让红线与踩坑直觉，收工后再把子会话的痛觉回传主干。
+- **目标**：使用者在任意设备、任意 CLI 或工作台打开会话，面对的都是共享同一条近期经历、协作默契与未完交接的同一个连贯主体（或在 `craft` 投影视图下，面对同一份零人格的纯粹工程基线）；切入具体代码仓（`repo:*`）时全表硬过滤 `domain = 'work'`、彻底隔离个人生活隐私；派出纯执行子会话（`worker`）时自动蜕掉主体叙事、只留不可退让红线与踩坑直觉，收工后再把子会话的痛觉回传主干。
 - **导出的结构**：
-  1. `SessionStart` 一次性算出权威 `{session_key, node_id, host, scope, parent_ref, mode}` 并写入 `session_bindings`（正确处理 Git worktree 相对 `commondir`、`path_rules` monorepo 子路径与看板 `board:<name>`）；
-  2. 主体优先的三段式开场拼装（段 ① 主体自身 → 段 ② 系统规则与当前场域 Lens → 段 ③ 待确认提案与当下坐标），按 `mode` 无损裁剪、按 `domain` 隔离代码仓；
-  3. 轻量 `open_works` 进行中交接槽位，填平 45 分钟静置窗口期的跨机失忆空白。
+  1. `SessionStart` 从宿主 Hook **stdin JSON** 一次性算出权威 `{node_id, session_key, host, host_session_id, scope, parent_ref, persona_mode}` 并写入 `session_bindings`（正确处理 Git worktree 相对 `commondir`、`path_rules` monorepo 子路径与看板 `board:<name>`；外层工作台派出的交互主线程保持 `persona_mode = 'interactive'`，不被误降为 `worker`）；
+  2. 主体优先的三段式开场拼装（段 ① 主体自身 → 段 ② 系统规则与当前场域 Lens → 段 ③ 待确认提案与当下坐标），按 `persona_mode` 无损裁剪、全表（`trunk_nodes`、`event_notes`、`threads`、`proposals`、`open_works` 及本地 `outbox` 叠加项）按 `domain` 硬隔离代码仓；
+  3. 轻量 `open_works` 进行中交接槽位，填平 45 分钟静置窗口期的跨机失忆空白（`>72h` 降权、`>14d` 自动归档 `done`）。
 
 ### G2 · 长期逆熵不腐化，且开场上下文体积恒定
-- **目标**：无论运行三个月还是五年，每次会话启动注入的上下文严格封顶在固定预算内（`companion` 约 `~1.6K ~ 2.0K tokens`，`craft` 约 `~1.0K ~ 1.3K tokens`），且绝不允许代理传话、未拍板草案、试错废案、凭据密钥或瞬时运行状态污染慢变层；红线与刻意保留封条永不在开场被静默裁剪。
+- **目标**：无论运行三个月还是五年，每次会话启动注入的上下文严格封顶在固定预算内（`companion` 约 `~1.5K ~ 2.0K tokens`，`craft` 约 `~0.95K ~ 1.35K tokens`），且绝不允许代理传话、未拍板草案、试错废案、凭据密钥或瞬时运行状态污染慢变层；红线与刻意保留封条永不在开场被静默裁剪。
 - **导出的结构**：
-  1. **按信息半衰期物理分表，严禁混写**：极慢变心核入 `core_files` + `core_diffs`（`spine.db` 唯一事务真相源，无嵌套 `.git`，字符硬封顶 + 冷却锁 + 反腐化与凭据正则拦截）；跨会话硬契约入 `slot_rules`（按拍板真实时间 `decided_at` 单调防倒灌 + 同句重放幂等保历史 + 红线预算写入期刚性封顶）；时序经历入 `trunk_nodes`（`L0 日 → L1 周 → L2 月` 向内折叠，禁删防篡改）；具体事件入 `event_notes`（五态标签 + 单卡权威确认硬锁 + `supersedes_id` 显式取代链 + 全列不可变防删锁）。
-  2. **全轮次零 LLM 信封剥离流水线**：对所有 `seq >= 0` 的 `role == "user"` 消息逐条独立判定 `author_kind`（`human | agent | schedule | system`），内置不可关闭的 `<spine_context>` 剥离与末尾反向截断，物理隔离真人原话与机器/引用文本。
+  1. **按信息半衰期物理分表，SQLite 守宪法、Go 层守唯一配额真相源**：SQLite DDL 仅保留结构约束与 **7 个宪法级不可变/禁删触发器**（写连接强制开启 `recursive_triggers(1)`、全库严禁 `INSERT OR REPLACE`）；所有可调字数与条数上限统一收归 Go 单写者校验层，未来调参零重建表迁移成本。极慢变心核入 `core_files` + `core_diffs`（`spine.db` 唯一真相源，无嵌套 `.git`）；跨会话硬契约入 `slot_rules`（`authority_anchor` + `decided_at > 0` 单调防倒灌 + 同句重放幂等保历史 + `retract` 停用通道 + 红线单次开场生效集 `<= 250 tokens` 确定性估算封顶）；时序经历入 `trunk_nodes`（统一无主语干练纪实句式，`L0 日 → L1 周 → L2 月` 按域独立向内折叠，支持不可逆原地脱敏）；具体事件入 `event_notes`（五态标签 + 单卡权威硬锁 + `supersedes_id` 权威门禁 + 原地脱敏不可逆锁）。
+  2. **全轮次零 LLM 信封剥离流水线**：对所有 `seq >= 0` 的 `role == "user"` 消息逐条独立判定 `author_kind`（`human | agent | schedule | system`），转发头与定时模板严格锚定消息头固定边界，内置不可关闭的 `<spine_context>` 剥离、`<!-- h8s:compiler-internal -->` 编译器自激防线与尾注标记整段截除，物理隔离真人原话与机器/引用文本。
 
 ### G3 · 结论只是缓存，原文永远是唯一证据
 - **目标**：任何摘要都会丢失当时的边界条件；`spine` 绝不复制存储原始对话全文（防双库膨胀），也绝不允许出现无法回溯出处的悬空结论，或把被推翻的旧卡与无人类确认的代理改动当成现行铁律。
 - **导出的结构**：
-  1. **全层强制出处锚点（`Anchor`）与单卡确认硬锁**：消息锚点严格对齐 `h8c` 1-based `Message.ID`（`h8c://<node_id>/<agent>:<session_key>@g<gen>#id<msg_id>`），存量归档采用离线可定位行号（`legacy://<archive_file>#L<line>`）；每张 `decided` 便签与每条 `slot_rules` 必须绑定 `author_kind == 'human'` 的 `authority_anchor`，纯 worker `git commit` 只能标 `implemented_unverified`。
-  2. **五要素同卡封存与取代链**：每张 `event_notes` 同时封存客观决定、技术理据、经子串核验的本人原话切片、成立前提（`premise`）与痛觉摘要；新决定推翻旧卡时通过 `supersedes_id` 显式接替，默认视图自动隐藏被取代旧卡。
-  3. **零 FTS5 纯只读高召回寻址**：彻底砍掉会坏库且 2 字中文零命中的 FTS5 `trigram` 虚表与同义词自膨胀回路；`h8s recall` 纯只读执行 `lexicon` 展开 + 参数化多词 `LIKE / instr` 大小写不敏感子串过滤（数千条短便签全扫 `~1ms`，100% 命中 1/2/多字中文与特殊符号），深搜原话直转 `h8c search/show`。
+  1. **对齐上游 `h8c` 的强制出处锚点（`Anchor`）与单卡确认硬锁**：原片消息锚点定死为 **`h8c://<node>/<session_key>[@r<rev>]#id<msg_id>`**（无 `@g<gen>`，无双前缀 `<agent>:`）；CLI 人工操作生成 `cli://<node>@t<unix_ms>`；MCP 实时写入生成 `h8c://<node>/<session_key>@t<unix_ms>` 并于 Hub 收到原片后 6 小时内自动回绑紧邻人类消息 `#id<msg_id>`（无人类在场则拒绝入 `processed_ops(status='rejected')`）；存量归档采用离线可定位行号 `legacy://...#L<line>`。极短人类拍板（`< 12` 字）自动置空 `human_quote` 并强制双锚点绑定（前一条助手方案 + 真人确认）；纯 worker `git commit` 只能标 `implemented_unverified`。
+  2. **五要素同卡封存与取代链权威门禁**：每张 `event_notes` 同时封存客观决定、技术理据、经归一化子串核验的本人原话切片、成立前提（`premise`）与痛觉摘要；**仅有效（`retracted=0 & redacted=0`）且 `status_tag == 'decided'` 的新卡**才能经 `supersedes_id` 遮蔽旧 `decided` 卡。
+  3. **零 FTS5 纯只读高召回寻址与原地脱敏**：彻底砍掉 FTS5 虚表与同义词自膨胀回路；`h8s recall` 纯只读执行 `lexicon` 展开 + 参数化多词 `LIKE / instr` 大小写不敏感子串过滤（数千条短便签全扫 `~1ms`，100% 命中 1/2/多字中文与特殊符号），深搜原话直转 `h8c show / search`。`h8c` 显式遗忘（仅识别 `purged=1` / `pending_forget=1`，绝不误判 30 天常规 `deleted/gone`）触发原地擦除文本并沿 `covered_ids_json` / `note://` 级联清理，原生 `VACUUM INTO` 即可零残留导出快照。
 
 ### G4 · 碰撞驱动的三环自迭代闭环，彻底废除真空空闲空醒
 - **目标**：保留主体在真实协作中长出直觉警惕、检验自身假设、新陈代谢心核并提出自身规则修正的能力；同时从架构上彻底消灭“无新事实时的空闲空醒自嗨”与“报错刷屏淹没安静重大拍板”的两大顽疾。
 - **导出的结构**：
-  1. **双通道提取与每日批量日折**：提取门控（Recall-First）保障纯聊天安静拍板 100% 入场；去重摩擦分 `Friction(E)` 捕捉真实撞墙并跨仓沉淀机制键 `marks`（键名归一化 + `match_tokens` Jaccard `>= 0.5` 自动并键 + 读取时半衰期衰减）；每日 `fold_trunk` 全批读取候选便签产出 `1 ~ 3` 条 `L0` 节点，优先保留人类方向性转向。
-  2. **二段式 `h8s compile` 碰撞驱动自迭代（Stage 2 `iterate_subject`）**：彻底删除独立 `h8s wake` 与 `days_idle` 计时；仅当自上次自迭代以来积累的真实碰撞跨过算术阈值（新增 `decided / pitfall >= 4` 条、或含人类纠偏单元 `>= 2` 个、或 `is_self_friction` 印记新增并达 `>= 3` 次），才在 `compile` 同一单写者锁内调用 1 次主力模型闭环三层自迭代（**认知假设 `threads` 证伪核验 + 双轴心核 `core_files` 限容代谢 + 规则/摩擦调整 `proposals` 提案**）；无真实新碰撞时 **0 Token**。
+  1. **双通道提取与状态幂等分域日折**：通道 A 提取门控（Recall-First）保障纯聊天安静拍板、首句为代理后的真人接管与极短拍板回复（自动补读上一分段末尾 2 条只读上下文）100% 入场；通道 B 去重摩擦分 `Friction(E)` 捕捉真实撞墙并跨仓沉淀机制键 `marks`（键名归一化 + `match_tokens` Jaccard `>= 0.5` 自动并键 + 读取时半衰期衰减）；`fold_trunk` 基于 DB 未覆盖状态按 `(day_local, domain)` 分域幂等日折，同事务取代旧活跃 `L0`。
+  2. **三段式 `h8s compile` 碰撞驱动自迭代（Stage 0 / Stage 1 / Stage 2 `iterate_subject`）**：彻底删除独立 `h8s wake` 与 `days_idle` 计时；Stage 0 在 `<= 60s` 内 0-LLM 快速落账 `inbox/` 显式操作与动态表到期收口；Stage 1 增量提取与分域日折；Stage 2 仅当基于 `meta['last_iteration_at']` 的纯状态 SQL 跨过碰撞阈值（新增 `decided / pitfall >= 4` 条、或含人类纠偏 `episodes >= 2` 个、或 `is_self_friction` 印记新增命中且 `hit_count >= 3` 且未处于驳回 7 天冷却）时，才在同一单写者锁内调用 1 次主力模型闭环三层自迭代（**认知假设 `threads` 证伪核验 + 双轴心核 `core_files` 限容代谢 + 规则/摩擦调整 `proposals` 提案**）；无真实新碰撞时 **0 Token**。
 
 ### G5 · 本地毫秒级离线可用，零守护进程同步，对厂商与人格保持通用中立
 - **目标**：会话启动热路径在断网与休眠唤醒下 `< 20ms` 返回、0 网络阻塞；边缘机无需维护本地编译环境与长驻服务端；作为 Apache-2.0 通用结构层，不绑任何厂商 SDK，不硬编码个人角色名或私有规则。
 - **导出的结构**：
-  1. **单写者 `spine.db` + 只读不可变 `snapshot.db` + 对账式 `outbox.jsonl`**：中心端以 `VACUUM INTO`（`journal_mode=DELETE`）导出 `< 1 MiB` 压缩快照；边缘端主推免端口免额外密钥的 `ssh <hub> h8s stdio-sync`，校验 `schema_version / min_reader_version / sha256 / quick_check` 后原子替换并以 `mode=ro&immutable=1` 打开；**仅当新装 `snapshot.db` 的 `processed_ops` 确认已落盘对应 `op_id` 后**，才在 `flock` 锁内原子清理本地 `outbox.jsonl`，彻底杜绝同步空洞。
-  2. **极薄 2 驱动 `llm.Generator` 与 2 工具 MCP**：热路径 0 LLM；冷路径默认单模型配置块，内置 `exec` 与 `openai_compat` 两个纯标准库零依赖驱动；`h8s mcp` 收敛为只读 `h8s_recall` 与统一显式记录 `h8s_record` 两个工具。
+  1. **单写者 `spine.db` + 只读不可变 `snapshot.db` + 对账式 `outbox.jsonl`**：中心端经原地脱敏后以原生 `VACUUM INTO`（`journal_mode=DELETE`）+ `fsync + quick_check + sha256` 导出 `< 1 MiB` 压缩快照；边缘端默认主推免端口免额外密钥的 **`ssh <hub> h8s stdio-sync`**（并支持 Hub 对单向隔离边缘节点主动推送的对称流模式 **`h8s sync --push-edge <ssh_host>`**）；边缘端加 `sync.lock`、用 `os.CreateTemp` 写随机临时文件、校验 `epoch/rev` 单调性与 `sha256 / quick_check` 后原子替换 `snapshot.db`（`mode=ro&immutable=1`），核对新快照 `processed_ops`（无论 `applied` 还是 `rejected` 均终态落账，消灭毒 `op`）后加 `outbox.lock` 原子清理本地 `outbox.jsonl`。常驻 `h8s mcp` 与 `pkg/spine` 遵循 `outbox -> Stat(dev,ino) -> snapshot.db` 无锁线性一致读序。
+  2. **极薄 2 驱动 `llm.Generator` 与 2 工具 MCP**：热路径 0 LLM；冷路径默认单模型配置块，内置 `exec`（固定注入 `H8S_MODE=off` + 编译器哨兵防自编译死循环）与 `openai_compat` 两个纯标准库零依赖驱动；`h8s mcp` 收敛为只读 `h8s_recall` 与 5 动作显式记录 `h8s_record`（`rule | note | handoff | retract | proposal`）。
 
 ---
 
@@ -69,28 +69,28 @@
 
 ```mermaid
 flowchart TB
-  subgraph Raw["外部不可变原片层 (source.Reader · 默认 h8c)"]
+  subgraph Raw["外部不可变原片层 (source.Reader · 默认 h8c control.sock)"]
     RAW_SESS["跨机原始会话 / 工具调用 / Git 提交 (GB 级，spine 零拷贝引用)"]
   end
 
-  subgraph Spine["hebi8/spine (h8s) · spine.db 六块核心内容结构 (14 张标准表 · 0 虚表)"]
+  subgraph Spine["hebi8/spine (h8s) · spine.db 六块核心内容结构 (14 张标准表: 10 快照 + 4 内部 · 0 虚表 · 7 宪法触发器)"]
     direction TB
-    ANCHOR["贯穿神经索：强制出处锚点 Anchor (G3)<br/>h8c://node/agent:key@gN#idM · git://...@sha · note://... · legacy://...#Lline"]
-    CORE["① 心核 Core (G1, G2, G4)<br/>core_files (root/self/counterpart) + core_diffs<br/>spine.db 单一真相源 · 字数硬限 350/450 · 冷却锁 · 反腐化与凭据拦截"]
-    RULES["② 槽位规则与进行中交接 Rules & Open Works (G1, G2, G3)<br/>slot_rules (redline/intentional/lexicon/preference · decided_at 幂等)<br/>open_works (跨机交接与活跃主线 · 72h 陈旧标示)"]
-    TRUNK["③ 折叠主干 Trunk Nodes (G1, G2)<br/>每日全批择优 1~3 条 L0 -> L1周 -> L2月 · 禁删防篡改<br/>双口吻 (first_person / objective) + 域隔离 (work / life)"]
-    NOTES["④ 封口事件便签 Event Notes (G2, G3)<br/>五要素 + 五态标签 + 单卡人类 authority_anchor 硬锁 + supersedes_id 取代链<br/>全列不可变 · 纯只读 LIKE/instr 精准匹配 (零 FTS5)"]
+    ANCHOR["贯穿神经索：强制出处锚点 Anchor (G3)<br/>h8c://node/session_key[@rRev]#idM · cli://node@tMs · git://...@sha · note://... · legacy://...#Lline"]
+    CORE["① 心核 Core (G1, G2, G4)<br/>core_files (root/self/counterpart) + core_diffs (内部)<br/>spine.db 唯一真相源 · Go 统一配额 200/350/450 · root 3 触发器锁死"]
+    RULES["② 槽位规则与进行中交接 Rules & Open Works (G1, G2, G3)<br/>slot_rules (authority_anchor + decided_at>0 幂等 + retract 退役)<br/>open_works (domain 隔离 · >72h 降权 · >14d 自动 done)"]
+    TRUNK["③ 折叠主干 Trunk Nodes (G1, G2)<br/>统一无主语纪实句式 · 按 (day_local, domain) 幂等分域日折 L0->L1->L2<br/>支持不可逆原地脱敏与 covered_ids_json 级联"]
+    NOTES["④ 封口事件便签 Event Notes (G2, G3)<br/>五要素 + 五态标签 + domain 隔离 + 单卡权威硬锁 + supersedes_id 权威门禁<br/>不可逆原地脱敏 · 纯只读 LIKE/instr 精准匹配 (零 FTS5)"]
     MARKS["⑤ 直觉印记 Marks (G1, G4)<br/>机制键归一化 + match_tokens Jaccard>=0.5 并键<br/>读取时半衰期实时衰减 · is_self_friction 计数"]
-    ITER["⑥ 碰撞驱动自迭代 Threads & Proposals (G4)<br/>Stage 2 iterate_subject 仅在真碰撞达阈值时触发 (空闲 0 Token)<br/>threads (<=5 必填 falsify_if) + proposals (<=2 待人类一句话批复)"]
+    ITER["⑥ 碰撞驱动自迭代 Threads & Proposals (G4)<br/>Stage 2 iterate_subject 仅在真碰撞达阈值时触发 (空闲 0 Token)<br/>threads (<=5, domain, >30d dormant) + proposals (<=2, domain, >14d expired)"]
   end
 
-  subgraph Runtime["上层临时租用的算力躯壳 (只读 snapshot.db + 追加 outbox.jsonl · G1, G5)"]
-    INTER["交互主会话 (CLI / 工作台)<br/>主体优先三段式开场 + 场域 Lens + 待确认提案"]
+  subgraph Runtime["上层临时租用的算力躯壳 (只读 snapshot.db 10 表 + 追加 outbox.jsonl · G1, G5)"]
+    INTER["交互主会话 (CLI / 工作台)<br/>主体优先三段式开场 + 全表 domain 隔离 Lens + 待确认提案"]
     WORKER["纯执行子会话 (Worker / Subagent)<br/>剥离心核主干与提案 · 仅注不可退让红线 + 匹配直觉印记 + 有效定论"]
-    EMBED["嵌入式宿主 (Go pkg/spine · pkg/opening)<br/>纯只读 snapshot.db + 幂等追加 outbox.jsonl (零直写 spine.db)"]
+    EMBED["嵌入式宿主 (Go pkg/spine · pkg/opening)<br/>线性一致读序 outbox -> Stat(dev,ino) -> snapshot.db (零直写 spine.db)"]
   end
 
-  RAW_SESS ==>|"episodes 按会话水位 + 全轮次信封剥离 + 双通道门控"| Spine
+  RAW_SESS ==>|"control.sock + episodes(seq) 水位 + 全轮次信封剥离 + 双通道门控"| Spine
   ANCHOR -.->|"逐条反向定位"| RAW_SESS
   Spine ==>|"h8s open (<20ms 本地只读快照)"| INTER
   Spine ==>|"h8s open --mode worker"| WORKER
@@ -98,7 +98,7 @@ flowchart TB
 ```
 
 ### 与周边组件的严格边界
-1. **原片层（如 `h8c`）**：只管客观采集、跨机同步与遗忘清除原始会话，不含主观摘要、不含 LLM 调用。
+1. **原片层（如 `h8c`）**：只管客观采集、跨机同步与显式遗忘清除原始会话，不含主观摘要、不含 LLM 调用。
 2. **主体与连续性结构层（`hebi8/spine` · `h8s`）**：单写者维护 `spine.db` 的六块核心结构与出处锚点，不复制原始对话全文，不维护常驻行为循环，也不造第二套项目文件树或日常待办系统。
 3. **宿主原生规则与单仓契约**：全局基础行为守则直接留在各 CLI 的原生全局规则文件（不通过 `h8s open` 重复注入烧 Token）；单个项目的目录结构与构建命令留在各仓库根目录 `AGENTS.md`；日程与待办留在用户自己的任务工具/文档中。
 
@@ -108,19 +108,19 @@ flowchart TB
 
 作为通用结构层，`spine` 代码中**不包含任何预设角色名、固定人设或特定工作流硬编码**：开场统一使用 `<spine_context>` 标签，协作对象键统一命名为中性的 `counterpart.md`。
 
-底层 **SQLite 14 张标准表（0 张虚表）完全统一**，`h8s init --type <profile>` 通过组合 4 个正交开关提供两档标准选型与自由定制模式：
+底层 **SQLite 14 张标准表（10 张只读快照契约 + 4 张编译器内部账本，0 张虚表）完全统一**，`trunk_nodes` 统一采用无主语干练纪实句式（移除 `voice` 列），天然同时适配 `companion` 与 `craft`，彻底消除切换选型时的历史口吻空窗。`h8s init --type <profile>` 通过组合 4 个正交开关提供两档标准选型与自由定制模式：
 
 | 配置维度 \ 选型预设 | `companion`（完整跨壳主体模式） | `craft`（纯工程零人格投影视图） | `custom`（自由组合） |
 |---|---|---|---|
-| **定位与场景** | 跨设备 CLI、工作台与不同底层模型面对**同一个连贯主体**：有起点、有双轴心核、有第一人称主干、有碰撞驱动的三环自迭代；子会话自动退回纯工程态 | 同一底层承诺与经历账本上的**纯工程零人格投影视图**：只要跨机防踩坑、查历史拍板、守红线与接续工作，完全不渲染人格心核与挂念 | 按需单独开关 4 个正交能力 |
-| **`core_files['root.md']`（起点）** | 可手写起点话、填可选名字或选内置中性模板，初始化后由 DB 触发器永久锁死不可改 | 可留空（为空时开场不渲染 `[起点]` 小节），或填一句工程基线 | 自由输入或 `--root-file` |
+| **定位与场景** | 跨设备 CLI、工作台与不同底层模型面对**同一个连贯主体**：有起点、有双轴心核、有连续主干、有碰撞驱动的三环自迭代；子会话自动退回纯工程态 | 同一底层承诺与经历账本上的**纯工程零人格投影视图**：只要跨机防踩坑、查历史拍板、守红线与接续工作，完全不渲染人格心核与挂念 | 按需单独开关 4 个正交能力 |
+| **`core_files['root.md']`（起点）** | 可手写起点话、填可选名字或选内置中性模板，初始化后由 DB 3 个触发器永久锁死不可改 | 可留空（为空时开场不渲染 `[起点]` 小节），或填一句工程基线 | 自由输入或 `--root-file` |
 | **`persona_core`（双轴心核）** | `true`（启用 `self.md` + `counterpart.md` 限容代谢） | `false`（不维护、不渲染心核） | `true \| false` |
-| **`trunk_style`（主干口吻）** | `"first_person"`（第一人称折叠经历） | `"objective"`（无主语客观工程折线） | `"off" \| "objective" \| "first_person"` |
+| **`enable_trunk`（折叠主干）** | `true`（开场渲染为 `[近期主干 · trunk]`，按 `work/life` 隔离） | `true`（开场渲染为 `[近期全局工程折线 · trunk]`，无口吻空窗） | `true \| false` |
 | **`enable_marks`（直觉印记）** | `true`（跨项目机制暗礁预警与交互摩擦计数） | `true`（跨项目工程报错/暗礁直觉预警） | `true \| false` |
-| **`enable_self_iteration`（Stage 2 三环自迭代）** | `true`（碰撞达阈值时驱动 `threads`、`core_files`、`proposals` 闭环；空闲 0 Token） | `false`（仅跑 Stage 1 提取、日折与 `marks` 沉淀） | `true \| false` |
+| **`enable_self_iteration`（Stage 2 三环自迭代）** | `true`（碰撞达阈值时驱动 `threads`、`core_files`、`proposals` 闭环；空闲 0 Token） | `false`（仅跑 Stage 0 落账与 Stage 1 提取、日折、`marks` 沉淀） | `true \| false` |
 | **主会话开场典型体积** | `~1,500 ~ 2,000 tokens` | `~950 ~ 1,350 tokens` | 按预算上限整条退让裁剪 |
 
-**原地无损切换**：`craft` 并非另一套独立数据库，而是同一份 `spine.db` 承诺与经历账本上的纯工程零人格投影视图。使用者可先以 `craft` 起步，数月后随时写入 `root.md` 并将 `profile` 切为 `companion`（或反之临时切回 `craft`）——此前积累的全部 `event_notes`、`slot_rules`、`open_works`、`marks` 与主干节点原封不动继承，零迁移成本。
+**原地无损切换**：`craft` 并非另一套独立数据库，而是同一份 `spine.db` 承诺与经历账本上的纯工程零人格投影视图。使用者可先以 `craft` 起步，数月后随时写入 `root.md` 并将 `profile` 切为 `companion`（或反之临时切回 `craft`）——此前积累的全部 `event_notes`、`slot_rules`、`open_works`、`marks` 与无主语纪实 `trunk_nodes` 原封不动无缝复用，零迁移成本、零口吻断层。
 
 ---
 
@@ -130,11 +130,14 @@ flowchart TB
 
 1. **`local` 单机模式（零网络、零常驻进程）**
    - 适合只有一台主力机的个人开发者。
-   - 本机定时（systemd timer / launchd）或手动运行 `h8s compile`，消费本机 `outbox.jsonl` 与会话源，串行更新 `spine.db`，再通过 `VACUUM INTO`（`journal_mode=DELETE`）+ `os.Rename` 原子刷新 `~/.cache/hebi8-spine/snapshot.db`。
+   - 本机定时（systemd timer / launchd）或手动运行三段式 `h8s compile`，消费本机 `outbox.jsonl` 与会话源，串行更新 `spine.db`，经 `VACUUM INTO`（`journal_mode=DELETE`）+ `fsync + quick_check + sha256` 校验后原子刷新 `~/.cache/hebi8-spine/snapshot.db`。
 2. **`hub-edge` 云边多机模式（中心单写者 + 零守护进程同步 + 边缘离线全功能）**
-   - 适合有一台常在线中心节点（Hub）与多台随身工作机的多设备场景。
-   - **中心端（Hub）**：单点串行加锁运行二段式 `h8s compile`，彻底杜绝多机 SQLite 锁竞争与写冲突；v1 主推免端口、免额外密钥的 **`ssh <hub> h8s stdio-sync`** 复用既有 SSH / 内网信任通道（亦可选配 `h8s serve-sync` HTTP 扩展）。
-   - **边缘端（Edge）**：后台静默执行 `h8s sync --quiet`（通过 SSH `stdio-sync` 上传 `outbox.jsonl` 并按 `rev / sha256` 条件拉取 `< 1 MiB` 压缩快照），校验完整性后原子替换本地 `snapshot.db`（`mode=ro&immutable=1`），并核对新快照内 `processed_ops` 后才原子清理对应 `outbox` 条目。**`h8s open` / `h8s hook` / `h8s recall` 严禁发起任何网络请求**，断网飞行模式下切仓照样毫秒级折射 Lens 与检索历史。
+   - 适合有一台常在线中心节点（Hub）与多台随身工作机/远端节点的多设备场景。
+   - **中心端（Hub）**：单点串行加锁运行三段式 `h8s compile`（Stage 0 在收到新 `inbox/` 文件后 `<= 60s` 快速落账并出快照；Stage 1/2 定时提取日折与碰撞自迭代），彻底杜绝多机 SQLite 锁竞争与写冲突；默认主推免端口、免额外密钥的 **`ssh <hub> h8s stdio-sync`** 复用既有 SSH / 内网信任通道（Hub `stdio-sync` 只原子写 `inbox/<op_id>.json`，绝不争抢 `compile.lock`；亦可选配 `h8s serve-sync` HTTP 扩展）。
+   - **边缘端（Edge）与单向隔离节点**：
+     - 内网/随身边缘机后台静默执行 `h8s sync --quiet`（通过 SSH `stdio-sync` 上传 `outbox.jsonl` 并按 `epoch / rev / sha256` 条件拉取 `< 1 MiB` 压缩快照），校验完整性后经 `os.CreateTemp` + `os.Rename` 原子替换本地 `snapshot.db`（`mode=ro&immutable=1`），核对新快照内 `processed_ops` 后才加 `outbox.lock` 原子清理对应 `outbox` 条目；
+     - 面向不允许反向拨入内网/中枢的独立公网边缘节点，Hub 侧支持对称流模式 **`h8s sync --push-edge <ssh_host>`**，由 Hub 单向主动通过 SSH 拉取边缘 `outbox.jsonl` 并推送最新快照与对账触发。
+     - **`h8s open` / `h8s hook` / `h8s recall` 严禁发起任何网络请求**，断网飞行模式下切仓照样 `< 20ms` 毫秒级折射 Lens 与检索历史。
 
 ---
 
@@ -142,6 +145,6 @@ flowchart TB
 
 | 文档 | 内容范围 |
 |---|---|
-| **[01-content-structure.md](01-content-structure.md)** | **核心内容结构与存储规格**：8 条定死的不变式、对齐 `h8c` 的锚点语法、6 块内容结构（心核 / 槽位规则与进行中交接 / 折叠主干 / 封口便签 / 直觉印记 / 碰撞自迭代）的字段与护栏、修正后的反腐化与凭据拦截正则、XDG 目录树、以及完整 `spine.db` v1 SQLite DDL（14 张标准表、0 张虚表） |
-| **[02-lifecycle-and-llm.md](02-lifecycle-and-llm.md)** | **编译生命周期与碰撞自迭代规格**：`source.Reader` 与按会话 `episodes` 水位、短只读事务与毒会话隔离、全轮次信封剥离与末尾反向截断、单便签级人类 `authority_anchor` 硬锁、双通道门控（Recall-First 提取门控 + 去重 `Friction(E)`）、`slot_rules` 拍板时间幂等 Upsert、二段式 `h8s compile` 碰撞驱动 `iterate_subject` 三环闭环、以及 2 驱动单模型 `llm.Generator` |
-| **[03-opening-and-interfaces.md](03-opening-and-interfaces.md)** | **开场拼装、同步对账与外部接口规格**：主体优先的三段式开场拼装、不可退让红线预算与 `work/life` 域隔离、Git worktree `commondir` 与 `SessionStart` 绑定、4 份完整成品样例、`h8s` CLI 命令面、`stdio-sync` 与 `outbox` 对账清理协议、以及 2 工具极简 MCP（`h8s_recall`、`h8s_record`） |
+| **[01-content-structure.md](01-content-structure.md)** | **核心内容结构与存储规格（设计 v2 / SQLite `schema_version = 1`）**：8 条定死的不变式、对齐 `h8c` 的锚点语法（含 `cli://` 与 MCP `@t<unix_ms>`）、6 块内容结构（心核 / 槽位规则与进行中交接 / 折叠主干 / 封口便签 / 直觉印记 / 碰撞自迭代）、Go 单写者唯一配额真相源与确定性 Token 估算器、分层反腐化与词边界凭据正则、XDG 目录树、两平面表划分、强制 `recursive_triggers(1)` DSN 纪律、以及完整 `spine.db` SQLite DDL（14 张标准表、0 张虚表、7 个宪法触发器） |
+| **[02-lifecycle-and-llm.md](02-lifecycle-and-llm.md)** | **编译生命周期与碰撞自迭代规格**：`h8c` `control.sock` `source.Reader` 与基于 `seq` 的 `episodes` 水位、全轮次信封剥离（头尾固定边界 + 尾注整段截除 + 编译器防自激哨兵）、单便签级人类 `authority_anchor` 硬锁（含极短拍板双锚点与 MCP 6h 延迟回绑）、双通道门控与跨窗口补读上下文、状态幂等分域 `fold_trunk`、原地脱敏与派生级联、`slot_rules` `decided_at > 0` 幂等 Upsert、三段式 `h8s compile`（Stage 0/1/2）与动态表自动收口、以及 2 驱动单模型 `llm.Generator` |
+| **[03-opening-and-interfaces.md](03-opening-and-interfaces.md)** | **开场拼装、同步对账与外部接口规格**：主体优先的三段式开场拼装、不可退让红线预算与全表 `work/life` 硬隔离、stdin JSON `SessionStart` 绑定与 `persona_mode` 判定、4 份完整成品样例、`h8s` CLI 命令面、`stdio-sync` / `--push-edge` 并发锁与 `outbox` 终态对账协议、常驻进程 `pkg/spine` 线性一致读序、以及 2 工具 5 动作极简 MCP（`h8s_recall`、`h8s_record`） |

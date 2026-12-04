@@ -1,68 +1,79 @@
 # 02 编译生命周期、双通道门控、碰撞自迭代与 `llm` 抽象层
 
-本篇定义原始会话如何经过确定性清洗与二段式编译沉淀为 [01-content-structure.md](01-content-structure.md) 中的六块结构，以及全系统唯一用到大模型的薄抽象层。核心原则：**能用确定性算术、正则与状态机锁死的地方（身份剥离、单卡权威确认、防倒灌、碰撞阈值、容量与冷却硬闸）绝不交给模型自由发挥；模型只在冷路径做受限单轮结构化压缩与三环自迭代。**
+设计规格版本：v2 定稿 · SQLite 初始存储版本：`schema_version = 1`
+
+本篇定义原始会话如何经过确定性清洗与**三段式 `h8s compile`**（Stage 0 落账 + Stage 1 提取与分域日折 + Stage 2 碰撞驱动自迭代）沉淀为 [01-content-structure.md](01-content-structure.md) 中的六块结构，以及全系统唯一用到大模型的薄抽象层。核心原则：**能用确定性算术、正则与状态机锁死的地方（身份剥离、单卡权威确认、防倒灌、碰撞阈值、容量与冷却硬闸）绝不交给模型自由发挥；模型只在冷路径做受限单轮结构化压缩与三环自迭代。**
 
 ---
 
-## 一、抽象原片读取层（`source.Reader`）与按会话水位（`episodes`）
+## 一、抽象原片读取层（`source.Reader`）与基于 `seq` 的按会话水位（`episodes`）
 
-### 1. 为什么废除单标量 `source_watermarks`，改用按会话 `episodes` 表
+### 1. 为什么废除单标量水位与 `@g<gen>`，改走 `control.sock` 与 `(source_id, node_id, session_key, first_seq)`
 
-在真实的 `h8c` 源码契约中，单标量游标（如全局 `archive_rev`）存在三处结构性硬伤：
-1. `h8c` 的 `archive_rev` 不包含中心节点本机会话（中心本机会话该字段恒为 `0`），且在消息正文完全落盘之前就已递增；
-2. 遇到 45 分钟静置窗口（quiet window）时，正在活跃中的会话不能推进全局标量水位，否则必然漏读后续消息；
-3. 若单条会话出现格式异常或模型校验持续失败，单标量水位会卡死全局所有其他会话。
+在真实的上游 `h8c` 契约中，单标量游标（如全局 `archive_rev`）与依赖 `gen`/`rowid` 的水位存在四处结构性硬伤：
+1. `h8c` 的 `archive_rev` 不包含中心节点本机会话（本机会话恒为 `0`），且在消息正文完全落盘之前就已递增；
+2. 遇到 45 分钟静置窗口（quiet window）时，活跃中会话不能推进全局标量水位，否则必然漏读后续消息；
+3. `h8c` 的 `content.gen` 双缓冲换代会删除旧块，且 Wake 重建会话时可能造成底层 `rowid` 偏移，以 `(gen, first_msg_id)` 做主键极易在换代后漏读或重复抽取；
+4. 单条毒会话校验失败若卡住单标量游标，会连带阻塞全局所有其他会话。
 
-因此 v2 改为按 **`(source_id, node_id, session_key, gen, first_msg_id)`** 追踪每个工作单元的 **`episodes`** 表：
+因此定稿规格采用以下统一接口与基于 `seq` 的按会话工作单元表 **`episodes`**（主键 **`(source_id, node_id, session_key, first_seq)`**）：
 
 ```go
 type Reader interface {
     SourceID() string
-    // ScanCandidates 返回消息已落盘且存在未编译新消息（max_msg_id > prev.last_msg_id 或 content_rev 变化）的会话候选
-    ScanCandidates(ctx context.Context) ([]SessionCandidate, error)
-    // LoadMessages 以毫秒级短只读事务将 [fromMsgID, toMsgID] 消息拷入内存并立即释放底层连接
-    LoadMessages(ctx context.Context, ref SessionRef, fromMsgID int64) ([]RawMessage, error)
-    // ScanForgotten 返回自上次检查以来被原片层遗忘/清除的会话或锚点列表，用于触发 redacted 脱敏
+    // ScanCandidates 返回消息已落盘、晚于 source.since 且存在未编译新消息（max_seq > prev.last_seq）的会话候选
+    ScanCandidates(ctx context.Context, sinceUnixMs int64) ([]SessionCandidate, error)
+    // LoadMessages 读取 [fromSeq, toSeq] 区间消息（含每条消息的 seq、1-based Message.ID、rev 与真实时间戳）
+    LoadMessages(ctx context.Context, ref SessionRef, fromSeq int64) ([]RawMessage, error)
+    // ScanForgotten 仅返回原片层显式遗忘（purged = 1 或本机 pending_forget = 1）的会话/锚点；
+    // 严禁把源端 30 天常规清理（deleted = 1 / gone = 1）误判为遗忘脱敏
     ScanForgotten(ctx context.Context) ([]ForgottenRef, error)
 }
 ```
 
-### 2. 短只读事务、静置窗口与毒会话隔离
+### 2. 纯 Go `control.sock` 适配器、增量水位校验与毒会话隔离
 
 - **内置两个纯 Go 只读适配器**：
-  1. **`h8c` 适配器（默认首选）**：直读 `h8c` SQLite 库（`mode=ro&_pragma=busy_timeout(3000)`）。**严禁跨 LLM 请求长时间持有 `h8c` 读事务**——每次仅在消息完整落盘且静置满窗口（默认 `45 分钟` 无新消息，或到达每日强制收口线）时，用毫秒级短只读事务将消息批量拷入内存，立即关闭读事务释放连接，避免锁死非 WAL 模式的 `sessions.db`。
+  1. **`h8c` 适配器（默认首选 · Unix Domain Socket）**：通过纯 Go 标准库 `net` 请求本机 `h8c` 守护进程的 **`control.sock`**（`GET /v1/sessions` + `GET /v1/sessions/messages`）。说明：`h8c` v3 已采用 WAL 模式，这里选择走 `control.sock` 而非直连底层库，是为了**0 锁竞争地统一读取本机源（Wake / ACP）与远端归档副本，并彻底解耦 `h8c` 内部 SQLite 表结构演进**。支持在 `config.json` 配置 `source.since` 初始时间戳水位，防止首次部署把数月存量历史全量重抽。
   2. **`jsonl` 目录适配器**：扫描指定目录下的标准 JSONL 会话文件（行号 1-based 对应 `jsonl://...#L<line>`），供无 `h8c` 环境直接使用。
-- **跨机 `session_bindings` 汇合**：`h8s compile` 启动时先消费所有已收到的 `outbox.jsonl` 记录（将 `session_bind` 写入 `session_bindings`，记录 `processed_ops`），编译候选会话时按 `(node_id, host, session_key)` 优先关联 `session_bindings` 获取权威 `scope`、`parent_ref` 与 `mode`；未命中时再按 `config.json` 的 `path_rules` 与消息头看板名做确定性兜底推导。
-- **分段追加与毒会话隔离**：
-  - 长会话在静置编译完 `first_msg_id=1..last_msg_id=18` 后若再次续聊（新消息 `19..30`），编译层自然开启新单元 `(..., first_msg_id=19)`，不修改旧单元记录。
-  - 若单个单元在校验或提取环节失败，回滚该单元事务并在 `episodes` 中将 `retry_count + 1`；最多重试 **`2` 次**，第 **`3` 次**失败时标记 **`status = 'quarantined'`**、将诊断上下文写入 `logs/compile-YYYY-MM.jsonl`，随即继续处理其他会话，**绝不阻塞全局编译流水线**。
+- **增量推进与前缀重写检测**：
+  - 候选会话静置满窗口（默认 `45 分钟` 无新消息，或到达每日强制收口线）后，比对 `max_seq > prev.last_seq`；
+  - 同步核对 `(prev.last_seq, prev.last_msg_time)` 前缀未被截断重写：正常追加时自然开启新分段单元 `(..., first_seq = prev.last_seq + 1)`，彻底免疫 `h8c` `content.gen` 换代与 Wake 重建导致的 `rowid` 偏移；若检测到源会话被截断重写，记审计日志并仅向后增量或按受控 reset 处理，不破坏历史便签。
+- **跨机 `session_bindings` 汇合与晚到修正**：
+  - `session_bindings` 主键为 **`(node_id, session_key)`**（`session_key` 已含 `<agent>:<native_id>`，`host_session_id` 记录外层工作台会话 ID 以映射跨会话 `parent_ref`，`persona_mode IN ('interactive', 'worker', 'off')`）；
+  - 若某会话的 `session_bind` 晚于原片到达（例如边缘机断网离线期间先同步了原片、稍后才同步 `outbox`），且其权威 `scope` 或 `persona_mode` 与此前兜底推导值不同，Stage 0 / Stage 1 自动更新 `session_bindings`、`episodes` 与 `open_works` 归属；对已封口的旧兜底 `event_notes`，若尚未被其他节点引用，则标记 `retracted = 1 (retracted_reason='session_rebound')` 并按权威归属重提（以 `supersedes_id` 接替；若权威 `persona_mode == 'off'` 则原地脱敏退出）。
+- **毒会话隔离与跨轮次重试**：
+  - 单个工作单元在提取或校验环节发生异常时，回滚该单元全部业务表写入，并**以独立小事务**写入/更新 **`episodes(status = 'retry_pending', retry_count = retry_count + 1)`**；
+  - 跨编译轮次累计失败满 **`3` 次**时，转为 **`status = 'quarantined'`** 并将脱敏诊断写入 `logs/compile-YYYY-MM.jsonl`，随即继续编译其他会话，**绝不阻塞全局编译流水线**。
 
 ---
 
 ## 二、全轮次信封剥离与单便签级权威确认硬锁
 
-为实现 **G2（绝不把代理传话、系统注入或引用代码炼成假事实）**，所有 `role == "user"` 消息在进入提取门控与 LLM 提炼前，必须经过**零 LLM 全轮次四步清洗器**：
+为实现 **G2（绝不把代理传话、系统注入、编译器自身或引用代码炼成假事实）**，所有 `role == "user"` 消息在进入提取门控与 LLM 提炼前，必须经过**零 LLM 全轮次四步清洗器**：
 
-### Step 1：会话级静默跳过
-满足以下任一条件的会话直接写入 `episodes(status='skipped_quiet')`，0 Token 开销：
-- 原片标记 `deleted == true` 或无有效消息；
-- `session.app` 命中 `config.json` 中的 `ignore_apps`（如健康探针、纯定时抓取器）；
-- 首条消息命中 `ignore_first_message_regex`（如自动化批处理前缀 `^TASK:\s*`）。
+### Step 1：会话级静默跳过（含防自编译死循环铁律）
+满足以下任一条件的会话直接写入 `episodes(status = 'skipped_quiet')`，0 Token 开销：
+- `session_bindings.persona_mode == 'off'`（既不输出开场，也绝不进入编译提取）；
+- 会话系统提示或首条消息命中内置不可关闭的编译器哨兵 **`<!-- h8s:compiler-internal -->`**（彻底掐断 `llm.driver = "exec"` 调起本机 CLI 后把编译任务本身又录进 `h8c` 造成自编译死循环！）；
+- 无可读有效消息（注：源端 30 天常规清理标记 `deleted = 1` / `gone = 1` 且无新消息可读时仅静默跳过，**绝不**触发历史脱敏；显式遗忘 `purged = 1` / `pending_forget = 1` 由 `ScanForgotten()` 处理）；
+- `session.app` 命中 `config.json` 中的 `ignore_apps`；
+- 首条消息在**头部固定信封区**命中 `ignore_first_message_regex`（如自动化批处理前缀 `^TASK:\s*`）。
 
-### Step 2：全轮次（`seq >= 0`）独立 `author_kind` 判定
-不再只在 `seq == 0` 做一次判定，而是对**每一条 `seq >= 0` 的 `role == "user"` 消息**逐条独立判定 `author_kind ∈ {'human', 'agent', 'schedule', 'system'}`：
-1. **不可关闭的内置防回音剥离**：先无条件剔除 `<spine_context>...</spine_context>` 块（不可在配置中关闭），彻底掐断 `spine` 自身开场注入被下轮再次编译的回音自激。
+### Step 2：全轮次（`seq >= 0`）独立 `author_kind` 判定与头尾边界加固
+对**每一条 `seq >= 0` 的 `role == "user"` 消息**逐条独立判定 `author_kind ∈ {'human', 'agent', 'schedule', 'system'}`：
+1. **不可关闭的内置防回音剥离**：先无条件剔除 `<spine_context>...</spine_context>` 块（不可在配置中关闭），彻底掐断 `spine` 开场注入被下轮再次编译的回音自激。
 2. **系统消息识别（`system`）**：`kind == "meta"`、`sidechain != ""`，或匹配 `<SYSTEM_MESSAGE>`、上下文压缩交接封条（Handoff / Rollover Seal）、子任务回执信封的消息，判为 `author_kind = "system"`。
-3. **跨轮次代理派发拦截与真人接管恢复（`agent` / `human`）**：
-   - 任意轮次命中代理转发信封（内置支持 `[Lody] This message was sent by another agent`、ACP / Subagent 派发头等配置规则）→ 仅将该条消息判为 `author_kind = "agent"`（并提取 `parent_ref`）；
-   - **子线程真人接管恢复**：即使某会话首条由代理派出，若后续轮次未命中代理信封且含真实用户输入，则该后续轮次照常判为 `author_kind = "human"`，不误杀真人在子会话里的当场拍板。
-4. **定时模板识别（`schedule`）**：命中 `scheduled_first_message_regex` 的轮次判为 `author_kind = "schedule"`；若后续真人接话回复，后续轮次正常判为 `human`。
+3. **固定边界代理派发拦截与真人接管恢复（`agent` / `human`）**：
+   - `agent_message_regexes`（如配置的外层工作台转发头 `^\[Workbench\]\s+This message was sent by another agent`、ACP / Subagent 派发头）与 `scheduled_first_message_regex` **严格锚定在消息头部固定信封区匹配**（如去掉可选包裹标签后的起始位置），防止真人在消息正文中粘贴、引用或讨论转发头文本时把整条真人消息误判为 `agent`；
+   - 仅将命中头部转发信封的单条消息判为 `author_kind = "agent"`（并提取 `parent_ref`）；
+   - **子线程真人接管恢复**：即使某会话首条由代理或定时任务派出，只要后续轮次未命中头部代理/定时信封且含真实用户输入，该后续轮次照常判为 `author_kind = "human"`，绝不误杀真人在子会话里的当场拍板。
 
-### Step 3：净荷提取（`clean_human_text`）与引用剥离（`quoted_context`）
-对判定为 `human`（及需读取指令上下文的 `agent`）的消息按严格顺序执行清洗：
-1. **先提取看板域再剥后缀**：若正文或工作目录（如 `~/.lody-oss/chats/<uuid>`）含看板上下文标识（如 `This session is a thread of Board "<name>"`），先提取归一化域 `board:<name>`（在 `session_bindings` 缺失时兜底生效），绝不在剥离后缀后丢失看板归属。
-2. **解包与去前缀**：若命中包裹标签（如 `<USER_REQUEST>...</USER_REQUEST>`）则取内部文本；按 `strip_prefix_regexes` 剥除客户端固定前置门控文本（不强制依赖易被前缀顶失效的行首 `^`）。
-3. **末尾反向匹配截断后缀（Reverse Tail-Match）**：执行 `strip_suffix_markers` 时，必须从消息**末尾反向查找**并逐层剥离尾部附加块（工具说明、看板规则尾注等）——绝不做正向 `strings.Index` 截断，防止用户在正文中讨论或引用某个 marker 字符串时被腰斩正文。
+### Step 3：净荷提取（`clean_human_text`）、尾注整段截除与引用剥离
+对判定为 `human`（及需读取任务上下文的 `agent`）的消息按严格顺序执行清洗：
+1. **先提取看板域再剥后缀**：若正文或工作目录（如配置的工作台聊天目录）含看板上下文标识（如 `This session is a thread of Board "<name>"`），先提取归一化域 `board:<name>`（在 `session_bindings` 缺失时兜底生效），绝不在剥离后缀后丢失看板归属。
+2. **解包与去前缀**：若命中包裹标签（如 `<USER_REQUEST>...</USER_REQUEST>`）则取内部文本；按 `strip_prefix_regexes` 剥除客户端固定前置门控文本。
+3. **尾注标记整段截除（Tail-Marker Truncation）**：执行 `strip_suffix_markers` 时，在消息尾部区域**从末尾查找任一已知尾注起始标记的最后一次出现位置，命中后将该标记至消息末尾整段截除**（并按需重复直至无匹配尾注标记）——既防止正文中提及某标记字符串时正文被正向 `Index` 腰斩，也防止宿主在已知尾注后新增段落时漏剥残留。
 4. **拆分引用与代码噪声入 `quoted_context`**：将以下片段全部拆出存入独立的 `quoted_context` 字段，**不计入 `clean_human_text` 字数，也严禁作为 `human_quote` 候选池**：
    - Markdown 代码围栏（`` ```...``` ``）；
    - `<pasted_content>...</pasted_content>` 与 `<message-quote>...</message-quote>`；
@@ -70,30 +81,43 @@ type Reader interface {
    - CLI Slash 命令展开模板文本；
    - 超长日志行（如单行 `> 300` 字符的堆栈、JSON dump 或时间戳日志段）。
 
-### Step 4：单便签级权威确认硬锁与取代链校验
-同一父会话及其派出的 `worker` 子会话可关联为一个工作单元（Episode $E$），但**定论确认权精确到单张便签**，不搞整单元连坐或放水：
+### Step 4：单便签级权威确认硬锁、极短拍板双锚点与取代链权威门禁
+同一父会话及其派出的 `worker` 子会话可关联为一个工作单元（Episode $E$），但**定论确认权精确到单张便签**：
 - **每张 `status_tag == 'decided'` 的 `event_notes`** 与 **每条写入 `slot_rules` 的规则**，必须单独绑定一个 `authority_anchor`：
-  1. Go 写入层校验 `authority_anchor` 指向本次输入消息池中 `author_kind == 'human'` 的真实消息（或显式人类触发的 `h8s_record` / 已批准的 `proposal`）；
-  2. 当 `human_quote` 非空时，Go 层将 `human_quote` 与目标消息的 `clean_human_text` 同做空白折叠与全半角引号归一化，**强校验 `human_quote` 必须是 `clean_human_text` 的真实子串**；未通过校验说明模型编造或误摘了机器/引用文本，直接打回或降级；
-  3. **纯 Worker 提交降级铁律**：若仅有 `worker` / 代理的真实文件改动或 `git commit`，但无对应人类消息确认，即使模型输出 `decided`，Go 写入层**强制将其降级为 `implemented_unverified`**（`actor_kind = 'worker'` 或 `'main_agent'`），且严禁自动写入 `slot_rules`；既无落地也无人类确认的强制标 `proposed_unconfirmed`。
-- **取代链校验**：若新便签声明推翻或修订某条既有有效便签，写入 `supersedes_id` 指向旧便签 `id`（Go 校验目标存在且非自身）。
+  1. Go 写入层校验 `authority_anchor` 指向本次输入消息池中 `author_kind == 'human'` 的真实原片消息 `h8c://<node>/<session_key>[@r<rev>]#id<msg_id>`（或终端人工 `cli://`、Hub 已回绑真人的 MCP 操作、已批准 `proposal`、`legacy://`）；
+  2. **极短人类拍板（`< 12` 字）双锚点规则**：当确认消息的净长 `utf8.RuneCountInString(clean_human_text) < 12`（如「可以」「按照b吧」「行」「同意」）时：
+     - `authority_anchor` 指向该真人确认消息；
+     - `human_quote` 强制置空 `""`（避免展示毫无语境的“行”）；
+     - `anchors_json` **强制同时纳入「紧邻的前一条助手方案消息锚点 + 该真人确认消息锚点」**，使回溯原文一步看到完整方案与拍板；
+  3. **非空 `human_quote` 宽容归一化核验**：当 `human_quote` 非空时，Go 层将 `human_quote` 与目标消息的 `clean_human_text` 同做 **Unicode NFKC + 去全部空白字符**（及全半角引号）归一化并做子串判定；若仍非子串，**仅清空 `human_quote = ""` 并记编译告警，保留 `status_tag = 'decided'` 不回滚、不降级**（因为 `authority_anchor` 本身已铁证真实人类在场确认）；
+  4. **纯 Worker 提交降级铁律**：若仅有 `worker` / 代理的真实文件改动或 `git commit`，无对应人类消息确认，即使模型输出 `decided`，Go 写入层**强制将其降级为 `implemented_unverified`**（`actor_kind = 'worker'` 或 `'main_agent'`），且严禁自动写入 `slot_rules`；既无落地也无人类确认的强制标 `proposed_unconfirmed`。
+- **`supersedes_id` 权威等级门禁**：
+  - 新便签声明推翻或修订某条既有有效便签时写入 `supersedes_id`（Go 校验目标存在且非自身）；
+  - **只有有效（`retracted = 0 AND redacted = 0`）且 `status_tag == 'decided'` 的新卡**，才能在默认开场与 `h8s recall` 中遮蔽其指向的旧 `decided` 卡；`proposed_unconfirmed` / `implemented_unverified` 严禁遮蔽现行定论！
 
 ---
 
-## 三、双通道门控（提取门控 + 去重摩擦分 `Friction(E)`）与每日全批日折
+## 三、双通道门控、极短拍板闭环与状态幂等分域日折
 
-v1 的单一算术 `Surprise(E)` 存在两大致命反转：**安静的重大人生/架构拍板（无报错、无改文件）得 0 分沉底**，而**死循环编译报错刷爆分数挤占主干**。v2 将其彻底拆分为相互解耦的双通道与全批择优日折：
+为彻底消灭“安静重大拍板得 0 分沉底”与“编译报错刷屏挤占主干”的反转，采用相互解耦的双通道门控与基于 DB 状态的分域日折：
 
-### 通道 A：提取门控（Recall-First —— 宁可多抽短卡，绝不漏掉安静拍板）
+### 通道 A：提取门控（Recall-First —— 宁可多抽短卡，绝不漏掉安静拍板与极短确认）
 
-非自动化静默会话只要满足以下 **4 个条件中的任意 1 条**，即进入 `extract_episode`（其余记 `episodes(status='skipped_quiet')` 跳过）：
+满足以下任意条件的非静默单元进入 `extract_episode`（其余记 `episodes(status = 'skipped_quiet')`）：
 1. **显式记录**：单元内发生过 `h8s_record` 调用；
-2. **实质改动**：单元内存在真实文件修改或 `git commit`；
-3. **有效人类交流或决断转向**：单元内 `author_kind == 'human'` 的 `clean_human_text` 满足任一：
+2. **首句为代理/定时但后续有真人接管**：首条消息为 `agent` 或 `schedule`，且后续出现 **`>= 1` 条 `author_kind == 'human'`** 轮次 → **100% 入场**；
+3. **有效人类交流、极短拍板回复或决断转向**：单元内 `author_kind == 'human'` 的 `clean_human_text` 满足任一：
    - 有效人类轮次 `>= 2` 轮；或
    - 累计 `clean_human_text` 净字数 `>= 40` 个 Unicode 字符；或
-   - 在**任意轮次（含首句 `seq >= 0`）**命中词边界 / 句式级决断转向模式（默认中英模式：`决定了|定下来|全停|停掉|放弃|改用|改期|不做了|重来|撤回|(?i)\b(scratch that|abort|cancel all|switch to)\b`，可在 `config.json` 扩展；**严禁**裸子串匹配 `是不是 / 要不要 / 等等` 等高频口语疑问词造成误报）。由此保证**纯聊天一句话重大拍板（即使 0 文件改动、仅 1 轮对话）100% 入场**！
-4. **工程受挫阈值**：去重摩擦分 `Friction(E) >= 1.2`。
+   - **紧跟在助手提问或列方案轮之后的短人类回复**；或
+   - 命中日常极短拍板词模式：`^(行|好|可以|同意|批准|驳回|算了)[。！!]*$|按(照)?\s*[A-Za-z0-9一二三四]`；或
+   - 在**任意轮次（含首句 `seq >= 0`）**命中句式级决断转向模式（默认：`决定了|定下来|全停|停掉|放弃|改用|改期|不做了|重来|撤回|(?i:\b(scratch that|abort|cancel all|switch to)\b)`，可在 `config.json` 扩展；**严禁**裸匹配 `是不是 / 要不要 / 等等` 等高频口语疑问词）；
+4. **实质改动或工程受挫**：
+   - 有真人参与的会话发生真实文件修改、`git commit` 或去重摩擦分 `Friction(E) >= 1.2`；
+   - **纯自动 / 纯 `worker` 会话噪音禁令**：**零人类轮次（`human_turns == 0`）的纯自动或纯 `worker` 会话，绝不产出无主 `event_notes` 噪音**——仅当去重摩擦分 `Friction(E) >= 1.2`（或 $N_{\text{uniq\_err}} \ge 2$ / $N_{\text{streak}} \ge 1$）时入场，且只允许沉淀/更新 `marks` 机制印记。
+
+**跨静置窗口续聊自动补读只读上下文**：
+- 当一个长会话跨越静置窗口产生新分段（`first_seq > 0`），例如前一分段末尾助手刚列出 A/B/C 三个方案、一小时后真人只回了一句「按照 b 吧」：调用 `extract_episode` 时，Go 层自动从 `source.Reader` 补读**上一分段末尾 `2` 条消息**放入独立的只读 `prior_context` 栏（Prompt 明令**禁止为 `prior_context` 重复提取旧便签，仅用于消解“按 B 吧”指代内容及提供前一条助手方案锚点**）。
 
 ### 通道 B：去重摩擦分 `Friction(E)`（捕捉真撞墙与痛觉沉淀）
 
@@ -107,87 +131,141 @@ $$\text{Friction}(E) = F_{\text{err}}(E) + F_{\text{corr}}(E) \quad \in [0,\; 6.
    - $N_{\text{streak}}$：同一 `(tool, error_signature)` 连续撞墙 $\ge 2$ 次的受挫串个数。
 2. **人类中途纠偏/转向项 $F_{\text{corr}}$**：
    $$F_{\text{corr}} = \min\Big(3.5,\; 1.2 \times N_{\text{redirect}}\Big)$$
-   - $N_{\text{redirect}}$：`seq > 0` 的 `clean_human_text` 命中句式级纠偏/否定转向模式（同样严禁裸匹配 `是不是 / 要不要 / 等等`）的轮次数；$N_{\text{redirect}} \ge 1$ 时同时在 `episodes` 记 `has_human_redirect = 1` 供 Stage 2 碰撞计数使用。
+   - $N_{\text{redirect}}$：`seq > 0` 的 `clean_human_text` 命中句式级纠偏/否定转向模式（严禁裸匹配 `是不是 / 要不要 / 等等`）的轮次数；$N_{\text{redirect}} \ge 1$ 时在 `episodes` 记 `has_human_redirect = 1` 供 Stage 2 碰撞计数使用。
 
-**子会话痛觉回传与防漂移并键**：只要关联的 `interactive` 或 `worker` 子会话出现 $N_{\text{uniq\_err}} \ge 2$ 或 $N_{\text{streak}} \ge 1$，`extract_episode` 将撞墙特征与破局点写入 `pain_summary`，并在 `enable_marks = true` 时更新 `marks`（初始效价 $-\min(1.0, 0.3 + 0.15 N_{\text{uniq\_err}} + 0.2 N_{\text{streak}})$）。Go 写入层对 `trigger_key` 归一化并计算与已有 `marks` 的 `match_tokens` Jaccard 相似度，**`>= 0.5` 自动并入旧键**。
+**子会话痛觉回传与防漂移并键**：只要关联的 `interactive` 或 `worker` 子会话出现 $N_{\text{uniq\_err}} \ge 2$ 或 $N_{\text{streak}} \ge 1$，有真人参与的单元将撞墙特征写入 `pain_summary`、无真人 `worker` 单元仅沉淀 `marks`（初始效价 $-\min(1.0, 0.3 + 0.15 N_{\text{uniq\_err}} + 0.2 N_{\text{streak}})$）。Go 写入层对 `trigger_key` 归一化并计算与已有 `marks` 的 `match_tokens` Jaccard 相似度，**`>= 0.5` 自动并入旧键**。
 
-### 每日全批择优日折（`fold_trunk`）
+### 状态幂等、按 `(day_local, domain)` 分域日折（`fold_trunk`）
 
-- **不再按算术报错分机械截断**：每日收口（以及补传历史日收口）时，把该日全部新产出的有效 `event_notes` 摘要（通常数条至十余条）**一次性整批**交给 `fold_trunk`。
-- 生成当日 **`1 ~ 3` 条** `L0` 节点（每条 `<= 140` 字），确保近 10 天活跃 `L0` 总量稳稳装入开场预算分桶。
-- 提示词契约强制规定：**优先保留人类方向性拍板、战略/生活重大转向与跨项目里程碑**，不让常规编译报错琐事挤占主干；每条 `L0`（以及周折 `L1`、月折 `L2`）显式标注 **`domain IN ('work', 'life')`**，供代码仓 `repo:*` 开场精准过滤。
-
----
-
-## 四、双时间轴防倒灌、幂等 `slot_rules` Upsert 与 `h8c` 脱敏
-
-1. **发现顺序与业务时间分离**：
-   - `episodes` 按会话记录 `last_msg_id` 与 `content_rev`，离线移动设备晚几天同步上来的旧会话必然被 `ScanCandidates` 捕获；
-   - `event_notes.occurred_at` 取该决策/事件对应消息的真实时间戳（转换到实例配置时区得 `day_local`），严禁用编译时刻 `time.Now()` 冒充；
-   - 补录历史日若所在自然周已完成 `L1` 周折，则追加一条同周补充节点，不污染近两日主干。
-2. **现行槽位规则拍板真时防倒灌与 100% 幂等 Upsert**：
-   - `slot_rules.decided_at` 必须取**拍板那条消息本身的真实时间戳**（绝不取会话末尾闲聊时间戳！）；
-   - 执行以下幂等 Upsert SQL：
-   ```sql
-   INSERT INTO slot_rules (
-     slot_key, category, scope_filter, statement, premise,
-     previous_statement, anchor, decided_at, active
-   ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 1)
-   ON CONFLICT(slot_key) DO UPDATE SET
-     previous_statement = CASE
-       WHEN excluded.statement <> slot_rules.statement THEN slot_rules.statement
-       ELSE slot_rules.previous_statement
-     END,
-     category     = excluded.category,
-     scope_filter = excluded.scope_filter,
-     statement    = excluded.statement,
-     premise      = excluded.premise,
-     anchor       = excluded.anchor,
-     decided_at   = excluded.decided_at,
-     active       = 1
-   WHERE excluded.decided_at >= slot_rules.decided_at;
-   ```
-   - 效果保障：① 首次写入 `A` → 更新为 `B` 时 `previous_statement` 记录 `A`；② 幂等重放相同 `B` 时 `excluded.statement <> slot_rules.statement` 为假，`previous_statement` 依然完好保留 `A` 不丢失；③ 停用槽位（`active = 0`）写入新规 `C` 时 `active` 正常复活为 `1` 且同步刷新 `category` 与 `scope_filter`；④ 晚传的更旧拍板因 `decided_at` 更小被 `WHERE` 直接拦截，只留历史 `event_notes` 不倒灌现行规则。
-3. **防键名漂移约束**：
-   - `extract_episode` 与 `iterate_subject` 的 Prompt 强制注入当前全量活跃 `slot_rules` 键目录（`<= 80` 条）与活跃 `marks` 键目录；
-   - 后台编译（`extract_episode`）**只允许更新已有 `redline / intentional` 槽位**（且必须带人类 `authority_anchor`）；**新建** `redline / intentional` 槽位必须走显式 `h8s_record` 或经人类批复的 `proposals`。
-4. **消费 `h8c` 遗忘/清除事件的 `redacted` 脱敏机制**：
-   - `compile` 每次先调 `Reader.ScanForgotten()`，对已遗忘/清除的会话或锚点写入 `tombstones`（防止后续重编译诈尸），并将引用该锚点的既有 `event_notes` 与 `trunk_nodes` 置 `redacted = 1`；
-   - 所有读取查询自动排除 `redacted = 1` 行，且导出 `snapshot.db` 时跳过/清洗 `redacted = 1` 行，使敏感记录从边缘快照中彻底消失。
+- **完全基于 DB 状态判定（彻底消除中途崩溃漏折与日内叠罗汉）**：
+  - 不再依赖内存里“本轮新增了哪些日期”，而是每次 Stage 1 直接查 `spine.db`：找出所有存在「**有效（`retracted = 0 AND redacted = 0`）且未被任何活跃 `L0` 节点（`level = 0 AND folded_into IS NULL AND superseded_by IS NULL AND redacted = 0`）的 `covered_ids_json` 覆盖的 `event_notes`**」的 **`(day_local, domain)`** 分组；
+  - 对每个待折 `(day_local, domain)` 分组，读取该日该域**全部**有效 `event_notes` 摘要，按 **`work` 与 `life` 独立调用** `fold_trunk`，产出该日该域 **`1 ~ 3` 条**无主语干练纪实 `L0` 节点（`<= 140` 字，无 `voice` 列，优先保留人类方向性拍板与重大转折）；
+  - 在**同一 SQLite 事务**内插入新 `L0` 节点（`covered_ids_json` 记入全部被覆盖的 `event_notes.id`），并把该 `(day_local, domain)` 下此前已有的活跃旧 `L0` 批量更新 **`superseded_by = <new_l0_id>`**，保证日内多次编译永不叠罗汉、任意时刻崩溃重启 100% 幂等补齐。
+- **周折 `L1` / 月折 `L2` 锚点继承**：到期折叠 `L1`（`> 14d` 未钉选 `L0`）与 `L2`（`> 90d` `L1`）同样分 `work / life` 两域独立执行；生成的 `L1 / L2` 节点 `anchors_json` 必须继承底层代表性叶子原片锚点（`h8c://...#id<N>` / `git://...` / `legacy://...`），`covered_ids_json` 记录被覆盖的下层节点 ID 供级联脱敏追踪。
 
 ---
 
-## 五、二段式 `h8s compile` 与碰撞驱动三环自迭代（`iterate_subject`）
+## 四、双时间轴防倒灌、MCP 延迟回绑与原地脱敏级联
 
-v2 彻底删除按空闲天数（`days_idle`）触发的独立 `h8s wake` 命令、`wake_state` 表、空醒退避倍率与全文只加不读的三源积分列（`world_score` 等），改为**同一单写者锁（`compile.lock`）内的二段式 `h8s compile`**：
+### 1. 发现顺序与业务时间分离
+- `episodes` 按会话记录 `(first_seq, last_seq, last_msg_time)`，离线移动设备晚几天同步上来的旧会话必然被 `ScanCandidates` 捕获；
+- `event_notes.occurred_at` 取决策/事件对应消息的真实时间戳（按实例配置时区换算得 `day_local`），严禁用编译时刻 `time.Now()` 冒充；
+- 补录历史日若所在自然周已完成 `L1` 周折，则触发该周同域的补充节点或取代周折，不污染近两日主干。
 
-### Stage 1：确定性提取、应用人类操作与每日折叠
-1. 消费所有边缘/本机提交的 `outbox.jsonl`（写入 `session_bindings`、`open_works`、显式 `slot_rules`、`event_notes`、撤回 `retracted`、以及人类对 `proposals` 的批复——批复 `approved` 时在同一事务内原子应用 `payload_json` 到目标表！），并在 `processed_ops` 记账；
-2. 消费 `ScanForgotten()` 执行 `tombstones` 与 `redacted = 1` 脱敏；
-3. 按 `episodes` 扫描静置候选会话 → 短只读事务拷消息 → 全轮次信封清洗 → 双通道门控 → `extract_episode` 落盘 `event_notes` / `marks` / 已有规则更新；
-4. 对新增有效便签的日期批量执行 `fold_trunk` 生成 `1 ~ 3` 条 `L0`（以及到期自然周 `L1` / 自然月 `L2` 折叠）。
+### 2. `slot_rules` 拍板真时 `decided_at > 0` 幂等 Upsert 与 `retract` 退役
+- `slot_rules.decided_at` 必须取**拍板那条消息或操作本身的真实时间戳**（Go 层拒绝新建 `decided_at <= 0` 的规则；SQL Upsert 同时在 `WHERE` 加 `excluded.decided_at > 0` 守底，防止无时间戳旧记录覆盖现行规则）：
+```sql
+INSERT INTO slot_rules (
+  slot_key, category, scope_filter, statement, premise,
+  previous_statement, authority_anchor, decided_at, active
+) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, 1)
+ON CONFLICT(slot_key) DO UPDATE SET
+  previous_statement = CASE
+    WHEN excluded.statement <> slot_rules.statement THEN slot_rules.statement
+    ELSE slot_rules.previous_statement
+  END,
+  category         = excluded.category,
+  scope_filter     = excluded.scope_filter,
+  statement        = excluded.statement,
+  premise          = excluded.premise,
+  authority_anchor = excluded.authority_anchor,
+  decided_at       = excluded.decided_at,
+  active           = 1
+WHERE excluded.decided_at > 0
+  AND excluded.decided_at >= slot_rules.decided_at;
+```
+- **规则退役（`retract` 作用对象 `slot:<slot_key>`）**：
+```sql
+UPDATE slot_rules
+SET active = 0,
+    authority_anchor = ?,
+    decided_at = ?
+WHERE slot_key = ?
+  AND ? > 0
+  AND ? >= decided_at;
+```
+- 效果保障：① `A -> B` 时 `previous_statement` 记为 `A`；② 同句重放 `B` 时 `previous_statement` 仍保 `A`；③ 传 `decided_at = 0` 或更早时间戳被 `WHERE` 静默拦截不覆盖；④ `retract` 置 `active = 0` 后腾出红线 250 tokens 预算，后续写入更晚 `decided_at` 的新规 `C` 时 `active` 正常复活为 `1` 并刷新 `category` 与 `scope_filter`。
+- **防键名漂移**：`extract_episode` 与 `iterate_subject` 的 Prompt 注入当前全量活跃 `slot_rules`（`<= 80`）与 `marks` 键目录；后台 `extract_episode` 只允许更新已有 `redline / intentional`，禁止静默新建。
+
+### 3. MCP 实时操作（`@t<unix_ms>`）的 6 小时延迟权威回绑
+- 终端人工直敲 `h8s record` / `h8s core edit`（`origin = "cli"`）携带 `cli://<node>@t<unix_ms>`，天然具备人类权威，Stage 0 立即落库；
+- 会话进行中由 MCP `h8s_record`（`origin = "mcp"`）发起的操作携带 `h8c://<node>/<session_key>@t<unix_ms>`：
+  - 非权威操作（如 `handoff` 写入 `open_works`、`proposed_unconfirmed` 便签）可由 Stage 0 立即落库；
+  - **需要人类权威的操作**（新建/修改 `redline | intentional`、`decided` 便签、`proposal` 批复、`retract`）严禁仅凭 Agent 自称直接放行：
+    1. 若 `h8c` 中该 `session_key` 的原片尚未同步覆盖到 `op.created_at`，该 `op` 留在 `$H8S_DATA_DIR/inbox/` 等待（最长等待 **`6 小时`**，本地边缘开场叠加显示 `[待核]`）；
+    2. 原片到位后，Hub 检索该会话在 `created_at` 之前紧邻的 `author_kind == 'human'` 消息 `#id<msg_id>` 自动回绑为 `authority_anchor`，并核验 `human_quote`（若非空）；
+    3. 若原片已覆盖 `created_at` 却查无任何对应人类消息（如纯 Worker / Agent 擅自调 MCP 试图自批提案或篡改红线），或超过 6 小时仍无人类在场证据，立即拒绝并写入 **`processed_ops(status = 'rejected', reason = 'missing_human_authority')`**，同时清理该 `inbox` 文件，彻底堵死越权漏洞。
+
+### 4. 消费 `h8c` 显式遗忘的原地脱敏与派生级联（解锁原生 `VACUUM INTO`）
+- `ScanForgotten()` **仅识别 `session_state.purged = 1`（及本机 `pending_forget = 1`）**，绝不误判源端 30 天常规清理（`deleted = 1` / `gone = 1`）；
+- 对命中的遗忘会话或锚点，在同一编译事务内执行四级清理：
+  1. **墓碑登记**：写入会话级/锚点级 `tombstones`，防止后续重编译诈尸；
+  2. **原地擦除便签与 `L0` 主干**：利用 `event_notes_immutable` 与 `trunk_nodes_immutable` 触发器开放的单向脱敏通道（`old.redacted = 0 -> new.redacted = 1`），在同一 `UPDATE` 中把命中的 `event_notes`（`title / decision / tech_why / human_quote / premise / pain_summary` -> `'[redacted]'` 或 `''`、`authority_anchor = NULL`、`anchors_json = '[]'`、`retracted_reason = ''`）与 `L0` `trunk_nodes`（`summary_text = '[redacted]'`、`anchors_json = '[]'`、`pinned = 0`）原地擦除，且不可逆转回 `redacted = 0`；
+  3. **派生级联清理**：
+     - 沿 `trunk_nodes.covered_ids_json` 递归查找覆盖了被擦除便签或下层节点的 `L1 / L2` 折叠主干，同样执行原地脱敏；
+     - 沿 `note://`（及直接锚点）查找引用被擦除便签的未决 `proposals`，置 `status = 'expired'` 并清洗其敏感摘要与锚点；同步清理仅剩失效锚点的 `open_works` / `marks` / `threads`；
+     - 若 `core_files`（`self.md` / `counterpart.md`）中某行引用了被擦除的 `note://<id>`，在 `logs/compile-YYYY-MM.jsonl` 与 `h8s status` 发出显眼告警提示人工执行 `h8s core edit` 审阅修订；
+  4. **原生 `VACUUM INTO` 导出快照**：由于敏感正文已在 `spine.db` 内原地擦除，Hub 直接执行原生 `VACUUM INTO '<tmp>'`（设置 `PRAGMA journal_mode = DELETE`）即可产出零敏感残留、全部触发器与 `supersedes_id` 外键完好的只读快照；并在原子更新 `latest.db.zst` / `latest.meta.json` 前强制执行 **`fsync + PRAGMA quick_check (== ok) + sha256`** 自检。
+
+---
+
+## 五、三段式 `h8s compile` 与碰撞驱动三环自迭代（`iterate_subject`）
+
+彻底删除按空闲天数（`days_idle`）触发的独立 `h8s wake`、`wake_state` 表与空醒退避倍率，全部收归同一单写者锁（`compile.lock`）内的**三段式 `h8s compile`**（支持 `--stage0-only` 快速落账模式）：
+
+### Stage 0：0-LLM 确定性快速落账与逆熵收口（收到新 `inbox/` 文件后 `<= 60s` 内执行，毫秒级）
+1. **同步解耦**：Hub 端 `h8s stdio-sync` 收到边缘 `outbox` 后，**只做一件事——按 `op_id` 原子写入 `$H8S_DATA_DIR/inbox/<op_id>.json`**（绝不等待或抢占 `compile.lock`，可顺带返回尚未进快照的轻量 `hub-overlay.jsonl`）；
+2. **消费就绪操作**：Hub 守护循环检测到新 `inbox/` 文件（或本机 `outbox.jsonl` 有新增）后，获取 `compile.lock` 执行 Stage 0：
+   - 跳过已在 `processed_ops` 中的重复 `op_id`（幂等）；
+   - 消费就绪的 `session_bind`、`handoff`、`rule`、`note`、`retract`、`proposal`（批复 `verdict = "approve"` 时校验 `expected_created_at` 与目标规则未漂移后同事务原子应用 `payload_json`）、`core_edit`；
+   - 对原片尚未到位、需人类权威的 MCP `@t<unix_ms>` 操作保留在 `inbox/` 中等待回绑（超 6 小时转 `rejected`）；
+   - 无论成功应用还是校验拒绝（超预算、缺人类权威、目标过期、凭据拦截），均落盘 `processed_ops(op_id, kind, status='applied'|'rejected', reason, processed_at)`，彻底消灭毒 `op`；
+   - 若晚到的 `session_bind` 权威 `scope / persona_mode` 推翻了先前兜底归属，按 Section I.2 修正；
+3. **三张动态开场表自动逆熵收口（0-LLM 确定性推进）**：
+   - `open_works`：`status = 'open'` 且 `now - updated_at > 14d` → 自动归档为 `status = 'done'`（`> 72h` 在 `h8s open` 自动降权并标 `[陈旧 >72h]`）；
+   - `proposals`：`status = 'pending'` 且 `now - created_at > 14d` → 自动置 `status = 'expired'`；
+   - `threads`：`status = 'open'` 且 `now - updated_at > 30d` 无新证据 → 自动置 `status = 'dormant'`；
+4. 若本轮 Stage 0 有任何状态变更，递增 `meta['rev']` 并导出经 `fsync + quick_check + sha256` 校验的新快照，使跨机交接与人工拍板规则在 1 分钟内全网同步。
+
+### Stage 1：增量原片提取与状态幂等分域日折
+1. 消费 `Reader.ScanForgotten()` 执行原地脱敏与级联清理，并复检 `inbox/` 中等待原片回绑的 MCP 权威操作；
+2. 按 `episodes` 扫描静置候选会话 → 通过 `control.sock` 读消息 → 全轮次信封清洗 → 双通道门控 → `extract_episode`（跨窗口分段自动补读前段末 2 条只读上下文，凭据命中原地打码 `[REDACTED_SECRET]`）落盘 `event_notes` / `marks` / 已有规则更新；
+3. 按 DB 未覆盖状态查出全部待折 `(day_local, domain)` 分组，分 `work` / `life` 独立执行 `fold_trunk`（同事务插入新 `L0` 并批量 `superseded_by` 旧活跃 `L0`）及到期自然周 `L1` / 自然月 `L2` 折叠。
 
 ### Stage 2：碰撞驱动的三环自迭代（`iterate_subject`，仅 `enable_self_iteration = true`）
 
-- **纯算术碰撞触发门控（0 Token 检查，无真碰撞绝不调用模型）**：
-  统计自 `meta['last_iteration_at']` 以来新落盘的实质碰撞，**仅当满足以下任一阈值**时才发起 **1 次** `iterate_subject` 调用：
-  1. 新增有效 `event_notes` 中 `status_tag = 'decided'` 或 `kind = 'pitfall'` 累计 **`>= 4` 条**；或
-  2. 新增 `episodes` 中含人类纠偏/转向（`has_human_redirect = 1`）的工作单元累计 **`>= 2` 个**；或
-  3. 任意一条 `marks(is_self_friction = 1)` 在本批编译中再次被命中刷新且累计 **`hit_count >= 3`**。
-  - 若三天没人说话、没有新碰撞：满足条数为 0，**0 Token 直接跳过，绝不在真空里空闲空醒自嗨**。
+- **纯状态 SQL 碰撞触发门控（0 Token 检查，无真碰撞绝不调用模型）**：
+  读取 `last_iter = CAST(COALESCE((SELECT v FROM meta WHERE k = 'last_iteration_at'), '0') AS INTEGER)`，**仅当以下 3 条纯状态 SQL 中任一条达标**时，才发起 **1 次** `iterate_subject` 调用（若三天没人说话或无新碰撞：满足数为 0，**0 Token 直接跳过，零空闲空醒**）：
+  ```sql
+  -- 条件 ①：新增有效决断或踩坑便签 >= 4 条
+  SELECT COUNT(*) FROM event_notes
+  WHERE sealed_at > :last_iter
+    AND retracted = 0 AND redacted = 0
+    AND (status_tag = 'decided' OR kind = 'pitfall');
 
-- **单次 `iterate_subject` 闭环三层自迭代（全部在 Go 硬护栏校验后落入同一事务）**：
-  1. **环 ① · 认知假设自迭代（`threads` 表，活跃 `open <= 5` 条）**：
-     - 强制先拿本批真实新便签逐条核对所有 `status = 'open'` 的 `threads.falsify_if`：命中反例当场标 `falsified` 诚实认错结案；命中预期标 `confirmed`；若本批跨事件浮现值得持续追踪的新异常，在 `<= 5` 限额内立新 `thread`（必填可证伪条件 `falsify_if` 与真实锚点）。
-  2. **环 ② · 双轴心核新陈代谢（`core_files` 的 `self.md` / `counterpart.md`）**：
-     - 严格执行硬字数上限（`self.md <= 350` 字，`counterpart.md <= 450` 字）、单次改动 `<= 2` 行、冷却锁（`self.md >= 72h`、`counterpart.md >= 24h`）、新增/改写行必带 `>= 2` 个不同日期 `note://` 锚点、以及反腐化 + 凭据正则硬闸；
-     - **强制代谢**：接近字数上限时必须主动合并或淘汰已过时的旧认知，绝不允许突破硬限；每轮变更同步写入 `core_diffs` 审计表。
-  3. **环 ③ · 痛觉泛化与自身规则/结构调整提案（`marks` + `proposals` 表，活跃 `pending <= 2` 条）**：
-     - 将跨项目复现的机制暗礁或交互摩擦泛化升级写入/并入 `marks`；
-     - 当本批新事实证伪某条现行 `slot_rules` 的 `premise`（规则已过时），或某条 `is_self_friction = 1` 印记累计 `>= 3` 次，或跨多日浮现应升格为红线/封条的稳定模式时，生成带锚点证据与结构化 `payload_json` 的调整提案写入 `proposals`（超过 `pending <= 2` 硬上限时拒收，先等人类处理存量提案）；
-     - 提案只在下一次交互主会话开场末尾安静展示，经人类一句话确认或驳回（通过 `h8s_record(action="proposal")`）后原子应用或归档。
+  -- 条件 ②：新增含人类中途纠偏/转向的已编译工作单元 >= 2 个
+  SELECT COUNT(*) FROM episodes
+  WHERE updated_at > :last_iter
+    AND status = 'compiled'
+    AND has_human_redirect = 1;
 
-Stage 1 + Stage 2 完成后，递增 `meta['rev']`（并更新 `meta['last_iteration_at']` 若触发了 Stage 2），用 `VACUUM INTO`（`journal_mode=DELETE`）导出只读快照、压缩为 `snapshots/latest.db.zst` 并原子刷新 `snapshots/latest.meta.json`。
+  -- 条件 ③：存在自上次迭代后新增命中且累计 hit_count >= 3 的自身摩擦印记
+  --         （且 Go 层核验距上次为该 trigger_key 生成提案后有新增命中，且同 target_key 不处于驳回 7 天冷却期）
+  SELECT COUNT(*) FROM marks
+  WHERE last_hit_at > :last_iter
+    AND is_self_friction = 1
+    AND hit_count >= 3;
+  ```
+- **显式能力标志注入与单子项剥离事务提交**：
+  - 调用 `iterate_subject` 前，Go 层按冷却锁与当前配额算出并显式向 Prompt 注入三个布尔/整数标志：**`self_edit_allowed`**、**`counterpart_edit_allowed`**、**`remaining_proposal_slots`**（当 `persona_core = false` 时两者均为 `false` 并完全跳过心核微改）；
+  - 单次调用闭环三层自迭代：
+    1. **环 ① · 认知假设自迭代（`threads`，活跃 `open <= 5`，标注 `domain`）**：先拿本批新便签逐条核验全部 `open` `threads.falsify_if`，命中反例当场标 `falsified` 认错结案，命中预期标 `confirmed`；在配额内可立新 `thread`；
+    2. **环 ② · 双轴心核新陈代谢（`core_files` 的 `self.md` / `counterpart.md`）**：受 Go 唯一配额层硬字数（`350 / 450`）、单次改动 `<= 2` 行、冷却锁（`72h / 24h`）、`>= 2` 跨日 `note://` 锚点及 `core_files` 反腐化 + 凭据正则硬闸约束，同步写 `core_diffs`；
+    3. **环 ③ · 痛觉泛化与调整提案（`marks` + `proposals`，活跃 `pending <= 2`，标注 `domain`、`kind`、`reason`）**：泛化并键跨仓机制印记，并在前提证伪（`premise_falsified`）、稳定模式浮现（`stable_pattern`）或自身摩擦达标（`self_friction`）时产出带结构化 `payload_json` 的提案（同 `target_key` 被驳回后 `7` 天内禁止重复提案）；
+  - **单子项剥离（不整批回滚）与同事务水位推进**：Go 校验层对个别超限、冷却违规或缺少跨日锚点的子项执行**单子项剥离并写入审计日志**，其余全部合规子项连同 **`meta['rev'] + 1`**、**`meta['last_iteration_at'] = now`** 与 **`meta['stage2_fail_streak'] = 0`** 在**同一 SQLite 事务**内原子提交；
+  - **故障退避**：仅当发生网络/传输或 JSON 解析级异常时递增 `meta['stage2_fail_streak']`（连续失败上限 `<= 2` 次即退避至下一编译周期，不阻塞 Stage 0/1 与快照导出）。
+
+Stage 1 / Stage 2 有变更完成后，执行原生 `VACUUM INTO`（`journal_mode = DELETE`）+ `fsync + PRAGMA quick_check + sha256`，压缩生成 `snapshots/latest.db.zst` 并原子替换 `snapshots/latest.meta.json`。
 
 ---
 
@@ -195,7 +273,7 @@ Stage 1 + Stage 2 完成后，递增 `meta['rev']`（并更新 `meta['last_itera
 
 ### 1. 无状态单轮结构化接口
 
-全系统所有实时热路径（`h8s open`、`h8s hook`、`h8s recall`、`h8s record`、`h8s sync`）**100% 零 LLM**；冷路径（`h8s compile`）全部是单轮「确定性输入包 + 严格 JSON Schema → 结构化 JSON → Go 硬护栏校验落库」。因此不引入任何厂商 SDK，仅定义薄接口：
+全系统所有实时热路径（`h8s open`、`h8s hook`、`h8s recall`、`h8s record`、`h8s sync`）与 Stage 0 **100% 零 LLM**；冷路径（Stage 1/2）全部是单轮「确定性输入包 + 严格 JSON Schema → 结构化 JSON → Go 硬护栏校验落库」。不引入任何厂商 SDK，仅定义薄接口：
 
 ```go
 package llm
@@ -206,7 +284,7 @@ type Generator interface {
 
 type Request struct {
     TaskName    string          // "extract_episode" | "fold_trunk" | "iterate_subject"
-    System      string          // 简短任务契约
+    System      string          // 首行强制硬编码 <!-- h8s:compiler-internal --> 不可关闭哨兵
     Prompt      string          // 组装好的纯文本输入包
     JSONSchema  json.RawMessage // 严格输出结构定义
     MaxTokens   int             // 硬上限
@@ -221,18 +299,26 @@ type Response struct {
 }
 ```
 
-### 2. 两个内置零依赖驱动与单模型默认配置
+### 2. 两个内置零依赖驱动、单模型默认配置与 `exec` 子进程协议
 
-v1 仅内置 **2 个纯 Go 标准库零依赖驱动**，并采用**默认单模型配置块**（同一实例用同一个主力模型跑提取、日折与自迭代，配置极简且保持主体文风一致）：
+内置 **2 个纯 Go 标准库零依赖驱动**，并采用**默认单模型配置块**（同一实例用同一主力模型跑提取、日折与自迭代，保持配置极简与文风一致）：
 
-1. **`exec`**：通过标准库 `os/exec` 启动本机已登录的 CLI 或封装脚本（如 `agy` / `claude -p` / `codex` 等，复用本机已有订阅，零额外 API Key 计费），将 `Prompt` 与 Schema 传入、从 `stdout` 读回严格 JSON；
-2. **`openai_compat`**：通过标准库 `net/http` 调用标准 OpenAI 兼容 `json_schema` 接口，一行 `base_url` 通吃 OpenAI、Gemini OpenAI 兼容端点、DeepSeek、OpenRouter 及本地 Ollama / vLLM / llama.cpp。
+1. **`exec`（本机已登录 CLI / 封装脚本驱动）**：
+   - **子进程标准契约**：Go 通过 `os/exec` 启动配置的 `command`，将序列化后的 **`llm.Request` JSON 写入子进程 `stdin`**；从 **`stdout` 读取严格结构化 JSON**（支持直接返回符合 `JSONSchema` 的纯 JSON，或返回 `{"raw_json": {...}, "model_id": "..."}` 包装对象）；若进程返回非零退出码，读取 `stderr` 作为诊断错误返回。
+   - **硬锁防自编译死循环**：`exec` 驱动固定向子进程环境注入 **`H8S_MODE=off`**（关闭开场与 hook 写入），且所有编译任务的 `System` / `Prompt` 首行由核心代码硬编码不可关闭的 **`<!-- h8s:compiler-internal -->`** 哨兵；Step 1 遇到两者之一即无条件静默跳过。
+2. **`openai_compat`（标准 OpenAI 兼容 HTTP 驱动）**：
+   - 通过标准库 `net/http` 调用标准 OpenAI 兼容 `json_schema` 接口，一行 `base_url` 通吃 OpenAI、OpenAI 兼容云端点、OpenRouter 及本地 Ollama / vLLM / llama.cpp。
 
 ```json
 {
   "profile": "companion",
   "topology": "hub-edge",
   "timezone": "Asia/Tokyo",
+  "source": {
+    "driver": "h8c",
+    "control_sock": "~/.config/hebi8xc/control.sock",
+    "since": "2026-12-01T00:00:00+09:00"
+  },
   "llm": {
     "driver": "openai_compat",
     "base_url": "https://api.example.com/v1",
@@ -259,8 +345,8 @@ v1 仅内置 **2 个纯 Go 标准库零依赖驱动**，并采用**默认单模�
 
 | 契约名 | 调用时机 | 输入给模型什么 | 模型输出 JSON 结构 | Go 落盘前的硬校验 |
 |---|---|---|---|---|
-| **`extract_episode`** | Stage 1：非自动化会话命中提取门控 4 选 1 | 清洗后的消息序列（标明 `author_kind` 与 `h8c://...#id<N>` 锚点）+ 文件改动/提交与报错摘要 + **当前全量活跃 `slot_rules`（`<=80`）与 `marks` 键目录** + 同 `scope` 近期有效便签摘要（供填 `supersedes_id`） | `{ notes: [...], rule_updates: [...], marks: [...] }` | 校验锚点来自候选池；每张 `decided` 与规则更新强制校验 `authority_anchor` 为 `human` 且非空 `human_quote` 是 `clean_human_text` 真实子串；纯 worker 提交强降 `implemented_unverified`；禁止新建 `redline/intentional`；`marks` 归一化+Jaccard `>=0.5` 并键；全库凭据正则与慢变反腐化正则拦截 |
-| **`fold_trunk`** | Stage 1：当日有新有效便签（或到期自然周 `L1` / 自然月 `L2` 折叠） | **该日全部候选 `event_notes` 摘要整批输入**（或待折下层 `trunk_nodes`）+ `trunk_style` | `{ nodes: [{ summary_text, domain, anchors, covered_ids }] }`（每日 `1~3` 条 `L0`） | 校验条数 `1~3`、字符上限（`140/260/350`）、`domain ∈ {work, life}`、锚点非空、凭据正则；`objective` 模式下拦截第一人称代词 |
-| **`iterate_subject`** | Stage 2：仅当真碰撞跨过算术阈值且 `enable_self_iteration = true` | 当前 `core_files` + 本批新增有效 `event_notes` + 当前活跃 `threads`（`<=5`）+ 活跃 `slot_rules` 与 `marks`（含 `is_self_friction`）+ 当前 `pending` `proposals` | `{ thread_updates: [...], new_threads: [...], core_edits: [...], mark_upgrades: [...], proposals: [...] }` | 校验 `open threads <= 5` 且 `falsify_if` 非空；`core` 字数 `<= 350/450`、改动 `<= 2` 行、冷却锁（`72h/24h`）、`>= 2` 跨日 `note://` 锚点、反腐化+凭据正则；`pending proposals <= 2` 且锚点有效 |
+| **`extract_episode`** | Stage 1：非静默会话命中通道 A 提取门控 | 清洗后的消息序列（标明 `author_kind` 与 `h8c://<node>/<session_key>#id<N>` 锚点；`first_seq > 0` 时附前段末 2 条只读 `prior_context`）+ 文件改动/提交与去重报错摘要 + **当前全量活跃 `slot_rules`（`<=80`）与 `marks` 键目录** + 同 `scope` 近期有效便签摘要 | `{ notes: [{ ..., domain }], rule_updates: [...], marks: [...] }` | 校验锚点来自候选池与 `domain ∈ {work, life}`；零人类轮次纯自动/worker 禁止产 `event_notes`；每张 `decided` 与规则更新强检人类 `authority_anchor`（`< 12` 字置空 `human_quote` 并强制双锚点；非空 `human_quote` NFKC 去空白不匹配仅清空记告警不降级）；纯 worker 提交强降 `implemented_unverified`；禁止新建 `redline/intentional`；`marks` 归一化+Jaccard `>=0.5` 并键；凭据命中原地打码 `[REDACTED_SECRET]` |
+| **`fold_trunk`** | Stage 1：DB 查出存在未被活跃 `L0` 覆盖的有效 `event_notes` 的 `(day_local, domain)`（或到期 `L1/L2`） | **该日该域全部有效 `event_notes` 摘要整批输入**（或待折下层同域 `trunk_nodes`） | `{ nodes: [{ summary_text, anchors, covered_ids }] }`（每日每域 `1~3` 条无主语纪实 `L0`） | 校验条数 `1~3`、Go 配额字符上限（`140/260/350`）、`anchors` 为合法原片锚点（`L1/L2` 继承代表性叶子锚点）、凭据打码；同事务插入新 `L0` 并批量 `superseded_by` 旧活跃 `L0` |
+| **`iterate_subject`** | Stage 2：纯状态 SQL 达标且 `enable_self_iteration = true` | 当前 `core_files` + 显式能力标志（`self_edit_allowed` / `counterpart_edit_allowed` / `remaining_proposal_slots`）+ 本批新增有效 `event_notes` + 当前活跃 `threads`（`<=5`）+ 活跃 `slot_rules` 与 `marks` + 当前 `pending` `proposals` | `{ thread_updates: [...], new_threads: [...], core_edits: [...], mark_upgrades: [...], proposals: [{ domain, kind, reason, target_key, summary, payload, anchors }] }` | Go 配额校验（`open threads <= 5`、`falsify_if` 非空、`core` `350/450` 字 + `<=2` 行 + 冷却 + `>=2` 跨日 `note://` + `core_files` 反腐化正则、`pending proposals <= 2` + 7 天驳回冷却）；**违规子项单子项剥离记日志**，合规子项连同 `meta['rev']` 与 `meta['last_iteration_at']` 同事务提交 |
 
-**单单元故障隔离保证**：单个工作单元在 `extract_episode` 遇网络抖动、额度耗尽或校验不通过时，仅回滚该单元事务并在 `episodes` 记 `retry_count + 1`（满 3 次标 `quarantined` 并记日志），不污染其他已成功落盘的单元，也绝不卡死全局编译进度。
+**单单元故障隔离保证**：单个工作单元在 `extract_episode` 遇网络抖动、额度耗尽或结构解析失败时，仅回滚该单元业务写入，以独立小事务写入/递增 `episodes(status = 'retry_pending', retry_count + 1)`（跨轮次满 3 次标 `quarantined` 并记日志），绝不污染其他已成功落盘的单元，也绝不卡死全局编译进度。
