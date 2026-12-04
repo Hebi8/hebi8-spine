@@ -1,6 +1,6 @@
 # hebi8/spine (`hebi8-spine` · `h8s`)
 
-Universal subject and continuity structure layer (`github.com/Hebi8/hebi8-spine`, default branch `main`, Apache-2.0).
+Universal subject and continuity structure layer (`github.com/Hebi8/hebi8-spine`, default branch `master`, Apache-2.0).
 
 Read [docs/design/README.md](docs/design/README.md) before changing data structures, SQLite schema, compilation rules, or CLI/MCP interfaces.
 
