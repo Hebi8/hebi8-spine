@@ -21,24 +21,30 @@
 ```go
 type Reader interface {
     SourceID() string
-    // ScanCandidates 返回消息已落盘、晚于 source.since 且存在未编译新消息（max_seq > prev.last_seq）的会话候选
+    // ScanCandidates 返回消息已落盘、晚于 source.since 且存在未编译新消息
+    //（updated_at_ms > prev.last_msg_time 或 messages > prev_compiled_count）的会话候选
     ScanCandidates(ctx context.Context, sinceUnixMs int64) ([]SessionCandidate, error)
-    // LoadMessages 读取 [fromSeq, toSeq] 区间消息（含每条消息的 seq、1-based Message.ID、rev 与真实时间戳）
-    LoadMessages(ctx context.Context, ref SessionRef, fromSeq int64) ([]RawMessage, error)
+    // LoadMessages 读取会话增量消息（含每条消息的 seq、1-based Message.ID、rev 与真实毫秒时间戳）；
+    // 常态以 after=prev.last_msg_id 翻页，若遇 Wake 重建导致 rowid 偏移或需补读跨窗口上下文则回退 after=0 按 seq 切片
+    LoadMessages(ctx context.Context, ref SessionRef, afterMsgID int64, fromSeq int64) ([]RawMessage, error)
     // ScanForgotten 仅返回原片层显式遗忘（purged = 1 或本机 pending_forget = 1）的会话/锚点；
     // 严禁把源端 30 天常规清理（deleted = 1 / gone = 1）误判为遗忘脱敏
     ScanForgotten(ctx context.Context) ([]ForgottenRef, error)
 }
 ```
 
-### 2. 纯 Go `control.sock` 适配器、增量水位校验与毒会话隔离
+### 2. 纯 Go `control.sock` 适配器、只读墓碑扫描、增量水位校验与毒会话隔离
 
 - **内置两个纯 Go 只读适配器**：
-  1. **`h8c` 适配器（默认首选 · Unix Domain Socket）**：通过纯 Go 标准库 `net` 请求本机 `h8c` 守护进程的 **`control.sock`**（`GET /v1/sessions` + `GET /v1/sessions/messages`）。说明：`h8c` v3 已采用 WAL 模式，这里选择走 `control.sock` 而非直连底层库，是为了**0 锁竞争地统一读取本机源（Wake / ACP）与远端归档副本，并彻底解耦 `h8c` 内部 SQLite 表结构演进**。支持在 `config.json` 配置 `source.since` 初始时间戳水位，防止首次部署把数月存量历史全量重抽。
+  1. **`h8c` 适配器（默认首选 · Unix Domain Socket + 只读墓碑扫描）**：
+     - **会话列表与消息读取走 `control.sock`**：通过纯 Go 标准库 `net` 请求本机 `h8c` 守护进程的 **`control.sock`**（`GET /v1/sessions` + `GET /v1/sessions/messages`；严禁使用仅导出本机 `node = selfID` 且混用 `deleted` 语义的 `/v1/sessions/export`），0 锁竞争统一读取本机源（Wake / ACP）与远端归档副本。支持在 `config.json` 配置 `source.since` 初始时间戳水位，防止首次部署把数月存量历史全量重抽。
+     - **线协议时间与增量字段契约**：`GET /v1/sessions?since=<unix_ms>` 入参 `since` 及消息体 `Message.time` 均为 `int64` Unix 毫秒，但列表项 `created_at` / `updated_at` 为 RFC 3339 字符串（按 `time.RFC3339Nano` 解析），且列表项仅含总条数 `messages`（源 `rev` 在 `GET /v1/sessions/messages` 顶层返回）；候选初筛在静置窗口满后以 `(updated_at_ms > prev.last_msg_time || entry.messages > prev_compiled_count)` 判定。
+     - **显式遗忘墓碑扫描（`ScanForgotten`）**：由于 `control.sock` 的 `GET /v1/sessions` 默认过滤隐藏 `purged = 1` 会话且 `/v1/sessions/messages` 返回 `404`（而源端 30 天自然过期表现为 `gone = 1, purged = 0` 并照常返回 `200`），`ScanForgotten()` 在 Hub 编译期以 WAL 兼容只读模式（`file:<sessions_db>?mode=ro&_pragma=busy_timeout(3000)`，严禁加 `immutable=1`）打开同目录 `sessions.db`（默认 `filepath.Join(filepath.Dir(control_sock), "sessions.db")`，可由 `source.sessions_db` 覆盖），只读查询 `session_state` 联表 `nodes` 中 `purged = 1 OR pending_forget = 1` 的显式遗忘记录。
   2. **`jsonl` 目录适配器**：扫描指定目录下的标准 JSONL 会话文件（行号 1-based 对应 `jsonl://...#L<line>`），供无 `h8c` 环境直接使用。
-- **增量推进与前缀重写检测**：
-  - 候选会话静置满窗口（默认 `45 分钟` 无新消息，或到达每日强制收口线）后，比对 `max_seq > prev.last_seq`；
-  - 同步核对 `(prev.last_seq, prev.last_msg_time)` 前缀未被截断重写：正常追加时自然开启新分段单元 `(..., first_seq = prev.last_seq + 1)`，彻底免疫 `h8c` `content.gen` 换代与 Wake 重建导致的 `rowid` 偏移；若检测到源会话被截断重写，记审计日志并仅向后增量或按受控 reset 处理，不破坏历史便签。
+- **`after=last_msg_id` 增量翻页与 `seq` 偏移/前缀重写自愈**：
+  - `GET /v1/sessions/messages?after=<N>` 实际按 **1-based `Message.ID`（`id > after`）**而非 `seq` 翻页（Wake 会话中工具步会推高 `id`，例如 `seq = 1` 时 `id` 可跳至 `190`，直接传 `last_seq` 会导致死循环重拉；`next = 0` 表示到达末尾）。
+  - 因此常态增量拉取传入 `after = prev.last_msg_id`（`O(delta)` 毫秒级返回），并校验首条返回消息满足 `seq == prev.last_seq + 1`；
+  - 若会话 `messages` 计数增长但 `after = prev.last_msg_id` 返回为空，或首条返回 `seq != prev.last_seq + 1`（例如 Wake 重建索引导致 `rowid` 偏移，或跨窗口分段需补读前段末 `2` 条 `prior_context`），则自动回退 `after = 0` 全量拉取并核对 `(prev.last_seq, prev.last_msg_time)` 前缀：前缀未变时按 `seq > prev.last_seq` 精确切片开启新单元 `(..., first_seq = prev.last_seq + 1)`，彻底兼顾 `control.sock` `id` 翻页性能与 `Wake` 重建 `rowid` 偏移免疫；若检测到源会话被截断重写，记审计日志并按受控 reset 处理，不破坏历史便签。
 - **跨机 `session_bindings` 汇合与晚到修正**：
   - `session_bindings` 主键为 **`(node_id, session_key)`**（`session_key` 已含 `<agent>:<native_id>`，`host_session_id` 记录外层工作台会话 ID 以映射跨会话 `parent_ref`，`persona_mode IN ('interactive', 'worker', 'off')`）；
   - 若某会话的 `session_bind` 晚于原片到达（例如边缘机断网离线期间先同步了原片、稍后才同步 `outbox`），且其权威 `scope` 或 `persona_mode` 与此前兜底推导值不同，Stage 0 / Stage 1 自动更新 `session_bindings`、`episodes` 与 `open_works` 归属；对已封口的旧兜底 `event_notes`，若尚未被其他节点引用，则标记 `retracted = 1 (retracted_reason='session_rebound')` 并按权威归属重提（以 `supersedes_id` 接替；若权威 `persona_mode == 'off'` 则原地脱敏退出）。
@@ -304,8 +310,10 @@ type Response struct {
 内置 **2 个纯 Go 标准库零依赖驱动**，并采用**默认单模型配置块**（同一实例用同一主力模型跑提取、日折与自迭代，保持配置极简与文风一致）：
 
 1. **`exec`（本机已登录 CLI / 封装脚本驱动）**：
-   - **子进程标准契约**：Go 通过 `os/exec` 启动配置的 `command`，将序列化后的 **`llm.Request` JSON 写入子进程 `stdin`**；从 **`stdout` 读取严格结构化 JSON**（支持直接返回符合 `JSONSchema` 的纯 JSON，或返回 `{"raw_json": {...}, "model_id": "..."}` 包装对象）；若进程返回非零退出码，读取 `stderr` 作为诊断错误返回。
-   - **硬锁防自编译死循环**：`exec` 驱动固定向子进程环境注入 **`H8S_MODE=off`**（关闭开场与 hook 写入），且所有编译任务的 `System` / `Prompt` 首行由核心代码硬编码不可关闭的 **`<!-- h8s:compiler-internal -->`** 哨兵；Step 1 遇到两者之一即无条件静默跳过。
+   - **子进程标准契约**：Go 通过 `os/exec` 启动配置的 `command`，将序列化后的 **`llm.Request` JSON 写入子进程 `stdin`**；从 **`stdout` 读取严格结构化 JSON**（支持直接返回符合 `JSONSchema` 的纯 JSON，或返回 `{"raw_json": {...}, "model_id": "...", "input_tokens": N, "output_tokens": M}` 包装对象；若底层 CLI 自身输出外层运行元数据包装如 `.structured_output`，由 wrapper 脚本解包后再写 `stdout`）；若进程返回非零退出码，读取 `stderr` 作为诊断错误返回。
+   - **硬锁防自编译死循环与合成工具兼容**：
+     - `exec` 驱动固定向子进程环境注入 **`H8S_MODE=off`**（关闭开场与 hook 写入），建议 wrapper 在禁用外部插件钩子的独立空工作目录运行（并在需要时清理 CLI 产生的临时会话库文件），且所有编译任务的 `System` / `Prompt` 首行由核心代码硬编码不可关闭的 **`<!-- h8s:compiler-internal -->`** 哨兵；Step 1 遇到两者之一即无条件静默跳过；
+     - 编译系统提示词统一约束为 **`"Do NOT inspect files or run shell commands"`**（严禁写 `"Do NOT call any tools"`，避免部分本地 CLI 通过内置合成 `finish` 工具输出 `--json-schema` 结构时在高推理档位因指令冲突卡死）。
 2. **`openai_compat`（标准 OpenAI 兼容 HTTP 驱动）**：
    - 通过标准库 `net/http` 调用标准 OpenAI 兼容 `json_schema` 接口，一行 `base_url` 通吃 OpenAI、OpenAI 兼容云端点、OpenRouter 及本地 Ollama / vLLM / llama.cpp。
 

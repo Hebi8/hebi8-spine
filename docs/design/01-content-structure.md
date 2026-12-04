@@ -40,12 +40,12 @@
 
 ## 二、贯穿全层的神经索：出处锚点（`Anchor`）
 
-所有结构块通过统一 URI 锚点指回外部原片或下层证据，严格对齐上游 `h8c` 真实契约：`h8c` 的 `Session.Key` 已内含 `<agent>:<native_id>`（如 `claude-code:<id>`、`codex:<id>`、`antigravity-acp:<id>`），`h8c show --around` 要求 1-based 正整数 `Message.ID`，彻底废弃 `@g<gen>` 与双 `<agent>:` 前缀：
+所有结构块通过统一 URI 锚点指回外部原片或下层证据，严格对齐上游 `h8c` 真实契约：`h8c` 的 `Session.Key` 已内含 `<agent>:<native_id>`（如 `claude-code:<id>`、`codex:<id>`、`antigravity:<id>`，同时兼容早期历史库中的 `antigravity-acp:<id>`），`h8c show --around` 要求 1-based 正整数 `Message.ID`，彻底废弃 `@g<gen>` 与双 `<agent>:` 前缀：
 
 | 锚点类型 | 语法格式 | 示例 | 用途与直达方式 |
 |---|---|---|---|
 | **原片消息锚点（首选）** | `h8c://<node>/<session_key>#id<msg_id>`（可选带源修订号 `@r<rev>`） | `h8c://desk/claude-code:9cfd2ab1#id14`<br/>`h8c://desk/codex:3503b3@r53#id14` | 精确指向某次会话的 1-based `Message.ID`；直达：`h8c show <node>/<session_key> --around <msg_id> [--rev <rev>]` |
-| **MCP 实时会话锚点（待回绑）** | `h8c://<node>/<session_key>@t<unix_ms>` | `h8c://laptop-pro/antigravity-acp:551e70@t1796382000000` | 会话进行中调用 MCP `h8s_record` 时生成（当轮 `#id<msg_id>` 尚未入 `h8c`）；本地开场叠标 `[待核]`，Hub 收到原片后 6 小时内回绑紧邻人类 `#id<msg_id>` |
+| **MCP 实时会话锚点（待回绑）** | `h8c://<node>/<session_key>@t<unix_ms>` | `h8c://laptop-pro/antigravity:551e70@t1796382000000` | 会话进行中调用 MCP `h8s_record` 时生成（当轮 `#id<msg_id>` 尚未入 `h8c`）；本地开场叠标 `[待核]`，Hub 收到原片后 6 小时内回绑紧邻人类 `#id<msg_id>` |
 | **CLI 人工操作锚点** | `cli://<node>@t<unix_ms>` | `cli://laptop-pro@t1796382000000` | 真人在终端直接执行 `h8s record` / `h8s core edit` 时生成，天然具备人类权威 |
 | **通用会话流锚点** | `jsonl://<locator>#L<line>` | `jsonl://local/2026-12-04-a1.jsonl#L42` | 兼容非 `h8c` 的自定义 JSONL 会话源（1-based 行号） |
 | **代码提交锚点** | `git://<repo_slug>@<commit_sha7..40>` | `git://acme/sync-bus@59398ea` | 佐证工程改动落地提交（**不可**单独充当 `decided` 的 `authority_anchor`） |
@@ -556,7 +556,7 @@ CREATE INDEX IF NOT EXISTS idx_session_bindings_scope ON session_bindings(scope,
 CREATE INDEX IF NOT EXISTS idx_session_bindings_host_sid ON session_bindings(host_session_id)
   WHERE host_session_id <> '';
 
--- 12. 按会话工作单元水位与编译状态表（基于 seq 递增，彻底免疫 h8c content.gen 换代与 Wake 重建 rowid 偏移）
+-- 12. 按会话工作单元水位与编译状态表（主键基于 seq 递增，彻底免疫 h8c content.gen 换代与 Wake 重建 rowid 偏移；last_msg_id 供 control.sock after= 增量翻页）
 CREATE TABLE IF NOT EXISTS episodes (
   source_id          TEXT NOT NULL,
   node_id            TEXT NOT NULL,

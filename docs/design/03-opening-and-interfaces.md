@@ -61,9 +61,17 @@
 
 `h8s hook <claude|codex|antigravity>` 在会话启动瞬间从宿主 Hook **stdin JSON** 一次性算出权威 `{node_id, session_key, host, host_session_id, scope, parent_ref, persona_mode}`，**并按 `session_key` 去重幂等追加一条 `session_bind` 记录到本地 `outbox.jsonl`**（避免上下文压缩后的 `PreInvocation` 每轮重复写入或重复触发同步）：
 
-1. **宿主 stdin JSON 权威采集（严禁盲用插件子进程 `os.Getwd()`）**：
-   - `h8s hook <claude|codex|antigravity>` 统一从宿主传入的 **stdin JSON** 提取原生会话 ID 与真实工作区根目录（例如 `conversationId` + `workspaceRoots[0]`、`session_id` + `cwd`），并按上游 `h8c` 契约规范化为 `<agent>:<native_id>` 作为 `session_key`（如 `claude-code:<id>`、`codex:<id>`、`antigravity-acp:<id>`）；仅当 stdin 未提供目录时才退回 `--cwd` 或环境变量。
+1. **宿主 stdin JSON 权威采集与三端标准 stdout 注入信封（严禁盲用插件子进程 `os.Getwd()`）**：
+   - `h8s hook <claude|codex|antigravity>` 统一从宿主传入的 **stdin JSON** 提取原生会话 ID 与真实工作区根目录，并按上游 `h8c` 真实契约规范化为 `<agent>:<native_id>` 作为 `session_key`：
+     - `claude`：`session_key = "claude-code:" + stdin.session_id`
+     - `codex`：`session_key = "codex:" + stdin.session_id`
+     - `antigravity`：`session_key = "antigravity:" + stdin.conversationId`
+   - **工作区目录读取优先级**（因部分宿主如 `agy` 启动钩子子进程时 `os.Getwd()` 指向 `hooks.json` 所在插件配置目录而非用户项目目录）：显式 `--cwd` 参数 → `stdin.cwd` → `stdin.workspacePaths[0]` → `stdin.workspaceRoots[0]` → 宿主项目目录环境变量（如 `CLAUDE_PROJECT_DIR`）→ 最后兜底 `os.Getwd()`。
    - `node_id` 优先读取本机 `h8c` `node.json` 中的 `name` / `id`，未安装 `h8c` 时读取 `config.json` 的 `node_id`；`host_session_id` 可选记录外层工作台环境变量（如配置的 `WORKBENCH_SESSION_ID`）以映射跨会话 `parent_ref`。
+   - **三端 `SessionStart` / `SubagentStart` 标准 `stdout` JSON 注入信封**：
+     - `antigravity`：`{"injectSteps":[{"systemMessage":{"systemMessage":"<spine_context ...>...</spine_context>"}}]}`
+     - `claude`：`{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"<spine_context ...>...</spine_context>"}}`（`hookEventName` 透传 `stdin.hook_event_name`）
+     - `codex`：`{"continue":true,"suppressOutput":true,"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"<spine_context ...>...</spine_context>"}}`（严格遵守 `additionalProperties: false`，严禁输出未定义字段）
 2. **场域归一化（`< 1ms` 纯文件读取，零 `git` 子进程）**：
    - 显式传入 `--scope` 或环境变量 `H8S_SCOPE` 非空时优先采用；
    - 按顺序匹配 `config.json` 的 `path_rules`（支持 **monorepo 子路径**最长前缀映射，如 `/work/monorepo/services/billing -> repo:acme/monorepo/billing`）；
@@ -109,11 +117,11 @@
 [近期主干 · trunk]
 - [2026-11 月折 · work · id=f_202611 · 盖 14 节点] 完成工作台纯 Go 骨架与低刺激界面减法，确立单写者快照同步路线 [h8c://desk/claude-code:9a10b2#id42]。
 - [2026-12-03 · work · id=t_20261203_01] 预测服务重构为轻量 SQLite 单库迁上云节点，砍掉冗余防御包装 [h8c://desk/claude-code:9d9ccf#id18]。
-- [2026-12-04 · life · id=t_20261204_02] 春季长途骑行行程改至秋季，取消原订营地并重排年度体检时间 [h8c://desk/antigravity-acp:81c20e#id3]。
-- [2026-12-04 · work · id=t_20261204_01] 排查修复反向代理 TLS 522 故障；定稿通用主体结构层 spine v2（三段编译、碰撞自迭代、零 FTS5、stdio-sync） [h8c://desk/antigravity-acp:551e70#id6]。
+- [2026-12-04 · life · id=t_20261204_02] 春季长途骑行行程改至秋季，取消原订营地并重排年度体检时间 [h8c://desk/antigravity:81c20e#id3]。
+- [2026-12-04 · work · id=t_20261204_01] 排查修复反向代理 TLS 522 故障；定稿通用主体结构层 spine v2（三段编译、碰撞自迭代、零 FTS5、stdio-sync） [h8c://desk/antigravity:551e70#id6]。
 
 [未解挂念 · threads]
-- [th_91c4a2 · life] 好奇：待办拆成按执行日触发的原子单件后，未来一周积压顺延率会不会明显下降？｜预期：到期单件当天完成或明确改期｜认错条件：若反而漏掉需提前准备的事项，说明缺前置提醒钩子 [h8c://desk/antigravity-acp:1f76eb#id2]。
+- [th_91c4a2 · life] 好奇：待办拆成按执行日触发的原子单件后，未来一周积压顺延率会不会明显下降？｜预期：到期单件当天完成或明确改期｜认错条件：若反而漏掉需提前准备的事项，说明缺前置提醒钩子 [h8c://desk/antigravity:1f76eb#id2]。
 
 [红线与刻意保留 · slot_rules (永不裁剪)]
 - [红线] 未经明确确认，禁止 git push、打发版 tag 或重启线上生产实例 [h8c://desk/claude-code:a19f02#id18]。
@@ -121,13 +129,13 @@
 - [常用简称] 同步层=acme/sync-bus | 工作台=acme/workbench。
 
 [进行中交接 · open_works]
-- [work:spine-v2-spec @ desk · work · 2h 前] 已完成 v2 设计终审落盘与 DDL 验证｜下一步：开始 Phase 1 纯 Go 骨架编码 [h8c://desk/antigravity-acp:551e70#id12]。
+- [work:spine-v2-spec @ desk · work · 2h 前] 已完成 v2 设计终审落盘与 DDL 验证｜下一步：开始 Phase 1 纯 Go 骨架编码 [h8c://desk/antigravity:551e70#id12]。
 
 [本场域有效封口便签 · Lens: workspace:notes]
-1. [2026-12-04 · decided · 取代旧卡 n_20261115_3e10a1] 待办清单去大杂烩化：跨会话状态写文档，待办列表只留可独立勾掉的当日原子动作｜原话：「明天的事明天再说，我现在关注这个干什么」｜前提：日常排期通用 [h8c://desk/antigravity-acp:1f76eb#id2]
+1. [2026-12-04 · decided · 取代旧卡 n_20261115_3e10a1] 待办清单去大杂烩化：跨会话状态写文档，待办列表只留可独立勾掉的当日原子动作｜原话：「明天的事明天再说，我现在关注这个干什么」｜前提：日常排期通用 [h8c://desk/antigravity:1f76eb#id2]
 
 [待确认自迭代提案 · proposals]
-- [prop_20261204_01 · life · rule_retire · expected_created_at=1796380800000] 现行槽位 `pref:spring-camp-gear` 前提（春季露营筹备期）已被 12-04 改期决定证伪，建议停用该规则 [h8c://desk/antigravity-acp:81c20e#id3]。（答复同意或驳回即可通过 h8s_record 处理）
+- [prop_20261204_01 · life · rule_retire · expected_created_at=1796380800000] 现行槽位 `pref:spring-camp-gear` 前提（春季露营筹备期）已被 12-04 改期决定证伪，建议停用该规则 [h8c://desk/antigravity:81c20e#id3]。（答复同意或驳回即可通过 h8s_record 处理）
 
 [当下坐标]
 - 当前时间：2026-12-05 15:10 +09:00｜场域：workspace:notes｜节点：laptop-pro (online, snapshot rev=24)
@@ -155,7 +163,7 @@
 [近期主干 · trunk (仅 work 域)]
 - [2026-11 月折 · work · id=f_202611 · 盖 14 节点] 完成工作台纯 Go 骨架与低刺激界面减法，确立单写者快照同步路线 [h8c://desk/claude-code:9a10b2#id42]。
 - [2026-12-03 · work · id=t_20261203_01] 预测服务重构为轻量 SQLite 单库迁上云节点，砍掉冗余防御包装 [h8c://desk/claude-code:9d9ccf#id18]。
-- [2026-12-04 · work · id=t_20261204_01] 排查修复反向代理 TLS 522 故障；定稿通用主体结构层 spine v2 [h8c://desk/antigravity-acp:551e70#id6]。
+- [2026-12-04 · work · id=t_20261204_01] 排查修复反向代理 TLS 522 故障；定稿通用主体结构层 spine v2 [h8c://desk/antigravity:551e70#id6]。
 
 [红线与刻意保留 · slot_rules (永不裁剪)]
 - [红线] 未经明确确认，禁止 git push、打发版 tag 或重启线上生产实例 [h8c://desk/claude-code:a19f02#id18]。
@@ -172,7 +180,7 @@
 - 本仓目录与构建约定见根目录 `AGENTS.md`。
 1. [2026-12-04 · decided] 新增独立 `meta['feed_epoch']` 处理备份恢复游标回退，保留原 `epoch` 兼容本地导出 [h8c://cloud-vm/codex:cd9a47#id4, git://acme/sync-bus@59398ea]
 2. [2026-12-04 · decided] 公网归档节点采用边缘单向主动 Push（mTLS 强绑节点 ID），禁止公网节点反向拨入内网 [h8c://desk/claude-code:8c201f#id11, git://acme/sync-bus@7646ecb]
-3. [2026-12-04 · paused_by_context] 内置只读 MCP 服务端代码已就绪，暂不在客户端默认开启｜原话：「mcp 暂时先算了」 [h8c://desk/antigravity-acp:365409#id2]
+3. [2026-12-04 · paused_by_context] 内置只读 MCP 服务端代码已就绪，暂不在客户端默认开启｜原话：「mcp 暂时先算了」 [h8c://desk/antigravity:365409#id2]
 
 [当下坐标]
 - 当前时间：2026-12-05 15:40 +09:00｜场域：repo:acme/sync-bus｜节点：laptop-air (offline-cache, snapshot rev=24)
@@ -191,7 +199,7 @@
 [近期全局工程折线 · trunk (work)]
 - [2026-11 月折 · id=f_202611 · 盖 14 节点] 完成工作台纯 Go 骨架与低刺激界面减法，确立单写者快照同步路线 [h8c://desk/claude-code:9a10b2#id42]。
 - [2026-12-03 · id=t_20261203_01] 预测服务重构为轻量 SQLite 单库迁上云节点，砍掉冗余防御包装 [h8c://desk/claude-code:9d9ccf#id18]。
-- [2026-12-04 · id=t_20261204_01] 排查修复反向代理 TLS 522 故障；定稿通用主体结构层 spine v2 [h8c://desk/antigravity-acp:551e70#id6]。
+- [2026-12-04 · id=t_20261204_01] 排查修复反向代理 TLS 522 故障；定稿通用主体结构层 spine v2 [h8c://desk/antigravity:551e70#id6]。
 
 [红线与刻意保留 · slot_rules (永不裁剪)]
 - [红线] 未经明确确认，禁止 git push、打发版 tag 或重启线上生产实例 [h8c://desk/claude-code:a19f02#id18]。
@@ -207,7 +215,7 @@
 [本场域有效封口便签 · repo:acme/sync-bus]
 1. [2026-12-04 · decided] 新增独立 `meta['feed_epoch']` 处理备份恢复游标回退 [h8c://cloud-vm/codex:cd9a47#id4, git://acme/sync-bus@59398ea]
 2. [2026-12-04 · decided] 归档节点采用边缘单向 mTLS Push，禁止公网节点反向拨入 [h8c://desk/claude-code:8c201f#id11, git://acme/sync-bus@7646ecb]
-3. [2026-12-04 · paused_by_context] 内置 MCP 服务端暂不默认挂载｜原话：「mcp 暂时先算了」 [h8c://desk/antigravity-acp:365409#id2]
+3. [2026-12-04 · paused_by_context] 内置 MCP 服务端暂不默认挂载｜原话：「mcp 暂时先算了」 [h8c://desk/antigravity:365409#id2]
 
 [当下坐标]
 - 2026-12-05 15:40 +09:00｜场域：repo:acme/sync-bus｜节点：laptop-air (online, snapshot rev=24)｜检索旧决策调 `h8s_recall`。
