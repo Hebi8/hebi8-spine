@@ -33,13 +33,13 @@ type Reader interface {
 }
 ```
 
-### 2. 纯 Go `control.sock` 适配器、只读墓碑扫描、增量水位校验与毒会话隔离
+### 2. 纯 Go `control.sock` 适配器、遗忘墓碑路由、增量水位校验与毒会话隔离
 
 - **内置两个纯 Go 只读适配器**：
-  1. **`h8c` 适配器（默认首选 · Unix Domain Socket + 只读墓碑扫描）**：
-     - **会话列表与消息读取走 `control.sock`**：通过纯 Go 标准库 `net` 请求本机 `h8c` 守护进程的 **`control.sock`**（`GET /v1/sessions` + `GET /v1/sessions/messages`；严禁使用仅导出本机 `node = selfID` 且混用 `deleted` 语义的 `/v1/sessions/export`），0 锁竞争统一读取本机源（Wake / ACP）与远端归档副本。支持在 `config.json` 配置 `source.since` 初始时间戳水位，防止首次部署把数月存量历史全量重抽。
+  1. **`h8c` 适配器（默认首选 · 100% 纯 Unix Domain Socket，零底层库私耦合）**：
+     - **会话列表、消息读取与遗忘墓碑统一走 `control.sock`**：通过纯 Go 标准库 `net` 请求本机 `h8c` 守护进程的 **`control.sock`**（`GET /v1/sessions`、`GET /v1/sessions/messages` 与 `GET /v1/sessions/purged`；严禁使用仅导出本机 `node = selfID` 且混用 `deleted` 语义的 `/v1/sessions/export`，也**绝不直接打开 `h8c` 内部私有的 `sessions.db`**），0 锁竞争统一读取本机源（Wake / ACP）、远端归档副本与显式遗忘墓碑。支持在 `config.json` 配置 `source.since` 初始时间戳水位，防止首次部署把数月存量历史全量重抽。
      - **线协议时间与增量字段契约**：`GET /v1/sessions?since=<unix_ms>` 入参 `since` 及消息体 `Message.time` 均为 `int64` Unix 毫秒，但列表项 `created_at` / `updated_at` 为 RFC 3339 字符串（按 `time.RFC3339Nano` 解析），且列表项仅含总条数 `messages`（源 `rev` 在 `GET /v1/sessions/messages` 顶层返回）；候选初筛在静置窗口满后以 `(updated_at_ms > prev.last_msg_time || entry.messages > prev_compiled_count)` 判定。
-     - **显式遗忘墓碑扫描（`ScanForgotten` 与节点身份对齐）**：由于 `control.sock` 的 `GET /v1/sessions` 默认过滤隐藏 `purged = 1` 会话且 `/v1/sessions/messages` 返回 `404`（源端 30 天自然过期表现为 `gone = 1, purged = 0`，有缓存副本时返回 `200`、缺失副本时返回 `503`，均绝不触发遗忘脱敏），`ScanForgotten()` 在 Hub 编译期以 WAL 兼容只读模式（`file:<sessions_db>?mode=ro&_pragma=busy_timeout(3000)`，严禁加 `immutable=1`）打开 `sessions.db`（默认与 `control_sock` 同目录，而 `h8c` 目录按 `$HEBI8XC_DIR` → `filepath.Join(os.UserConfigDir(), "hebi8xc")` → `~/.config/hebi8xc` 解析），查询 `SELECT ss.node, COALESCE(n.name, ''), ss.key FROM session_state ss LEFT JOIN nodes n ON n.node = ss.node WHERE ss.purged = 1 OR ss.pending_forget = 1`。由于 `session_state.node` 恒存 16 位小写 hex `node_id` 且 `nodes` 表不含本机 `self` 行，Go 层读取同目录 `node.json` 补齐 `ss.node == self.ID -> self.Name` 映射；`episodes` 与 `session_bindings` 统一以不可变 hex `node_id` 为主键，脱敏时同时匹配 hex `node_id` 与 `h8c://<node_name>/...` 锚点，彻底杜绝本机墓碑或对端改名漏擦。
+     - **显式遗忘墓碑扫描（`ScanForgotten` · `GET /v1/sessions/purged`）**：由于 `GET /v1/sessions` 默认过滤隐藏 `purged = 1` 会话且 `/v1/sessions/messages` 返回 `404`（源端 30 天自然过期表现为 `gone = 1, purged = 0`，有缓存副本时返回 `200`、缺失副本时返回 `503`，均绝不触发遗忘脱敏），`ScanForgotten()` 直接调用 `control.sock` 只读路由 **`GET /v1/sessions/purged?limit=<N>&after=<cursor>`**（跟随 `next` 游标翻页直至 `next == ""`），读取全部满足 `purged = 1 OR pending_forget = 1` 的显式遗忘条目（每项含 `{"node_id": "<16位hex>", "node": "<可读节点名>", "key": "<session_key>", "purged": true, "pending_forget": false}`，`h8c` 服务端已自动将本机 `self.ID` 补齐为 `self.Name`）。`episodes` 与 `session_bindings` 统一以不可变 16 位小写 hex `node_id` 为主键，脱敏时同时匹配 hex `node_id` 与 `h8c://<node_name>/...` 锚点，彻底杜绝本机墓碑或对端改名漏擦。
   2. **`jsonl` 目录适配器**：扫描指定目录下的标准 JSONL 会话文件（行号 1-based 对应 `jsonl://...#L<line>`），供无 `h8c` 环境直接使用。
 - **分页完整性校验、`after=last_msg_id` 增量翻页与 `prefix_hash` 自愈**：
   - `GET /v1/sessions/messages?node=<node_id>&key=<key>&after=<N>&limit=<M>` 按 **1-based `Message.ID`（`id > after`）**翻页（Wake 会话工具步推高 `id`，`next = 0` 表示当前可读副本末尾，字节预算满时即使条数 `< limit` 也会返回非零 `next`）。
@@ -72,13 +72,13 @@ type Reader interface {
 1. **不可关闭的内置防回音剥离**：先无条件剔除 `<spine_context>...</spine_context>` 块（不可在配置中关闭），彻底掐断 `spine` 开场注入被下轮再次编译的回音自激。
 2. **系统消息识别（`system`）**：`kind == "meta"`、`sidechain != ""`，或匹配 `<SYSTEM_MESSAGE>`、上下文压缩交接封条（Handoff / Rollover Seal）、子任务回执信封的消息，判为 `author_kind = "system"`。
 3. **固定边界代理派发拦截与真人接管恢复（`agent` / `human`）**：
-   - `agent_message_regexes`（如配置的外层工作台转发头 `^\[Workbench\]\s+This message was sent by another agent`、ACP / Subagent 派发头）与 `scheduled_first_message_regex` **严格锚定在消息头部固定信封区匹配**（如去掉可选包裹标签后的起始位置），防止真人在消息正文中粘贴、引用或讨论转发头文本时把整条真人消息误判为 `agent`；
+   - `agent_message_regexes`（在 `config.json` 配置的外层代理转发头或子代理派发头正则）与 `scheduled_first_message_regex` **严格锚定在消息头部固定信封区匹配**（如去掉可选包裹标签后的起始位置），防止真人在消息正文中粘贴、引用或讨论转发头文本时把整条真人消息误判为 `agent`；
    - 仅将命中头部转发信封的单条消息判为 `author_kind = "agent"`（并提取 `parent_ref`）；
    - **子线程真人接管恢复**：即使某会话首条由代理或定时任务派出，只要后续轮次未命中头部代理/定时信封且含真实用户输入，该后续轮次照常判为 `author_kind = "human"`，绝不误杀真人在子会话里的当场拍板。
 
 ### Step 3：净荷提取（`clean_human_text`）、尾注整段截除与引用剥离
 对判定为 `human`（及需读取任务上下文的 `agent`）的消息按严格顺序执行清洗：
-1. **先提取看板域再剥后缀**：若正文或工作目录（如配置的工作台聊天目录）含看板上下文标识（如 `This session is a thread of Board "<name>"`），先提取归一化域 `board:<name>`（在 `session_bindings` 缺失时兜底生效），绝不在剥离后缀后丢失看板归属。
+1. **先执行自定义 `scope` 提取再剥后缀**：若 `session_bindings` 缺失且 `config.json` 配置了通用 `scope_extract_regexes`（每项含 `pattern` 与 `scope_template`，如 `$1` 捕获组替换），先在原始消息文本上提取自定义 `scope` 字符串作兜底归属，绝不在剥离尾注后丢失场域线索。
 2. **解包与去前缀**：若命中包裹标签（如 `<USER_REQUEST>...</USER_REQUEST>`）则取内部文本；按 `strip_prefix_regexes` 剥除客户端固定前置门控文本。
 3. **尾注标记整段截除（Tail-Marker Truncation）**：执行 `strip_suffix_markers` 时，在消息尾部区域**从末尾查找任一已知尾注起始标记的最后一次出现位置，命中后将该标记至消息末尾整段截除**（并按需重复直至无匹配尾注标记）——既防止正文中提及某标记字符串时正文被正向 `Index` 腰斩，也防止宿主在已知尾注后新增段落时漏剥残留。
 4. **拆分引用与代码噪声入 `quoted_context`**：将以下片段全部拆出存入独立的 `quoted_context` 字段，**不计入 `clean_human_text` 字数，也严禁作为 `human_quote` 候选池**：
@@ -228,7 +228,7 @@ WHERE slot_key = ?
 彻底删除按空闲天数（`days_idle`）触发的独立 `h8s wake`、`wake_state` 表与空醒退避倍率，全部收归同一单写者锁（`compile.lock`）内的**三段式 `h8s compile`**（支持 `--stage0-only` 快速落账模式）：
 
 ### Stage 0：0-LLM 确定性快速落账与逆熵收口（收到新 `inbox/` 文件后 `<= 60s` 内执行，毫秒级）
-1. **同步解耦**：Hub 端 `h8s stdio-sync` 收到边缘 `outbox` 后，**只做一件事——按 `op_id` 原子写入 `$H8S_DATA_DIR/inbox/<op_id>.json`**（绝不等待或抢占 `compile.lock`，可顺带返回尚未进快照的轻量 `hub-overlay.jsonl`）；
+1. **同步解耦**：Hub 端 `h8s stdio-sync`（或 `h8s serve-sync`）收到边缘 `outbox` 后，**只做一件事——按 `op_id` 原子写入 `$H8S_DATA_DIR/inbox/<op_id>.json`**（绝不等待或抢占 `compile.lock`）；
 2. **消费就绪操作**：Hub 守护循环检测到新 `inbox/` 文件（或本机 `outbox.jsonl` 有新增）后，获取 `compile.lock` 执行 Stage 0：
    - 跳过已在 `processed_ops` 中的重复 `op_id`（幂等）；
    - 消费就绪的 `session_bind`、`handoff`、`rule`、`note`、`retract`、`proposal`（批复 `verdict = "approve"` 时校验 `expected_created_at` 与目标规则未漂移后同事务原子应用 `payload_json`）、`core_edit`；
@@ -317,11 +317,9 @@ type Response struct {
 
 内置 **2 个纯 Go 标准库零依赖驱动**，并采用**默认单模型配置块**（同一实例用同一主力模型跑提取、日折与自迭代，保持配置极简与文风一致）：
 
-1. **`exec`（本机已登录 CLI / 封装脚本驱动）**：
-   - **子进程标准契约**：Go 通过 `os/exec` 启动配置的 `command`，将序列化后的 **`llm.Request` JSON 写入子进程 `stdin`**；从 **`stdout` 读取严格结构化 JSON**（支持直接返回符合 `JSONSchema` 的纯 JSON，或返回 `{"raw_json": {...}, "model_id": "...", "input_tokens": N, "output_tokens": M}` 包装对象；若底层 CLI 自身输出外层运行元数据包装如 `.structured_output`，由 wrapper 脚本解包后再写 `stdout`）；若进程返回非零退出码，读取 `stderr` 作为诊断错误返回。
-   - **硬锁防自编译死循环与合成工具兼容**：
-     - `exec` 驱动固定向子进程环境注入 **`H8S_MODE=off`**（关闭开场输出），建议 wrapper 在禁用外部插件钩子的独立空工作目录运行（不手动删除共享会话库文件以免与外部索引器并发冲突，专靠首行哨兵防回灌；走命令行参数传 Prompt/Schema 时先校验单参数 UTF-8 字节数 `< 100 KiB` 低于系统 `MAX_ARG_STRLEN`），且所有编译任务的 `System` / `Prompt` 首行由核心代码硬编码不可关闭的 **`<!-- h8s:compiler-internal -->`** 哨兵；Step 1 遇到两者之一即无条件静默跳过；
-     - 编译系统提示词统一约束为 **`"Do NOT inspect files or run shell commands"`**（严禁写 `"Do NOT call any tools"`，避免部分本地 CLI 通过内置合成 `finish` 工具输出 `--json-schema` 结构时在高推理档位因指令冲突卡死）。
+1. **`exec`（本机 CLI / 外部封装脚本标准驱动）**：
+   - **子进程标准契约**：Go 通过 `os/exec` 启动配置的 `command`，将序列化后的 **`llm.Request` JSON 写入子进程 `stdin`**；从 **`stdout` 读取严格结构化 JSON**（支持直接返回符合 `JSONSchema` 的纯业务 JSON，或返回 `{"raw_json": {...}, "model_id": "...", "input_tokens": N, "output_tokens": M}` 包装对象；特定外部 CLI 的参数传参或响应解包全部由外部 wrapper 脚本自行适配，不耦合进 `spine` 核心）；若进程返回非零退出码，读取 `stderr` 作为诊断错误返回。
+   - **硬锁防自编译死循环**：`exec` 驱动固定向子进程环境注入 **`H8S_MODE=off`**（关闭开场输出），且所有编译任务的 `System` / `Prompt` 首行由核心代码硬编码不可关闭的 **`<!-- h8s:compiler-internal -->`** 哨兵；Step 1 遇到两者之一即无条件静默跳过，彻底掐断外部 CLI 会话被原片源收录后造成自编译死循环。
 2. **`openai_compat`（标准 OpenAI 兼容 HTTP 驱动）**：
    - 通过标准库 `net/http` 调用标准 OpenAI 兼容 `json_schema` 接口，一行 `base_url` 通吃 OpenAI、OpenAI 兼容云端点、OpenRouter 及本地 Ollama / vLLM / llama.cpp。
 

@@ -9,9 +9,9 @@
 ## 一、主体优先的确定性开场拼装协议（`h8s open`）
 
 遵循四条核心准则：
-1. **输入相同则逐字相同（0 LLM、0 网络机械拼装）**：完全由本地不可变 `snapshot.db`（`mode=ro&immutable=1`）+ 本地尚未对账清理的 `outbox.jsonl`（及可选 `hub-overlay.jsonl`）确定性算出（已移除 `recent-tail.json`），热路径 `< 20ms` 返回；尚未经 Hub 原片回绑的本地 `mcp` 权威操作叠加展示时标注 `[待核]`。
+1. **输入相同则逐字相同（0 LLM、0 网络机械拼装）**：完全由本地不可变 `snapshot.db`（`mode=ro&immutable=1`）+ 本地尚未对账清理的 `outbox.jsonl` 两层确定性算出（无任何中间叠加缓存文件），热路径 `< 20ms` 返回；尚未经 Hub 原片回绑的本地 `mcp` 权威操作叠加展示时标注 `[待核]`。
 2. **主体自身在前，系统规则与场域 Lens 在后**：先立住“我是谁、我们怎么协作、近期共同经历了什么、还挂念着什么”，再加载不可退让红线、当前场域直觉警惕、进行中交接与封口便签，最后附待确认自迭代提案与当下坐标。
-3. **开放式 `domain` 划分与场域可见集硬隔离**：六张业务表（`slot_rules`、`trunk_nodes`、`threads`、`open_works`、`event_notes`、`proposals`）及本地 `outbox.jsonl` / `hub-overlay.jsonl` 叠加项全部携带显式 `domain`（由 `config.json` 的 `domains` 定义，初始默认 `["work", "life"]`，后续无需改表即可平滑扩充私人工程、生活、兴趣等细分域）；进入受限场域（如 `repo:*` 默认 `visible_domains = ["work"]`）时，**段 ① / 段 ②（含全局 `*` 槽位规则）/ 段 ③ 全表**统一硬过滤可见 `domains`，彻底杜绝非本域经历、偏好、挂念与提案串味进代码仓与第三方模型。
+3. **开放式 `domain` 划分与场域可见集硬隔离**：六张业务表（`slot_rules`、`trunk_nodes`、`threads`、`open_works`、`event_notes`、`proposals`）及本地 `outbox.jsonl` 叠加项全部携带显式 `domain`（由 `config.json` 的 `domains` 定义，初始默认 `["work", "life"]`，后续无需改表即可平滑扩充私人工程、生活、兴趣等细分域）；进入受限场域（如 `repo:*` 默认 `visible_domains = ["work"]`）时，**段 ① / 段 ②（含全局 `*` 槽位规则）/ 段 ③ 全表**统一硬过滤可见 `domains`，彻底杜绝非本域经历、偏好、挂念与提案串味进代码仓与第三方模型。
 4. **诚实的 Prompt Cache 收益边界**：Prompt Cache 的真实收益来自**同一会话第 2 ~ N 轮的稳定不变前缀**。将动态的 `scope` 与 `rev` 移出首行根标签（首行恒为 `<spine_context profile="..." mode="...">`），统一落入段 ③ `[当下坐标]`，使会话启动注入块整段在前文保持静态干净。
 
 ```text
@@ -59,7 +59,7 @@
 
 ## 二、场域归一化（`scope`）、确定性域路由（`domain`）与 `SessionStart` 会话绑定
 
-`h8s hook <claude|codex|antigravity>` 在会话启动瞬间从宿主 Hook **stdin JSON** 一次性算出权威 `{node_id, node_name, session_key, host, host_session_id, scope, domain, parent_ref, persona_mode}`，**并按 `(node_id, session_key)` 去重幂等追加一条 `session_bind` 记录到本地 `outbox.jsonl`**（避免上下文压缩后的 `PreInvocation` 每轮重复写入或重复触发同步）：
+`h8s hook <claude|codex|antigravity>` 在会话启动瞬间从宿主 Hook **stdin JSON** 一次性算出权威 `{node_id, node_name, session_key, host, host_session_id, scope, domain, parent_ref, persona_mode}`，生成确定性绑定操作 ID `op_id = "bind_" + hex(sha256(node_id + "\x00" + session_key + "\x00" + persona_mode))[:24]`，**先在已打开的 `outbox.jsonl` 与 `snapshot.db`（`processed_ops` 表）中无锁判重**：若该 `op_id` 已存在（如上下文压缩后的重入），直接 **0 拿锁、0 写盘**返回开场；仅首次绑定时拿 `outbox.lock` 幂等追加一条 `session_bind` 记录到本地 `outbox.jsonl`（仅写内核页缓存免硬件 `fsync`）：
 
 1. **宿主 stdin JSON 权威采集与三端标准 stdout 注入信封（严禁盲用插件子进程 `os.Getwd()`）**：
    - `h8s hook <claude|codex|antigravity>` 统一从宿主传入的 **stdin JSON** 提取原生会话 ID 与真实工作区根目录，并按上游 `h8c` 真实契约规范化为 `<agent>:<native_id>` 作为 `session_key`：
@@ -67,7 +67,7 @@
      - `codex`：`session_key = "codex:" + stdin.session_id`（子代理事件若带独立子会话标识则按上游 `h8c` 规则对齐）
      - `antigravity`：`session_key = "antigravity:" + stdin.conversationId`
    - **工作区目录读取优先级**（因部分宿主如 `agy` 启动钩子子进程时 `os.Getwd()` 指向 `hooks.json` 所在插件配置目录而非用户项目目录）：显式 `--cwd` 参数 → `stdin.cwd` → `stdin.workspacePaths[0]` → `stdin.workspaceRoots[0]` → 宿主项目目录环境变量（如 `CLAUDE_PROJECT_DIR`）→ 最后兜底 `os.Getwd()`。
-   - **跨平台 `h8c` 节点身份读取**：按 `$HEBI8XC_DIR` → `filepath.Join(os.UserConfigDir(), "hebi8xc")` → `~/.config/hebi8xc` 查找 `node.json`，取不可变 16 位 hex `id` 记入 `node_id`、可读 `name` 记入 `node_name`（未安装 `h8c` 时回退 `config.json` 的 `node_id`）；`host_session_id` 可选记录外层工作台环境变量（如配置的 `WORKBENCH_SESSION_ID`）以映射跨会话 `parent_ref`。
+   - **跨平台 `h8c` 节点身份读取**：按 `$HEBI8XC_DIR` → `filepath.Join(os.UserConfigDir(), "hebi8xc")` → `~/.config/hebi8xc` 查找 `node.json`，取不可变 16 位 hex `id` 记入 `node_id`、可读 `name` 记入 `node_name`（未安装 `h8c` 时回退 `config.json` 的 `node_id` / `node_name`）；`host_session_id` 与 `parent_ref` 可选按 `config.json` 配置的通用环境变量列表（`host_session_id_envs`、`parent_session_id_envs`）读取以记录跨会话父子关联。
    - **三端 `SessionStart` / `SubagentStart` 标准 `stdout` JSON 注入信封**：
      - `antigravity`：`{"injectSteps":[{"systemMessage":{"systemMessage":"<spine_context ...>...</spine_context>"}}]}`
      - `claude`：`{"hookSpecificOutput":{"hookEventName":"<SessionStart|SubagentStart>","additionalContext":"<spine_context ...>...</spine_context>"}}`（`hookEventName` 严格透传 `stdin.hook_event_name`）
@@ -78,12 +78,12 @@
    - 从真实工作区目录向上查找最近的 `.git`：
      - 若 `.git` 为目录，直接读 `.git/config`；
      - 若 `.git` 为文件（Git worktree），先读 `gitdir: <gitDir>`，再读 `<gitDir>/commondir` 并**按相对路径正确拼接 `filepath.Clean(filepath.Join(gitDir, commondir))`**，读取主仓库 `config` 中的 `remote "origin" url`，剥离协议与 `.git` 后缀归一化为 **`repo:<owner>/<name>`**（无远端则取 `repo:local/<name>`）；
-   - 命中配置的工作台看板工作区路径（如 `board_chat_dirs` 中的 `~/.workbench/chats/<uuid>`）或看板上下文环境变量时，**在任何尾注剥离前先提取看板名**归一化为 **`board:<name>`**；
+   - 命中 `config.json` 可选配置的 `scope_env_vars` 或通用 `scope_extract_regexes`（从路径或输入信封按正则捕获模板提取自定义场域标识）时，归一化为对应的自定义 `scope` 字符串；
    - 其余杂项目录归入兜底 **`workspace:general`**——落入 `workspace:general` 的会话**默认不在开场自动铺陈其他场域的最近便签**，保持干净零噪音。
 3. **确定性 `domain` 路由与场域可见集（零模型猜测）**：
    - `domain` 按以下确定性优先级算出并写入 `session_bindings.domain`（取值必须属于 `config.domains`）：
      1. 显式环境变量 `H8S_DOMAIN`（若当前 `scope` 配置了受限 `scope_visibility` 如 `repo:*`，仍须落入允许集合内）；
-     2. 按顺序匹配 `config.json` 的 `domain_routes`（支持精确 `scope` 与前缀通配，如 `board:Home -> life`、`repo:myuser/sideproj -> personal-dev`）；
+     2. 按顺序匹配 `config.json` 的 `domain_routes`（支持精确 `scope` 与前缀通配，如 `workspace:notes -> life`、`repo:myuser/sideproj -> personal-dev`）；
      3. 未命中显式路由的 `repo:*` 代码仓固定归入 `"work"`；
      4. 其余未映射场域一律落入必填的 `config.default_domain`（如完整跨壳模式下设为 `"life"`，确保未归类的私人聊天绝不漏入代码仓）。
    - `scope_visibility` 定义特定 `scope` 前缀在 `h8s open` 与默认 `h8s recall` 中允许渲染的 `domains` 集合（默认规则：`repo:* -> ["work"]`，其余场域默认可见全部已配置 `domains`，均可在 `config.json` 按需细化）。
@@ -93,7 +93,7 @@
    1. 环境变量 **`H8S_MODE=interactive|worker|off`** 显式优先：`off` 模式下 `h8s hook` **不向 `stdout` 输出任何内容直接 `exit 0`，但仍幂等追加一条 `session_bind(persona_mode='off')` 到本地 `outbox.jsonl`** 供 Hub 识别并跳过私密会话（`llm.driver = "exec"` 编译器子进程同时拥有首行哨兵双重兜底）；
    2. 宿主明确声明子代理（`SubagentStart` 钩子事件、stdin JSON 含 `isSubagent: true` 或 `parentConversationId` 非空）→ 判为 **`worker`**；
    3. 其余全部默认为 **`interactive`**。
-   - **明确禁止**仅凭外层工作台存在父会话追踪变量（如工作台看板派发变量）就自动把会话降级为 `worker`，确保工作台看板派出的交互主线程正常保有完整主体心核；真正需要纯执行态的子任务通过显式 `H8S_MODE=worker` 或宿主子代理事件触发。
+   - **明确禁止**仅凭外部进程携带父会话追踪环境变量（如 `parent_session_id_envs`）就自动把会话降级为 `worker`，确保外部协调器拉起的交互主会话正常保有完整主体心核；真正需要纯执行态的子任务通过显式 `H8S_MODE=worker` 或宿主原生子代理事件触发。
 
 ---
 
@@ -263,13 +263,13 @@
 | 命令 | 耗时与网络 | 用途 |
 |---|---|---|
 | `h8s init [--type companion\|craft\|custom] [--root ...]` | 交互或参数式 | 初始化 XDG 目录、`config.json`、空 `spine.db`（14 张表、7 宪法触发器；`root` 非空时写入 `root.md` 不可变行与 `meta['root_sha256']`，`craft` 未设定时不插入该行以保留日后升级写入权）及初始 10 表 `snapshot.db` |
-| `h8s open [--scope S] [--mode M] [--format xml\|json]` | `< 20ms`，**0 网络** | 从本地 `snapshot.db (mode=ro&immutable=1)` + `outbox.jsonl`（+ 可选 `hub-overlay.jsonl`）确定性拼装开场 |
-| `h8s hook <claude\|codex\|antigravity> [--subagent]` | `< 25ms`，**0 网络** | 从 **stdin JSON** 解析原生会话 ID 与工作区，算出 `{node_id, node_name, session_key, host, host_session_id, scope, domain, parent_ref, persona_mode}`；按 `(node_id, session_key)` 去重写入 `session_bind` 至 `outbox.jsonl`（`persona_mode=off` 写完绑定后静默退出不输出开场）；当 `sync.transport != "none"` 时，首次绑定立即（常规则距上次同步 `> 5m` 且不在 `2m` 退避期时）以 Go 原生 **`syscall.SysProcAttr{Setsid: true}`** 后台派生 `h8s sync --quiet` |
+| `h8s open [--scope S] [--mode M] [--format xml\|json]` | `< 20ms`，**0 网络** | 从本地 `snapshot.db (mode=ro&immutable=1)` + `outbox.jsonl` 确定性拼装开场 |
+| `h8s hook <claude\|codex\|antigravity> [--subagent]` | `< 25ms`，**0 网络** | 从 **stdin JSON** 解析原生会话 ID 与工作区，算出 `{node_id, node_name, session_key, host, host_session_id, scope, domain, parent_ref, persona_mode}`；先对 `outbox.jsonl` 与 `snapshot.db(processed_ops)` 无锁判重（已绑定则 0 拿锁 0 写盘），首次绑定时拿 `outbox.lock` 免硬件 `fsync` 追加 `session_bind`（`persona_mode=off` 写完绑定后静默退出不输出开场）；当有效同步传输非 `"none"` 时，首次绑定立即（常规则距上次同步 `> 5m` 且不在 `2m` 退避期时）以 Go 原生 **`syscall.SysProcAttr{Setsid: true}`** 后台派生 `h8s sync --quiet` |
 | `h8s recall [query] [--scope S] [--domain <slug>\|all] [--include-superseded] [--include-retracted] [--json]` | `< 15ms`，**0 网络** | 纯只读检索：按当前 `scope` 的 `scope_visibility` 默认过滤可见 `domains`（如 `repo:*` 默认 `work`）；经可见域 `slot_rules(lexicon)` 展开简称，过滤 `retracted=0 & redacted=0` 及已被有效 `decided` 新卡取代的旧卡，有关键词执行参数化多词大小写不敏感 `LIKE / instr` 子串过滤 |
 | `h8s record <rule\|note\|handoff\|retract\|proposal> ...` | `< 10ms`，本地落盘 | CLI 侧 5 动作显式记录入口（与 MCP `h8s_record` 同内核），自动附带 `cli://<node>@t<unix_ms>` 人类权威锚点，经 Go 配额/凭据/反腐化/红线预算校验后先拿 `outbox.lock` 再追加 `outbox.jsonl`；当 `sync.transport != "none"` 时后台 `Setsid` 立即触发 `h8s sync --quiet` |
 | `h8s core <export\|edit>` | 交互式本地命令 | 从 `spine.db` 的 `core_files` 导出审阅或打开编辑器微改 `self.md` / `counterpart.md`（拒绝修改 `root.md`），保存时自动校验 Go 字数配额与 `core_files` 反腐化 + Secret Guard 正则并写入 `outbox.jsonl`（Edge）或事务写入 `core_files` + `core_diffs`（Hub/Local） |
 | `h8s compile [--stage0-only] [--dry-run]` | 批处理（单写者锁） | 独占 `compile.lock`，执行三段式编译（Stage 0 快速消费 `inbox/` 与本机 `outbox.jsonl` + Stage 1 遗忘脱敏、`episodes` 提取（单元间隙穿插消费 `inbox/`）与分域 `fold_trunk` + Stage 2 碰撞达阈值运行 `iterate_subject`），导出物理 10 表 `latest.db.zst` / `latest.meta.json` 并刷新 Hub 本机 `snapshot.db` |
-| `h8s sync [--quiet]` / `h8s sync --push-edge <ssh_target>` / `h8s stdio-sync [--edge]` / `h8s serve-sync` | 后台总超时 `20s` | 基础设施无关的可插拔同步：边缘按 `sync.transport` 选 `http`（连 `h8s serve-sync`）、`ssh`（调远端 `stdio-sync`）或 `none`（纯本地/仅接受 Hub 主动 `sync --push-edge` 调边缘 `stdio-sync --edge`）；统一加 `sync.lock` 推送未对账 `outbox.jsonl`、按 `epoch / rev` 条件拉取 10 表快照，经 `os.CreateTemp` + 完整校验原子替换 `snapshot.db`，核对 `processed_ops` 后清理 `outbox.jsonl` |
+| `h8s sync [--quiet]` / `h8s stdio-sync` / `h8s serve-sync` | 后台总超时 `20s` | 纯粹单向 Client → Hub 同步：按 `sync.transport` 选 `local`（单机直投本地 `inbox/` 并刷新快照）、`http`（请求 `h8s serve-sync`，亦支持环境变量 `H8S_SYNC_URL` 临时覆盖目标 URL）、`ssh`（调远端 Hub `h8s stdio-sync`）或 `none`（日常绝不发起后台出站同步）；统一加非阻塞 `sync.lock` 推送未对账 `outbox.jsonl`、按 `epoch / rev` 条件拉取 10 表快照，经 `os.CreateTemp` + 完整校验原子替换 `snapshot.db`，核对 `processed_ops` 后清理 `outbox.jsonl` |
 | `h8s status` | `< 10ms` | 查看当前 `profile`、`schema_version`、`epoch / rev`、各表计数、`quarantined` 毒会话数、待决 `proposals`、最近被拒 `processed_ops` 摘要、脱敏心核告警、未对账 `outbox` 条数与上次同步/编译/自迭代时间 |
 
 ### 2. 并发锁、快照强校验、`outbox` 统一信封与终态对账协议
@@ -289,16 +289,19 @@
   "payload": {}
 }
 ```
-- **先拿锁再打开文件铁律**：任何进程写 `outbox.jsonl` 前，**必须先对 `outbox.lock` 获取排他锁 `flock(LOCK_EX)`，拿到锁后再执行 `open("outbox.jsonl", O_APPEND|O_CREATE|O_WRONLY)` 写入并 `fsync` 关闭**，彻底杜绝写进已被对账清理 `os.Rename` 替换掉的旧 inode。
+- **无锁判重、先拿锁再打开文件与分级 `fsync` 铁律**：
+  1. **先无锁判重**：`h8s hook` 对 `session_bind` 计算确定性 `op_id`，先在无锁读取的 `outbox.jsonl` 与 `snapshot.db` 的 `processed_ops` 表中判重，已存在则 **0 拿锁、0 写盘**直接返回；
+  2. **先拿锁再 `open`（防 `Rename` 孤儿 inode 丢数据）**：任何进程实际写 `outbox.jsonl` 前，**必须先对 `outbox.lock` 获取排他锁 `flock(LOCK_EX)`，拿到锁后再执行 `open("outbox.jsonl", O_APPEND|O_CREATE|O_WRONLY)`**，彻底杜绝写进已被对账清理 `os.Rename` 替换掉的旧 inode；
+  3. **分级 `fsync`（防高并发子代理扇出排队）**：`session_bind` 仅写入内核页缓存即关闭解锁（**免硬件 `fsync`**，单次 `< 0.1ms`，20 并发扇出总排队 `< 1ms`）；而显式写入（`record`、`h8s_record`、`core edit`）及后台 `sync` 对账重写临时文件则**必须执行 `fsync`** 后再关闭或 `os.Rename`。
 
-#### B. 基础设施中立的 `h8s sync` 并发锁、超时退避与快照五步校验
-1. **传输层与拓扑解耦（`sync.transport: "http" | "ssh" | "none"`）**：
-   - `spine` 不感知底层网络防火墙或拓扑策略：当 `sync.transport == "none"`（或未配置同步目标）时，所有本地命令绝不派生后台同步进程；当设为 `"http"` 时通过标准库 HTTP 客户端携带 Bearer `sync.token` 请求 `h8s serve-sync`；当设为 `"ssh"` 时通过 `ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no` 执行配置的远端 `stdio-sync` 命令（亦支持由 Hub 侧主动执行 `h8s sync --push-edge <ssh_target>` 调用边缘 `h8s stdio-sync --edge` 对称交换 `outbox.jsonl` 与快照）。
+#### B. 纯粹单向的 `h8s sync` 并发锁、超时退避与快照五步校验
+1. **单向传输与拓扑解耦（`sync.transport: "local" | "http" | "ssh" | "none"` + `H8S_SYNC_URL`）**：
+   - `spine` 只维护纯粹单向的 **Client → Hub** 同步协议，不感知底层防火墙或单向隧道策略：当 `sync.transport == "none"` 且未显式传入 `H8S_SYNC_URL` 时，所有本地命令绝不派生后台同步进程；当设为 `"local"` 时在同机直投 `inbox/` 并刷快照；当设为 `"http"`（或传入 `H8S_SYNC_URL=http(s)://...` 临时覆盖，适用于外部单次反向隧道触发）时通过标准库 HTTP 客户端携带 Bearer `sync.token` 请求 `h8s serve-sync`；当设为 `"ssh"` 时通过 `ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no` 执行配置的远端 Hub `stdio-sync` 命令。
 2. **非阻塞排他入口锁与断网退避**：
    - `h8s sync` 启动时先对 `$H8S_CACHE_DIR/sync.lock` 执行非阻塞 `flock(LOCK_EX | LOCK_NB)`；拿不到锁说明已有同步进程在跑，**立即 `exit 0`**；
    - 全流程总超时硬卡 **`20s`**（热路径 `h8s open / hook / recall` 保持 `< 20ms` 0 网络）；`sync.state.json` 严格区分 **`last_synced_at`** 与 **`last_attempted_at`**，连接失败时仅刷新 `last_attempted_at` 并进入 **`2 分钟`退避期**。
 3. **Hub 零锁竞争入箱**：
-   - Hub 端无论是 `serve-sync` 还是 `stdio-sync` 收到上传的 `op` 行后，仅按 `op_id`（附带 Hub 入箱时刻 `received_at`）原子写入 `$H8S_DATA_DIR/inbox/<op_id>.json`（绝不等待或抢占 `compile.lock`），并顺带返回当前尚未进快照的轻量 `hub-overlay.jsonl` 与最新 `latest.meta.json` / `latest.db.zst`。
+   - Hub 端无论是 `serve-sync` 还是 `stdio-sync` 收到上传的 `op` 行后，仅按 `op_id`（附带 Hub 入箱时刻 `received_at`）原子写入 `$H8S_DATA_DIR/inbox/<op_id>.json`（绝不等待或抢占 `compile.lock`），并直接返回当前最新 `latest.meta.json` 与（当 `epoch != client_epoch || rev > client_rev` 时）`latest.db.zst`。
 4. **快照元数据强制字段**：库内 `meta` 表记录 `schema_version`、`min_reader_version`、`epoch`、`rev`；侧车 `latest.meta.json` 额外携带导出文件关闭后计算的解压态 `.db` 字节 `sha256`（消除库内自引用哈希）：
    ```json
    {
@@ -322,7 +325,7 @@
 
 #### C. 常驻进程无锁线性一致读序（`h8s mcp` 与嵌入式 `pkg/spine` 强制遵循）
 因为后台 `h8s sync` 的操作顺序是「① `os.Rename` 换入含新 `op` 的 `snapshot.db` → ② 原子清理 `outbox.jsonl` 中对应的 `op`」，常驻进程每次读请求必须按**严格反序**执行三步读取，无需与后台 `sync` 争锁即可彻底消除切换瞬间的短暂失忆：
-1. **先读 `outbox.jsonl`（及可选 `hub-overlay.jsonl`）**拷入内存；
+1. **先读 `outbox.jsonl`** 拷入内存；
 2. **`os.Stat(snapshot.db)` 核对 `(dev, ino)`**：若与当前已打开只读句柄的 `(dev, ino)` 不一致，关闭旧句柄并重新以 `mode=ro&immutable=1` 打开最新 `snapshot.db`；
 3. **查询 `snapshot.db` 并按 `processed_ops` 去重合并**：凡已被步骤 2/3 新快照 `processed_ops` 收录的 `op_id` 自动去重忽略，未收录者叠加在视图顶部（任何交错瞬间都只会“两者皆见并去重”或“恰见其一”，绝不漏见）。
 

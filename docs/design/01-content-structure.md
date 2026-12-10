@@ -55,7 +55,7 @@
 Go 写入层通用格式与按协议分流强校验正则（全部采用 Go 标准库 RE2 语法，不匹配即拒收）：
 - 通用包络：`^[a-z][a-z0-9+.-]*://[^\s\[\],]+$`
 - `h8c://` 原片消息锚点：`^h8c://[^/\s]+/[^:\s]+:[^@#\s]+(@r[1-9][0-9]*)?#id[1-9][0-9]*$`（严格拒绝 `#id0` 与旧式 `@g<gen>`）
-- `h8c://` MCP 实时待回绑锚点（仅允许出现在 `outbox.jsonl`、`hub-overlay.jsonl` 及非权威即时交接 `open_works.anchor` 中；所有 MCP `rule | note | retract | proposal` 写入主库前必须在 Hub 回绑改写为 `#id<msg_id>`）：`^h8c://[^/\s]+/[^:\s]+:[^@#\s]+@t[1-9][0-9]*$`
+- `h8c://` MCP 实时待回绑锚点（仅允许出现在 `outbox.jsonl` 及非权威即时交接 `open_works.anchor` 中；所有 MCP `rule | note | retract | proposal` 写入主库前必须在 Hub 回绑改写为 `#id<msg_id>`）：`^h8c://[^/\s]+/[^:\s]+:[^@#\s]+@t[1-9][0-9]*$`
 - `cli://` 终端人工锚点：`^cli://[^/@\s]+@t[1-9][0-9]*$`
 - `git://`：`^git://[^@\s]+@[0-9a-f]{7,40}$`
 - `note://`：`^note://n_[0-9]{8}_[a-z0-9]+$`
@@ -189,13 +189,12 @@ Go 写入层通用格式与按协议分流强校验正则（全部采用 Go 标�
     latest.db.zst                      # 原生 VACUUM INTO (journal_mode=DELETE) 校验后 zstd 压缩的只读快照
     latest.meta.json                   # {"schema_version":1,"min_reader_version":1,"epoch":"...","rev":24,"sha256":"...","generated_at":1796382000000}
   outbox.jsonl                         # 本地显式记录/交接/session_bind 幂等追加队列
-  outbox.lock                          # flock 文件锁：先拿锁再 open(O_APPEND)，与对账原子替换互斥
+  outbox.lock                          # flock 文件锁：先拿锁再 open(O_APPEND)；session_bind 先无锁判重且免硬件 fsync，显式 record 与对账替换强刷 fsync
   logs/
     compile-YYYY-MM.jsonl              # 编译明细、剥离告警、被拒写入、毒会话 quarantined 与自迭代审计日志
 
-~/.cache/hebi8-spine/                  # $H8S_CACHE_DIR（所有运行会话的本地毫秒级只读数据源，已移除 recent-tail.json）
+~/.cache/hebi8-spine/                  # $H8S_CACHE_DIR（所有运行会话的本地毫秒级只读数据源，严格仅 snapshot.db + outbox.jsonl 两层）
   snapshot.db                          # 0600: 经 os.CreateTemp + 校验 + os.Rename 原子替换的只读快照（mode=ro&immutable=1）
-  hub-overlay.jsonl                    # 0600: 可选，由 stdio-sync 返回的 Hub 已收 inbox 但尚未进快照的轻量叠加层
   sync.lock                            # flock(LOCK_EX|LOCK_NB) 防止多终端并发 sync 竞态
   sync.state.json                      # {"schema_version":1,"epoch":"...","rev":24,"sha256":"...","last_synced_at":1796382300000,"last_attempted_at":1796382300000}
 ```
