@@ -1,0 +1,734 @@
+package store_test
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/klauspost/compress/zstd"
+
+	"github.com/Hebi8/hebi8-spine/internal/config"
+	"github.com/Hebi8/hebi8-spine/internal/schema"
+	"github.com/Hebi8/hebi8-spine/internal/store"
+)
+
+func newTestPaths(t *testing.T) config.Paths {
+	t.Helper()
+	base := t.TempDir()
+	return config.Paths{
+		ConfigDir: filepath.Join(base, "config"),
+		DataDir:   filepath.Join(base, "data"),
+		CacheDir:  filepath.Join(base, "cache"),
+	}
+}
+
+func TestSchema14Tables7TriggersAndRootImmutability(t *testing.T) {
+	ctx := context.Background()
+	paths := newTestPaths(t)
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+
+	w, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	defer w.Close()
+
+	if err := w.Init(ctx, cfg, "在每一次真实的碰撞里长出自己的判断。", 1796382000000); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+
+	// Verify exact 14 tables and 0 virtual tables.
+	rows, err := w.DB().QueryContext(ctx, `SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotTables []string
+	for rows.Next() {
+		var name, sqlStr string
+		if err := rows.Scan(&name, &sqlStr); err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(sqlStr)), "CREATE VIRTUAL TABLE") {
+			t.Fatalf("unexpected virtual table %q", name)
+		}
+		gotTables = append(gotTables, name)
+	}
+	rows.Close()
+	wantTables := append(append([]string(nil), schema.SnapshotTables...), schema.InternalTables...)
+	slices.Sort(wantTables)
+	if !slices.Equal(gotTables, wantTables) {
+		t.Fatalf("tables mismatch: got %v, want %v", gotTables, wantTables)
+	}
+
+	// Verify exact 7 constitutional triggers.
+	tRows, err := w.DB().QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotTriggers []string
+	for tRows.Next() {
+		var name string
+		if err := tRows.Scan(&name); err != nil {
+			t.Fatal(err)
+		}
+		gotTriggers = append(gotTriggers, name)
+	}
+	tRows.Close()
+	wantTriggers := append([]string(nil), schema.ConstitutionalTriggers...)
+	slices.Sort(wantTriggers)
+	if !slices.Equal(gotTriggers, wantTriggers) {
+		t.Fatalf("triggers mismatch: got %v, want %v", gotTriggers, wantTriggers)
+	}
+
+	// Verify root.md cannot be inserted again, updated, deleted, or bypassed via INSERT OR REPLACE.
+	if _, err := w.DB().ExecContext(ctx, `INSERT INTO core_files (name, content, sha256, updated_at) VALUES ('root.md', 'overwrite', 'abc', 2)`); err == nil {
+		t.Fatalf("second insert of root.md must fail")
+	}
+	if _, err := w.DB().ExecContext(ctx, `UPDATE core_files SET content = 'mutated' WHERE name = 'root.md'`); err == nil {
+		t.Fatalf("update of root.md must fail")
+	}
+	if _, err := w.DB().ExecContext(ctx, `DELETE FROM core_files WHERE name = 'root.md'`); err == nil {
+		t.Fatalf("delete of root.md must fail")
+	}
+	if _, err := w.DB().ExecContext(ctx, `INSERT OR REPLACE INTO core_files (name, content, sha256, updated_at) VALUES ('root.md', 'bypass', 'abc', 2)`); err == nil {
+		t.Fatalf("INSERT OR REPLACE on root.md must be blocked by recursive_triggers=1 + BEFORE DELETE trigger")
+	}
+}
+
+func TestAllColumnsImmutabilityReflection(t *testing.T) {
+	ctx := context.Background()
+	paths := newTestPaths(t)
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+
+	w, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.Init(ctx, cfg, "", 1796382000000); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed one trunk_nodes row and two event_notes rows (one as supersedes target).
+	tx, err := w.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tnID, err := store.InsertTrunkNode(ctx, tx, cfg, store.TrunkNodeInput{
+		ID:          "t_20261204_01",
+		Level:       0,
+		Kind:        "entry",
+		Domain:      "work",
+		DayLocal:    "2026-12-04",
+		OccurredAt:  1796382000000,
+		SummaryText: "完成核心数据结构设计",
+		Anchors:     []string{"h8c://desk/claude-code:abc#id1"},
+		AuthorModel: "test-model",
+		CreatedAt:   1796382000000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n0ID, err := store.InsertEventNote(ctx, tx, cfg, store.EventNoteInput{
+		ID:              "n_20261203_000001",
+		OccurredAt:      1796300000000,
+		Scope:           "repo:acme/sync-bus",
+		Domain:          "work",
+		Kind:            "decision",
+		StatusTag:       "decided",
+		ActorKind:       "human",
+		Title:           "旧方案",
+		Decision:        "旧决策文本",
+		Anchors:         []string{"h8c://desk/claude-code:abc#id2"},
+		AuthorityAnchor: "h8c://desk/claude-code:abc#id2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n1ID, err := store.InsertEventNote(ctx, tx, cfg, store.EventNoteInput{
+		ID:              "n_20261204_000002",
+		OccurredAt:      1796382000000,
+		Scope:           "repo:acme/sync-bus",
+		Domain:          "work",
+		Kind:            "decision",
+		StatusTag:       "decided",
+		ActorKind:       "human",
+		NodeID:          "desk",
+		AuthorModel:     "test-model",
+		Title:           "新方案",
+		Decision:        "新决策文本",
+		TechWhy:         "单写者更稳",
+		HumanQuote:      "就按这个做",
+		Premise:         "单机和多机通用",
+		PainSummary:     "锁竞争",
+		FrictionScore:   1.5,
+		Anchors:         []string{"h8c://desk/claude-code:abc#id3"},
+		AuthorityAnchor: "h8c://desk/claude-code:abc#id3",
+		SupersedesID:    n0ID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// ---- Reflection test 1: trunk_nodes ----
+	trunkMut := map[string]any{
+		"id":               "t_changed",
+		"level":            1,
+		"kind":             "fold",
+		"domain":           "life",
+		"day_local":        "2026-12-05",
+		"occurred_at":      1796400000000,
+		"covers_from":      "2026-12-01",
+		"covers_to":        "2026-12-05",
+		"summary_text":     "被篡改的主干",
+		"anchors_json":     `["h8c://desk/claude-code:other#id9"]`,
+		"covered_ids_json": `["n_20261204_000002"]`,
+		"pinned":           1,
+		"folded_into":      "f_202612",
+		"superseded_by":    "t_20261204_02",
+		"redacted":         1, // Changing only redacted without erasing text must fail!
+		"author_model":     "evil-model",
+		"created_at":       1796400000000,
+	}
+	verifyAllColumns(t, ctx, w.DB(), "trunk_nodes", tnID, schema.TrunkNodesSpec, trunkMut, []string{"pinned", "folded_into", "superseded_by"})
+
+	// Verify DELETE and INSERT OR REPLACE blocked on trunk_nodes
+	if _, err := w.DB().ExecContext(ctx, `DELETE FROM trunk_nodes WHERE id = ?`, tnID); err == nil {
+		t.Fatalf("DELETE on trunk_nodes must fail")
+	}
+	if _, err := w.DB().ExecContext(ctx, `
+INSERT OR REPLACE INTO trunk_nodes (
+  id, level, kind, domain, day_local, occurred_at, covers_from, covers_to,
+  summary_text, anchors_json, author_model, created_at
+) VALUES (?, 0, 'entry', 'work', '2026-12-04', 1, '2026-12-04', '2026-12-04', 'bypass', '["h8c://d/a:1#id1"]', 'm', 1)`, tnID); err == nil {
+		t.Fatalf("INSERT OR REPLACE on trunk_nodes must be blocked")
+	}
+
+	// Compliant redaction 0 -> 1 succeeds; 1 -> 0 fails; direct insert redacted=1 with plaintext fails.
+	if _, err := w.DB().ExecContext(ctx, `UPDATE trunk_nodes SET summary_text = '[redacted]', anchors_json = '[]', redacted = 1 WHERE id = ?`, tnID); err != nil {
+		t.Fatalf("compliant trunk redaction failed: %v", err)
+	}
+	if _, err := w.DB().ExecContext(ctx, `UPDATE trunk_nodes SET redacted = 0 WHERE id = ?`, tnID); err == nil {
+		t.Fatalf("un-redacting trunk_nodes must fail")
+	}
+	if _, err := w.DB().ExecContext(ctx, `
+INSERT INTO trunk_nodes (
+  id, level, kind, domain, day_local, occurred_at, covers_from, covers_to,
+  summary_text, anchors_json, redacted, author_model, created_at
+) VALUES ('t_bad_red', 0, 'entry', 'work', '2026-12-04', 1, '2026-12-04', '2026-12-04', 'secret plaintext', '[]', 1, 'm', 1)`); err == nil {
+		t.Fatalf("direct INSERT with redacted=1 and plaintext must fail CHECK")
+	}
+
+	// ---- Reflection test 2: event_notes ----
+	noteMut := map[string]any{
+		"id":               "n_changed",
+		"occurred_at":      1796400000000,
+		"day_local":        "2026-12-05",
+		"sealed_at":        1796400000000,
+		"scope":            "repo:acme/other",
+		"domain":           "life",
+		"kind":             "pitfall",
+		"status_tag":       "proposed_unconfirmed",
+		"actor_kind":       "worker",
+		"node_id":          "other-node",
+		"author_model":     "evil-model",
+		"title":            "篡改标题",
+		"decision":         "篡改决定",
+		"tech_why":         "篡改理由",
+		"human_quote":      "篡改原话",
+		"premise":          "篡改前提",
+		"pain_summary":     "篡改痛觉",
+		"friction_score":   3.0,
+		"anchors_json":     `["h8c://desk/claude-code:other#id9"]`,
+		"authority_anchor": "h8c://desk/claude-code:other#id9",
+		"supersedes_id":    nil,
+		"retracted":        1,
+		"retracted_reason": "手工撤回测试",
+		"redacted":         1, // Changing only redacted without erasing text must fail!
+	}
+	verifyAllColumns(t, ctx, w.DB(), "event_notes", n1ID, schema.EventNotesSpec, noteMut, []string{"retracted", "retracted_reason"})
+
+	// Verify DELETE and INSERT OR REPLACE blocked on event_notes
+	if _, err := w.DB().ExecContext(ctx, `DELETE FROM event_notes WHERE id = ?`, n1ID); err == nil {
+		t.Fatalf("DELETE on event_notes must fail")
+	}
+	if _, err := w.DB().ExecContext(ctx, `
+INSERT OR REPLACE INTO event_notes (
+  id, occurred_at, day_local, sealed_at, scope, domain, kind, status_tag, actor_kind,
+  title, decision, anchors_json, authority_anchor
+) VALUES (?, 1, '2026-12-04', 1, 'repo:a/b', 'work', 'decision', 'decided', 'human', 'x', 'y', '["h8c://d/a:1#id1"]', 'h8c://d/a:1#id1')`, n1ID); err == nil {
+		t.Fatalf("INSERT OR REPLACE on event_notes must be blocked")
+	}
+
+	// Compliant event_notes redaction requires clearing retracted_reason too!
+	if _, err := w.DB().ExecContext(ctx, `UPDATE event_notes SET retracted = 1, retracted_reason = 'contains secret' WHERE id = ?`, n1ID); err != nil {
+		t.Fatalf("retract note failed: %v", err)
+	}
+	if _, err := w.DB().ExecContext(ctx, `
+UPDATE event_notes
+SET title = '[redacted]', decision = '[redacted]', tech_why = '', human_quote = '',
+    premise = '', pain_summary = '', anchors_json = '[]', authority_anchor = NULL, redacted = 1
+WHERE id = ?`, n1ID); err == nil {
+		t.Fatalf("redacting event_notes while leaving retracted_reason non-empty must fail")
+	}
+	if _, err := w.DB().ExecContext(ctx, `
+UPDATE event_notes
+SET title = '[redacted]', decision = '[redacted]', tech_why = '', human_quote = '',
+    premise = '', pain_summary = '', anchors_json = '[]', authority_anchor = NULL,
+    retracted_reason = '', redacted = 1
+WHERE id = ?`, n1ID); err != nil {
+		t.Fatalf("compliant event_notes redaction failed: %v", err)
+	}
+	if _, err := w.DB().ExecContext(ctx, `UPDATE event_notes SET redacted = 0 WHERE id = ?`, n1ID); err == nil {
+		t.Fatalf("un-redacting event_notes must fail")
+	}
+	if _, err := w.DB().ExecContext(ctx, `
+INSERT INTO event_notes (
+  id, occurred_at, day_local, sealed_at, scope, domain, kind, status_tag, actor_kind,
+  title, decision, anchors_json, redacted
+) VALUES ('n_bad_red', 1, '2026-12-04', 1, 'repo:a/b', 'work', 'decision', 'proposed_unconfirmed', 'human', 'secret', '[redacted]', '[]', 1)`); err == nil {
+		t.Fatalf("direct INSERT redacted=1 with plaintext title must fail CHECK")
+	}
+}
+
+func verifyAllColumns(t *testing.T, ctx context.Context, db *sql.DB, table, rowID string, spec schema.ImmutabilitySpec, mutations map[string]any, allowedInNormal []string) {
+	t.Helper()
+	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s);", table))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cols []string
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			t.Fatal(err)
+		}
+		cols = append(cols, name)
+	}
+	rows.Close()
+
+	// Ensure generator AllColumns matches actual PRAGMA table_info 1-to-1.
+	if !slices.Equal(cols, spec.AllColumns) {
+		t.Fatalf("%s PRAGMA table_info columns %v != spec.AllColumns %v", table, cols, spec.AllColumns)
+	}
+
+	for _, col := range cols {
+		val, ok := mutations[col]
+		if !ok {
+			t.Fatalf("missing test mutation value for %s.%s", table, col)
+		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, execErr := tx.ExecContext(ctx, fmt.Sprintf("UPDATE %s SET %s = ? WHERE id = ?", table, col), val, rowID)
+		_ = tx.Rollback()
+
+		if slices.Contains(allowedInNormal, col) {
+			if execErr != nil {
+				t.Errorf("allowlisted column %s.%s should be mutable, got error: %v", table, col, execErr)
+			}
+		} else {
+			if execErr == nil {
+				t.Errorf("immutable column %s.%s was mutated without trigger ABORT!", table, col)
+			}
+		}
+	}
+}
+
+func TestSlotRulesMonotonicAndSameMsRetirePrecedence(t *testing.T) {
+	ctx := context.Background()
+	paths := newTestPaths(t)
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+
+	w, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.Init(ctx, cfg, "", 1796382000000); err != nil {
+		t.Fatal(err)
+	}
+
+	execTx := func(fn func(*sql.Tx) error) error {
+		tx, err := w.DB().BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+
+	// 1. Insert A at t=1000
+	if err := execTx(func(tx *sql.Tx) error {
+		applied, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
+			SlotKey: "rl:no-push", Domain: "work", Category: "redline", ScopeFilter: "*",
+			Statement: "Rule A", AuthorityAnchor: "cli://desk@t1000", DecidedAt: 1000,
+		})
+		if err != nil || !applied {
+			return fmt.Errorf("expected insert A applied=true, got %v err=%v", applied, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Update to B at t=2000 -> previous_statement becomes "Rule A"
+	if err := execTx(func(tx *sql.Tx) error {
+		applied, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
+			SlotKey: "rl:no-push", Domain: "work", Category: "redline", ScopeFilter: "*",
+			Statement: "Rule B", AuthorityAnchor: "cli://desk@t2000", DecidedAt: 2000,
+		})
+		if err != nil || !applied {
+			return fmt.Errorf("expected update B applied=true, got %v err=%v", applied, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Replay identical B at t=2500 -> previous_statement MUST stay "Rule A"
+	if err := execTx(func(tx *sql.Tx) error {
+		applied, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
+			SlotKey: "rl:no-push", Domain: "work", Category: "redline", ScopeFilter: "*",
+			Statement: "Rule B", AuthorityAnchor: "cli://desk@t2500", DecidedAt: 2500,
+		})
+		if err != nil || !applied {
+			return fmt.Errorf("expected replay B applied=true, got %v err=%v", applied, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var stmt, prev string
+	if err := w.DB().QueryRowContext(ctx, `SELECT statement, COALESCE(previous_statement,'') FROM slot_rules WHERE slot_key='rl:no-push'`).Scan(&stmt, &prev); err != nil {
+		t.Fatal(err)
+	}
+	if stmt != "Rule B" || prev != "Rule A" {
+		t.Fatalf("after replay: got stmt=%q prev=%q, want B / A", stmt, prev)
+	}
+
+	// 4. Stale decided_at=1500 is skipped (applied=false)
+	if err := execTx(func(tx *sql.Tx) error {
+		applied, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
+			SlotKey: "rl:no-push", Domain: "work", Category: "redline", ScopeFilter: "*",
+			Statement: "Stale Rule", AuthorityAnchor: "cli://desk@t1500", DecidedAt: 1500,
+		})
+		if err != nil || applied {
+			return fmt.Errorf("stale upsert should return applied=false, got %v err=%v", applied, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Retract at t=2500 (same ms) -> active=0; replaying Rule B at t=2500 MUST NOT revive it!
+	if err := execTx(func(tx *sql.Tx) error {
+		ok, err := store.RetractSlotRule(ctx, tx, "slot:rl:no-push", "cli://desk@t2500", 2500)
+		if err != nil || !ok {
+			return fmt.Errorf("retract failed: ok=%v err=%v", ok, err)
+		}
+		applied, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
+			SlotKey: "rl:no-push", Domain: "work", Category: "redline", ScopeFilter: "*",
+			Statement: "Rule B", AuthorityAnchor: "cli://desk@t2500", DecidedAt: 2500,
+		})
+		if err != nil || applied {
+			return fmt.Errorf("same-ms upsert after retract MUST NOT revive rule (got applied=%v err=%v)", applied, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var active int
+	if err := w.DB().QueryRowContext(ctx, `SELECT active FROM slot_rules WHERE slot_key='rl:no-push'`).Scan(&active); err != nil {
+		t.Fatal(err)
+	}
+	if active != 0 {
+		t.Fatalf("expected active=0 after same-ms retract+replay, got %d", active)
+	}
+
+	// 6. Strictly newer decided_at=3000 revives active=1 with Rule C
+	if err := execTx(func(tx *sql.Tx) error {
+		applied, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
+			SlotKey: "rl:no-push", Domain: "work", Category: "redline", ScopeFilter: "*",
+			Statement: "Rule C", AuthorityAnchor: "cli://desk@t3000", DecidedAt: 3000,
+		})
+		if err != nil || !applied {
+			return fmt.Errorf("strictly newer rule C should revive slot: applied=%v err=%v", applied, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.DB().QueryRowContext(ctx, `SELECT statement, active FROM slot_rules WHERE slot_key='rl:no-push'`).Scan(&stmt, &active); err != nil {
+		t.Fatal(err)
+	}
+	if stmt != "Rule C" || active != 1 {
+		t.Fatalf("expected Rule C active=1, got %q active=%d", stmt, active)
+	}
+}
+
+func TestRedactionCascadeAndZeroPlaintextSnapshotExport(t *testing.T) {
+	ctx := context.Background()
+	paths := newTestPaths(t)
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+
+	w, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.Init(ctx, cfg, "保持清晰与真实。", 1796382000000); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		secretNoteTitle   = "UNIQUE_SENSITIVE_TITLE_9911"
+		secretNoteDec     = "UNIQUE_SENSITIVE_DECISION_9912"
+		secretNoteQuote   = "UNIQUE_SENSITIVE_QUOTE_9913"
+		secretRetractWhy  = "UNIQUE_SENSITIVE_RETRACT_9914"
+		secretTrunkText   = "UNIQUE_SENSITIVE_TRUNK_9915"
+		secretRuleText    = "UNIQUE_SENSITIVE_RULE_9916"
+		secretPropText    = "UNIQUE_SENSITIVE_PROPOSAL_9917"
+		secretWorkText    = "UNIQUE_SENSITIVE_HANDOFF_9918"
+		secretInternalTxt = "UNIQUE_INTERNAL_SESSION_BINDING_9919"
+		forgottenSessKey  = "claude-code:forgot9911"
+		forgottenAnchor   = "h8c://desk/" + forgottenSessKey + "#id7"
+		innocentAnchor    = "h8c://desk/claude-code:safe0001#id2"
+	)
+
+	tx, err := w.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Seed forgotten note + retracted_reason
+	noteID, err := store.InsertEventNote(ctx, tx, cfg, store.EventNoteInput{
+		ID:              "n_20261204_forgot1",
+		OccurredAt:      1796382000000,
+		Scope:           "workspace:notes",
+		Domain:          "life",
+		Kind:            "decision",
+		StatusTag:       "decided",
+		ActorKind:       "human",
+		Title:           secretNoteTitle,
+		Decision:        secretNoteDec,
+		HumanQuote:      secretNoteQuote,
+		Anchors:         []string{forgottenAnchor},
+		AuthorityAnchor: forgottenAnchor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RetractEventNote(ctx, tx, cfg, noteID, secretRetractWhy); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed L0 (forgotten), L0 (innocent sibling), and L1 covering both!
+	l0Forgot, err := store.InsertTrunkNode(ctx, tx, cfg, store.TrunkNodeInput{
+		ID:          "t_20261204_fg",
+		Level:       0,
+		Kind:        "entry",
+		Domain:      "life",
+		DayLocal:    "2026-12-04",
+		OccurredAt:  1796382000000,
+		SummaryText: secretTrunkText,
+		Anchors:     []string{forgottenAnchor},
+		CoveredIDs:  []string{noteID},
+		Pinned:      true,
+		AuthorModel: "m",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l0Innocent, err := store.InsertTrunkNode(ctx, tx, cfg, store.TrunkNodeInput{
+		ID:          "t_20261203_ok",
+		Level:       0,
+		Kind:        "entry",
+		Domain:      "life",
+		DayLocal:    "2026-12-03",
+		OccurredAt:  1796300000000,
+		SummaryText: "无辜兄弟日主干节点",
+		Anchors:     []string{innocentAnchor},
+		AuthorModel: "m",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l1ID, err := store.InsertTrunkNode(ctx, tx, cfg, store.TrunkNodeInput{
+		ID:          "f_20261204_w1",
+		Level:       1,
+		Kind:        "fold",
+		Domain:      "life",
+		DayLocal:    "2026-12-04",
+		OccurredAt:  1796383000000,
+		SummaryText: "周折包含 " + secretTrunkText,
+		Anchors:     []string{innocentAnchor},
+		CoveredIDs:  []string{l0Forgot, l0Innocent},
+		AuthorModel: "m",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE trunk_nodes SET folded_into = ? WHERE id IN (?, ?)`, l1ID, l0Forgot, l0Innocent); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed slot_rule, proposal, open_work, thread, mark, core_files referencing note://, and internal session_bindings
+	if _, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
+		SlotKey: "pref:secret", Domain: "life", Category: "preference", ScopeFilter: "*",
+		Statement: secretRuleText, AuthorityAnchor: forgottenAnchor, DecidedAt: 1796382000000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InsertProposal(ctx, tx, cfg, store.ProposalInput{
+		ID: "prop_20261204_fg", Domain: "life", Kind: "rule_retire", Reason: "premise_falsified",
+		TargetKey: "pref:secret", Summary: secretPropText, Anchors: []string{"note://" + noteID}, CreatedAt: 1796382000000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertOpenWork(ctx, tx, cfg, store.OpenWorkInput{
+		WorkKey: "wk:fg", Scope: "workspace:notes", Domain: "life", NodeID: "desk", Actor: "human",
+		Summary: secretWorkText, Anchor: forgottenAnchor, UpdatedAt: 1796382000000, Status: "open",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.InsertThread(ctx, tx, cfg, store.ThreadInput{
+		ID: "th_fg", Domain: "life", Curiosity: "curious", Expectation: "expect", FalsifyIf: "falsify",
+		Anchors: []string{forgottenAnchor}, OpenedAt: 1796382000000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertMark(ctx, tx, cfg, store.MarkInput{
+		TriggerKey: "mech:fg-mark", MatchTokens: "go", Valence: -0.6, Lesson: "lesson",
+		LastHitAt: 1796382000000, Anchors: []string{forgottenAnchor, innocentAnchor},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertCoreFile(ctx, tx, cfg, "self.md", "- 反思一条旧习惯 [note://"+noteID+"]。", []string{"note://" + noteID}, "test", 1796382000000); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertSessionBinding(ctx, tx, cfg, store.SessionBindingInput{
+		NodeID: "0123456789abcdef", NodeName: "desk", SessionKey: forgottenSessKey,
+		Host: "claude", HostSessionID: secretInternalTxt, Scope: "workspace:notes", Domain: "life",
+		PersonaMode: "interactive", BoundAt: 1796382000000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Execute 5-level redaction cascade!
+	rep, err := store.RedactByAnchors(ctx, tx, []store.RedactionSource{
+		{NodeID: "0123456789abcdef", NodeName: "desk", SessionKey: forgottenSessKey, Reason: "purged"},
+	}, 1796390000000)
+	if err != nil {
+		t.Fatalf("RedactByAnchors: %v", err)
+	}
+	if rep.NotesRedacted != 1 || rep.TrunkRedacted != 2 || rep.SiblingsUnfolded != 1 ||
+		rep.RulesRedacted != 1 || rep.ProposalsRedacted != 1 || rep.OpenWorksDeleted != 1 ||
+		rep.ThreadsModified != 1 || rep.MarksModified != 1 || rep.CoreDiffsDeleted != 1 ||
+		len(rep.CoreWarnings) != 1 {
+		t.Fatalf("unexpected redaction report: %+v", rep)
+	}
+
+	// Verify innocent sibling L0 was unfolded (folded_into IS NULL).
+	var siblingFolded sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT folded_into FROM trunk_nodes WHERE id = ?`, l0Innocent).Scan(&siblingFolded); err != nil {
+		t.Fatal(err)
+	}
+	if siblingFolded.Valid {
+		t.Fatalf("innocent sibling folded_into should be NULL, got %q", siblingFolded.String)
+	}
+
+	// Verify mark survived with only innocentAnchor left.
+	var markAnchors string
+	if err := tx.QueryRowContext(ctx, `SELECT anchors_json FROM marks WHERE trigger_key = 'mech:fg-mark'`).Scan(&markAnchors); err != nil {
+		t.Fatal(err)
+	}
+	if markAnchors != `["`+innocentAnchor+`"]` {
+		t.Fatalf("unexpected remaining mark anchors: %s", markAnchors)
+	}
+
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Export physical 10-table snapshot!
+	snapMeta, err := w.ExportSnapshot(ctx)
+	if err != nil {
+		t.Fatalf("ExportSnapshot: %v", err)
+	}
+	if snapMeta.SchemaVersion != 1 || snapMeta.MinReaderVersion != 1 || snapMeta.SHA256 == "" {
+		t.Fatalf("unexpected snapshot meta: %+v", snapMeta)
+	}
+
+	// Verify latest.meta.json matches returned meta and latest.db.zst decompresses cleanly to snapshot.db.
+	metaBytes, err := os.ReadFile(paths.LatestSnapshotMeta())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diskMeta store.SnapshotMeta
+	if err := json.Unmarshal(metaBytes, &diskMeta); err != nil {
+		t.Fatal(err)
+	}
+	if diskMeta.SHA256 != snapMeta.SHA256 {
+		t.Fatalf("meta sha256 mismatch: disk=%s ret=%s", diskMeta.SHA256, snapMeta.SHA256)
+	}
+
+	rawSnap, err := os.ReadFile(paths.SnapshotDB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	zstBytes, err := os.ReadFile(paths.LatestSnapshotZst())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := zstd.NewReader(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dec.Close()
+	decompressed, err := dec.DecodeAll(zstBytes, nil)
+	if err != nil {
+		t.Fatalf("decompress latest.db.zst: %v", err)
+	}
+	if !bytes.Equal(rawSnap, decompressed) {
+		t.Fatalf("decompressed latest.db.zst bytes differ from cache snapshot.db")
+	}
+
+	// Raw byte scan on exported snapshot.db: ZERO occurrences of sensitive plaintext or dropped internal tables!
+	forbiddenPlaintexts := []string{
+		secretNoteTitle,
+		secretNoteDec,
+		secretNoteQuote,
+		secretRetractWhy,
+		secretTrunkText,
+		secretRuleText,
+		secretPropText,
+		secretWorkText,
+		secretInternalTxt,
+		forgottenSessKey,
+		"core_diffs",
+		"session_bindings",
+		"tombstones",
+	}
+	for _, needle := range forbiddenPlaintexts {
+		if bytes.Contains(rawSnap, []byte(needle)) {
+			t.Errorf("exported snapshot.db leaked forbidden bytes for %q!", needle)
+		}
+	}
+}

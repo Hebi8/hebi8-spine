@@ -1,0 +1,367 @@
+package hook_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Hebi8/hebi8-spine/internal/config"
+	"github.com/Hebi8/hebi8-spine/internal/hook"
+	"github.com/Hebi8/hebi8-spine/internal/outbox"
+	"github.com/Hebi8/hebi8-spine/internal/store"
+	"github.com/Hebi8/hebi8-spine/pkg/spine"
+)
+
+func setupHookEnv(t *testing.T) (config.Paths, *config.Config, string) {
+	t.Helper()
+	base := t.TempDir()
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg-cfg"))
+	t.Setenv("HEBI8XC_DIR", filepath.Join(base, "no-h8c"))
+	t.Setenv("H8S_MODE", "")
+	t.Setenv("H8S_SCOPE", "")
+	t.Setenv("H8S_DOMAIN", "")
+	t.Setenv("H8S_SYNC_URL", "")
+	paths := config.Paths{
+		ConfigDir: filepath.Join(base, "config"),
+		DataDir:   filepath.Join(base, "data"),
+		CacheDir:  filepath.Join(base, "cache"),
+	}
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.NodeID = "abcdef0123456789"
+	cfg.NodeName = "laptop-pro"
+	cfg.Sync.Transport = config.SyncTransportNone
+	cfg.ParentSessionIDEnvs = []string{"PARENT_SESSION_TRACE_ID"}
+
+	w, err := store.OpenWriter(context.Background(), paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Init(context.Background(), cfg, "起点不变。", 1796382000000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ExportSnapshot(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+
+	repoDir := filepath.Join(base, "sync-bus")
+	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(repoDir, ".git", "config"), []byte("[remote \"origin\"]\n\turl = https://github.com/acme/sync-bus.git\n"), 0o600)
+	return paths, cfg, repoDir
+}
+
+func TestThreeHostEnvelopesAndStrictCodexSchema(t *testing.T) {
+	ctx := context.Background()
+	paths, cfg, repoDir := setupHookEnv(t)
+	reader := spine.NewReader(paths, cfg)
+	defer reader.Close()
+
+	// 1. Claude SessionStart + ParentSessionIDEnv MUST NOT downgrade interactive to worker!
+	var claudeOut bytes.Buffer
+	res, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+		Host:   hook.HostClaude,
+		Stdin:  strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"9cfd2ab1","cwd":"` + repoDir + `"}`),
+		Stdout: &claudeOut,
+		Getenv: func(k string) string {
+			if k == "PARENT_SESSION_TRACE_ID" {
+				return "parent-coord-123"
+			}
+			return ""
+		},
+		DisableSpawnSync: true,
+	})
+	if err != nil {
+		t.Fatalf("claude SessionStart: %v", err)
+	}
+	if res.SessionKey != "claude-code:9cfd2ab1" || res.PersonaMode != "interactive" || res.Scope != "repo:acme/sync-bus" || !res.BindWritten {
+		t.Fatalf("unexpected claude outcome: %+v", res)
+	}
+	var claudeEnv map[string]any
+	if err := json.Unmarshal(claudeOut.Bytes(), &claudeEnv); err != nil {
+		t.Fatalf("parse claude stdout: %v", err)
+	}
+	hso := claudeEnv["hookSpecificOutput"].(map[string]any)
+	if hso["hookEventName"] != "SessionStart" || !strings.Contains(hso["additionalContext"].(string), `mode="interactive"`) {
+		t.Fatalf("unexpected claude envelope: %+v", claudeEnv)
+	}
+
+	// 2. Claude SubagentStart with agent_id -> claude-code:agent-<agent_id> and worker mode
+	var claudeSubOut bytes.Buffer
+	resSub, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+		Host:             hook.HostClaude,
+		Stdin:            strings.NewReader(`{"hook_event_name":"SubagentStart","session_id":"9cfd2ab1","agent_id":"sub42","cwd":"` + repoDir + `"}`),
+		Stdout:           &claudeSubOut,
+		DisableSpawnSync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resSub.SessionKey != "claude-code:agent-sub42" || resSub.PersonaMode != "worker" {
+		t.Fatalf("unexpected claude subagent outcome: %+v", resSub)
+	}
+
+	// 3. Codex strict additionalProperties: false schema + verbatim hookEventName echo
+	for _, evName := range []string{"SessionStart", "SubagentStart"} {
+		var codexOut bytes.Buffer
+		_, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+			Host:             hook.HostCodex,
+			Stdin:            strings.NewReader(`{"hook_event_name":"` + evName + `","session_id":"3503b3","cwd":"` + repoDir + `"}`),
+			Stdout:           &codexOut,
+			DisableSpawnSync: true,
+		})
+		if err != nil {
+			t.Fatalf("codex %s: %v", evName, err)
+		}
+		var top map[string]any
+		if err := json.Unmarshal(codexOut.Bytes(), &top); err != nil {
+			t.Fatalf("parse codex stdout: %v", err)
+		}
+		// Exact top-level key set check: continue, suppressOutput, hookSpecificOutput ONLY
+		if len(top) != 3 || top["continue"] != true || top["suppressOutput"] != true {
+			t.Fatalf("codex top-level schema violation: %+v", top)
+		}
+		inner := top["hookSpecificOutput"].(map[string]any)
+		if len(inner) != 2 || inner["hookEventName"] != evName || inner["additionalContext"] == "" {
+			t.Fatalf("codex hookSpecificOutput schema violation: %+v", inner)
+		}
+	}
+
+	// 4. Antigravity injectSteps + workspacePaths[0] CWD resolution
+	var agyOut bytes.Buffer
+	resAgy, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+		Host:             hook.HostAntigravity,
+		Stdin:            strings.NewReader(`{"conversationId":"551e70","workspacePaths":["` + repoDir + `"]}`),
+		Stdout:           &agyOut,
+		DisableSpawnSync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resAgy.SessionKey != "antigravity:551e70" || resAgy.Scope != "repo:acme/sync-bus" {
+		t.Fatalf("unexpected antigravity outcome: %+v", resAgy)
+	}
+	var agyEnv struct {
+		InjectSteps []struct {
+			SystemMessage struct {
+				SystemMessage string `json:"systemMessage"`
+			} `json:"systemMessage"`
+		} `json:"injectSteps"`
+	}
+	if err := json.Unmarshal(agyOut.Bytes(), &agyEnv); err != nil {
+		t.Fatalf("parse antigravity stdout: %v", err)
+	}
+	if len(agyEnv.InjectSteps) != 1 || !strings.Contains(agyEnv.InjectSteps[0].SystemMessage.SystemMessage, "<spine_context") {
+		t.Fatalf("unexpected antigravity envelope: %+v", agyEnv)
+	}
+}
+
+func TestPersonaModeOffSilentAndLockFreeDedup(t *testing.T) {
+	ctx := context.Background()
+	paths, cfg, repoDir := setupHookEnv(t)
+	reader := spine.NewReader(paths, cfg)
+	defer reader.Close()
+
+	// 1. H8S_MODE=off writes session_bind(persona_mode='off') and emits 0 stdout bytes
+	var offOut bytes.Buffer
+	resOff, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+		Host:   hook.HostClaude,
+		Stdin:  strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"priv01","cwd":"` + repoDir + `"}`),
+		Stdout: &offOut,
+		Getenv: func(k string) string {
+			if k == "H8S_MODE" {
+				return "off"
+			}
+			return ""
+		},
+		DisableSpawnSync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if offOut.Len() != 0 || resOff.OutputBytes != 0 {
+		t.Fatalf("persona_mode=off MUST write 0 bytes to stdout, got %q", offOut.String())
+	}
+	if !resOff.BindWritten || resOff.PersonaMode != "off" {
+		t.Fatalf("expected session_bind written in off mode: %+v", resOff)
+	}
+
+	// 2. Second invocation with same session -> 0 disk writes (deduped lock-free against outbox.jsonl)
+	info1, err := os.Stat(paths.OutboxFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	resOff2, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+		Host:   hook.HostClaude,
+		Stdin:  strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"priv01","cwd":"` + repoDir + `"}`),
+		Stdout: &offOut,
+		Getenv: func(k string) string {
+			if k == "H8S_MODE" {
+				return "off"
+			}
+			return ""
+		},
+		DisableSpawnSync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resOff2.BindWritten {
+		t.Fatalf("2nd hook call must NOT rewrite duplicate session_bind")
+	}
+	info2, err := os.Stat(paths.OutboxFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info1.Size() != info2.Size() {
+		t.Fatalf("outbox.jsonl size changed on duplicate bind: %d -> %d", info1.Size(), info2.Size())
+	}
+
+	// 3. After applying to spine.db, exporting snapshot, and pruning outbox.jsonl -> 3rd call STILL 0 disk writes (deduped against processed_ops!)
+	ops, err := outbox.ReadAll(paths.OutboxFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ApplyOutboxOps(ctx, cfg, ops, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ExportSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	processed, err := w.ReadProcessedOps(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	if _, _, err := outbox.Prune(paths.OutboxLock(), paths.OutboxFile(), processed, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	resOff3, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+		Host:   hook.HostClaude,
+		Stdin:  strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"priv01","cwd":"` + repoDir + `"}`),
+		Stdout: &offOut,
+		Getenv: func(k string) string {
+			if k == "H8S_MODE" {
+				return "off"
+			}
+			return ""
+		},
+		DisableSpawnSync: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resOff3.BindWritten {
+		t.Fatalf("3rd hook call must dedup against snapshot processed_ops with 0 disk writes")
+	}
+}
+
+func TestConcurrent20HooksOpenAndPruneRace(t *testing.T) {
+	ctx := context.Background()
+	paths, cfg, repoDir := setupHookEnv(t)
+	reader := spine.NewReader(paths, cfg)
+	defer reader.Close()
+
+	// Seed a dummy op that will be pruned concurrently while 20 subagent hooks fan out.
+	seedPayload, _ := outbox.MarshalPayload(outbox.HandoffPayload{
+		WorkKey: "wk:prune", Scope: "repo:acme/sync-bus", Domain: "work", NodeID: "laptop-pro",
+		Actor: "human", Summary: "seed", Anchor: "cli://laptop-pro@t1796382000001", UpdatedAt: 1796382000001, Status: "open",
+	})
+	if err := outbox.Append(paths.OutboxLock(), paths.OutboxFile(), outbox.Op{
+		V: 1, OpID: "op_to_prune", Kind: outbox.KindHandoff, Origin: outbox.OriginCLI,
+		NodeID: cfg.NodeID, CreatedAt: 1796382000001, Payload: seedPayload,
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 30)
+
+	// 20 concurrent hook invocations (simulating massive subagent fan-out)
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			var buf bytes.Buffer
+			stdin := fmt.Sprintf(`{"hook_event_name":"SubagentStart","session_id":"main","agent_id":"sub%02d","cwd":%q}`, idx, repoDir)
+			_, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+				Host:             hook.HostClaude,
+				Subagent:         true,
+				Stdin:            strings.NewReader(stdin),
+				Stdout:           &buf,
+				DisableSpawnSync: true,
+			})
+			if err != nil {
+				errCh <- fmt.Errorf("hook %d: %w", idx, err)
+				return
+			}
+			if !strings.Contains(buf.String(), `<spine_context`) {
+				errCh <- fmt.Errorf("hook %d missing spine_context", idx)
+			}
+		}(i)
+	}
+
+	// Concurrent readers (simulating h8s open)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				if _, err := reader.LoadState(ctx, time.Now().UnixMilli()); err != nil {
+					errCh <- fmt.Errorf("open %d/%d: %w", idx, j, err)
+					return
+				}
+			}
+		}(i)
+	}
+
+	// Concurrent Prune removing op_to_prune (tests outbox.lock protecting against orphaned inode loss!)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		processed := map[string]outbox.ProcessedEntry{
+			"op_to_prune": {OpID: "op_to_prune", Kind: outbox.KindHandoff, Status: "applied", ProcessedAt: 1796382000002},
+		}
+		if _, _, err := outbox.Prune(paths.OutboxLock(), paths.OutboxFile(), processed, nil); err != nil {
+			errCh <- fmt.Errorf("prune: %w", err)
+		}
+	}()
+
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	// ALL 20 unique subagent session_bind ops must be intact in outbox.jsonl (ZERO lost during concurrent Prune rename)!
+	ops, err := outbox.ReadAll(paths.OutboxFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[string]bool)
+	for _, op := range ops {
+		if op.OpID == "op_to_prune" {
+			t.Errorf("op_to_prune should have been pruned")
+		}
+		if op.Kind == outbox.KindSessionBind {
+			seen[op.SessionKey] = true
+		}
+	}
+	if len(seen) != 20 {
+		t.Fatalf("expected all 20 concurrent session_bind ops preserved across Prune rename, got %d", len(seen))
+	}
+}

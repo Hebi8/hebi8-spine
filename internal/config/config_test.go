@@ -1,0 +1,154 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+)
+
+func TestResolvePathsPrecedence(t *testing.T) {
+	home := "/home/alice"
+	// 1. Default literal XDG fallback
+	p := ResolvePathsWithEnv(func(string) string { return "" }, home)
+	if p.ConfigDir != "/home/alice/.config/hebi8-spine" ||
+		p.DataDir != "/home/alice/.local/share/hebi8-spine" ||
+		p.CacheDir != "/home/alice/.cache/hebi8-spine" {
+		t.Fatalf("unexpected fallback paths: %+v", p)
+	}
+
+	// 2. XDG_*_HOME overrides fallback
+	p = ResolvePathsWithEnv(func(k string) string {
+		switch k {
+		case "XDG_CONFIG_HOME":
+			return "/xdg/cfg"
+		case "XDG_DATA_HOME":
+			return "/xdg/data"
+		case "XDG_CACHE_HOME":
+			return "/xdg/cache"
+		}
+		return ""
+	}, home)
+	if p.ConfigDir != "/xdg/cfg/hebi8-spine" ||
+		p.DataDir != "/xdg/data/hebi8-spine" ||
+		p.CacheDir != "/xdg/cache/hebi8-spine" {
+		t.Fatalf("unexpected xdg paths: %+v", p)
+	}
+
+	// 3. H8S_*_DIR overrides XDG_*_HOME
+	p = ResolvePathsWithEnv(func(k string) string {
+		switch k {
+		case "H8S_CONFIG_DIR":
+			return "/custom/cfg"
+		case "H8S_DATA_DIR":
+			return "/custom/data"
+		case "H8S_CACHE_DIR":
+			return "/custom/cache"
+		case "XDG_CONFIG_HOME":
+			return "/xdg/cfg"
+		}
+		return ""
+	}, home)
+	if p.ConfigDir != "/custom/cfg" || p.DataDir != "/custom/data" || p.CacheDir != "/custom/cache" {
+		t.Fatalf("unexpected direct H8S paths: %+v", p)
+	}
+}
+
+func TestResolveNodeIdentity(t *testing.T) {
+	tmp := t.TempDir()
+	h8cDir := filepath.Join(tmp, "h8c")
+	if err := os.MkdirAll(h8cDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h8cDir, "node.json"), []byte(`{"id":"0123456789abcdef","name":"laptop-pro"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := DefaultConfig(ProfileCompanion)
+	cfg.NodeID = "fallback-id"
+	cfg.NodeName = "desk"
+
+	// 1. $HEBI8XC_DIR takes precedence
+	id := ResolveNodeIdentityWithEnv(cfg, func(k string) string {
+		if k == "HEBI8XC_DIR" {
+			return h8cDir
+		}
+		return ""
+	}, tmp, tmp)
+	if id.NodeID != "0123456789abcdef" || id.NodeName != "laptop-pro" || id.Source != "h8c" {
+		t.Fatalf("unexpected h8c node identity: %+v", id)
+	}
+
+	// 2. Fallback to config.json when node.json missing
+	id2 := ResolveNodeIdentityWithEnv(cfg, func(string) string { return "" }, tmp, filepath.Join(tmp, "none"))
+	if id2.NodeID != "fallback-id" || id2.NodeName != "desk" || id2.Source != "config" {
+		t.Fatalf("unexpected config fallback identity: %+v", id2)
+	}
+}
+
+func TestConfigProfilesDomainRoutesAndVisibility(t *testing.T) {
+	// Parse craft profile with explicit map-style domain_routes
+	raw := []byte(`{
+		"profile": "craft",
+		"domains": ["work", "life", "personal-dev"],
+		"default_domain": "work",
+		"domain_routes": {
+			"board:*": "work",
+			"repo:acme/sideproj": "personal-dev"
+		},
+		"scope_visibility": {
+			"repo:*": ["work"],
+			"repo:acme/sideproj": ["work", "personal-dev"]
+		}
+	}`)
+	cfg, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if cfg.PersonaCore || !cfg.EnableTrunk || !cfg.EnableMarks || cfg.EnableSelfIteration {
+		t.Fatalf("unexpected craft switches: %+v", cfg)
+	}
+
+	// Exact scope visibility beats wildcard
+	if got := cfg.VisibleDomains("repo:acme/sideproj"); !slices.Equal(got, []string{"work", "personal-dev"}) {
+		t.Fatalf("unexpected sideproj visibility: %v", got)
+	}
+	if got := cfg.VisibleDomains("repo:acme/sync-bus"); !slices.Equal(got, []string{"work"}) {
+		t.Fatalf("unexpected repo:* visibility: %v", got)
+	}
+	// Unmatched scope sees all configured domains
+	if got := cfg.VisibleDomains("workspace:notes"); !slices.Equal(got, []string{"work", "life", "personal-dev"}) {
+		t.Fatalf("unexpected unmatched visibility: %v", got)
+	}
+
+	// ResolveDomain 4-level priority
+	if d, err := cfg.ResolveDomain("repo:acme/sideproj", ""); err != nil || d != "personal-dev" {
+		t.Fatalf("expected personal-dev, got %q err=%v", d, err)
+	}
+	if d, err := cfg.ResolveDomain("repo:acme/sync-bus", ""); err != nil || d != "work" {
+		t.Fatalf("expected work, got %q err=%v", d, err)
+	}
+	if _, err := cfg.ResolveDomain("repo:acme/sync-bus", "life"); err == nil {
+		t.Fatalf("expected error when explicit domain violates repo:* visibility")
+	}
+
+	// Save & Load round-trip with 0600 mode
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("config.json perm = %o, want 0600", info.Mode().Perm())
+	}
+	reloaded, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if reloaded.Profile != ProfileCraft || len(reloaded.DomainRoutes) != 2 {
+		t.Fatalf("reloaded mismatch: %+v", reloaded)
+	}
+}

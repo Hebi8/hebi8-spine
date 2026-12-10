@@ -1,6 +1,6 @@
 # Build outputs
 bin/
-h8s
+/h8s
 *.exe
 *.out
 coverage.out
