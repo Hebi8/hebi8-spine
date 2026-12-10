@@ -1,0 +1,283 @@
+package source
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+)
+
+// JSONLReader reads standard JSONL transcript files from a local directory,
+// emitting provenance anchors of the form jsonl://<rel_path>#L<1-based-line>.
+type JSONLReader struct {
+	dir string
+}
+
+// NewJSONLReader constructs a JSONL directory transcript adapter.
+func NewJSONLReader(dir string) *JSONLReader {
+	return &JSONLReader{dir: filepath.Clean(dir)}
+}
+
+// SourceID returns "jsonl".
+func (r *JSONLReader) SourceID() string { return "jsonl" }
+
+type jsonlRecord struct {
+	ID           int64      `json:"id,omitempty"`
+	Seq          *int64     `json:"seq,omitempty"`
+	Role         string     `json:"role"`
+	Text         string     `json:"text,omitempty"`
+	Content      string     `json:"content,omitempty"`
+	Time         int64      `json:"time,omitempty"`
+	Timestamp    string     `json:"timestamp,omitempty"`
+	Kind         string     `json:"kind,omitempty"`
+	Sidechain    string     `json:"sidechain,omitempty"`
+	Thinking     string     `json:"thinking,omitempty"`
+	Calls        []ToolCall `json:"calls,omitempty"`
+	Truncated    bool       `json:"truncated,omitempty"`
+	CallsDropped int        `json:"calls_dropped,omitempty"`
+	Model        string     `json:"model,omitempty"`
+	Scope        string     `json:"scope,omitempty"`
+	App          string     `json:"app,omitempty"`
+	ProjectPath  string     `json:"project_path,omitempty"`
+	NodeID       string     `json:"node_id,omitempty"`
+	NodeName     string     `json:"node_name,omitempty"`
+	SessionKey   string     `json:"session_key,omitempty"`
+}
+
+// ScanCandidates recursively scans JSONLReader.dir for *.jsonl files updated at or after sinceUnixMs.
+func (r *JSONLReader) ScanCandidates(ctx context.Context, sinceUnixMs int64) ([]SessionCandidate, error) {
+	if _, err := os.Stat(r.dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("stat jsonl_dir %s: %w", r.dir, err)
+	}
+
+	var relPaths []string
+	err := filepath.WalkDir(r.dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
+			rel, rerr := filepath.Rel(r.dir, path)
+			if rerr != nil {
+				return rerr
+			}
+			relPaths = append(relPaths, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("walk jsonl_dir %s: %w", r.dir, err)
+	}
+	sort.Strings(relPaths)
+
+	var candidates []SessionCandidate
+	for _, rel := range relPaths {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		fullPath := filepath.Join(r.dir, filepath.FromSlash(rel))
+		cand, _, err := r.readFile(rel, fullPath)
+		if err != nil {
+			return nil, err
+		}
+		if sinceUnixMs > 0 && cand.UpdatedAtMs > 0 && cand.UpdatedAtMs < sinceUnixMs {
+			continue
+		}
+		candidates = append(candidates, cand)
+	}
+	return candidates, nil
+}
+
+// LoadMessages reads messages from the JSONL file referenced by ref.
+func (r *JSONLReader) LoadMessages(ctx context.Context, ref SessionRef, afterMsgID int64, fromSeq int64) (MessageBatch, error) {
+	if ctx.Err() != nil {
+		return MessageBatch{}, ctx.Err()
+	}
+	rel := strings.TrimSpace(ref.Locator)
+	if rel == "" {
+		rel = strings.TrimPrefix(strings.TrimSpace(ref.SessionKey), "jsonl:")
+	}
+	if rel == "" {
+		return MessageBatch{Unavailable: true}, fmt.Errorf("%w: empty jsonl locator", ErrSessionUnavailable)
+	}
+	cleanRel := filepath.ToSlash(filepath.Clean(rel))
+	if strings.HasPrefix(cleanRel, "../") || cleanRel == ".." || filepath.IsAbs(rel) {
+		return MessageBatch{Unavailable: true}, fmt.Errorf("%w: invalid jsonl locator %q", ErrSessionUnavailable, rel)
+	}
+	fullPath := filepath.Join(r.dir, filepath.FromSlash(cleanRel))
+	info, err := os.Stat(fullPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return MessageBatch{Unavailable: true}, fmt.Errorf("%w: jsonl file %q not found", ErrSessionUnavailable, cleanRel)
+		}
+		return MessageBatch{}, err
+	}
+
+	cand, msgs, err := r.readFile(cleanRel, fullPath)
+	if err != nil {
+		return MessageBatch{}, err
+	}
+	filtered := make([]RawMessage, 0, len(msgs))
+	for _, m := range msgs {
+		if afterMsgID > 0 && m.ID <= afterMsgID {
+			continue
+		}
+		if fromSeq > 0 && m.Seq < fromSeq {
+			continue
+		}
+		filtered = append(filtered, m)
+	}
+	return MessageBatch{
+		Messages: filtered,
+		Rev:      info.ModTime().UnixMilli(),
+		Session:  &cand,
+	}, nil
+}
+
+// ScanForgotten returns nil for local JSONL files (explicit forget is an h8c control-plane operation).
+func (r *JSONLReader) ScanForgotten(ctx context.Context) ([]ForgottenRef, error) {
+	return nil, nil
+}
+
+func (r *JSONLReader) readFile(relPath, fullPath string) (SessionCandidate, []RawMessage, error) {
+	info, err := os.Stat(fullPath)
+	if err != nil {
+		return SessionCandidate{}, nil, err
+	}
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return SessionCandidate{}, nil, err
+	}
+	defer f.Close()
+
+	br := bufio.NewReaderSize(f, 64*1024)
+	var msgs []RawMessage
+	var createdMs, updatedMs int64
+	nodeID := "local"
+	nodeName := "local"
+	sessionKey := "jsonl:" + relPath
+	var app, projectPath string
+
+	lineNum := int64(0)
+	seqCounter := int64(0)
+
+	for {
+		rawLine, rerr := br.ReadBytes('\n')
+		if len(rawLine) > 0 {
+			lineNum++
+			trimmed := strings.TrimSpace(string(rawLine))
+			if trimmed != "" {
+				var rec jsonlRecord
+				if err := json.Unmarshal([]byte(trimmed), &rec); err != nil {
+					return SessionCandidate{}, nil, fmt.Errorf("parse %s line %d: %w", relPath, lineNum, err)
+				}
+				if rec.NodeID != "" && nodeID == "local" {
+					nodeID = rec.NodeID
+				}
+				if rec.NodeName != "" && nodeName == "local" {
+					nodeName = rec.NodeName
+				}
+				if rec.SessionKey != "" && sessionKey == "jsonl:"+relPath {
+					sessionKey = rec.SessionKey
+				}
+				if rec.App != "" && app == "" {
+					app = rec.App
+				}
+				if rec.ProjectPath != "" && projectPath == "" {
+					projectPath = rec.ProjectPath
+				}
+
+				text := rec.Text
+				if text == "" {
+					text = rec.Content
+				}
+				ts := rec.Time
+				if ts <= 0 && rec.Timestamp != "" {
+					ts = parseRFC3339Ms(rec.Timestamp)
+				}
+				if ts > 0 {
+					if createdMs == 0 || ts < createdMs {
+						createdMs = ts
+					}
+					if ts > updatedMs {
+						updatedMs = ts
+					}
+				}
+				seq := seqCounter
+				if rec.Seq != nil {
+					seq = *rec.Seq
+				}
+				seqCounter++
+
+				msgID := lineNum
+				if rec.ID > 0 {
+					msgID = rec.ID
+				}
+
+				msgs = append(msgs, RawMessage{
+					ID:           msgID,
+					Seq:          seq,
+					Role:         rec.Role,
+					Time:         ts,
+					Text:         text,
+					Kind:         rec.Kind,
+					Sidechain:    rec.Sidechain,
+					Thinking:     rec.Thinking,
+					Calls:        rec.Calls,
+					Truncated:    rec.Truncated,
+					CallsDropped: rec.CallsDropped,
+					Model:        rec.Model,
+					Anchor:       fmt.Sprintf("jsonl://%s#L%d", relPath, lineNum),
+					ScopeHint:    rec.Scope,
+				})
+			}
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return SessionCandidate{}, nil, fmt.Errorf("read %s: %w", relPath, rerr)
+		}
+	}
+
+	mtimeMs := info.ModTime().UnixMilli()
+	if createdMs == 0 {
+		createdMs = mtimeMs
+	}
+	if updatedMs == 0 {
+		updatedMs = mtimeMs
+	}
+
+	cand := SessionCandidate{
+		Ref: SessionRef{
+			SourceID:   "jsonl",
+			NodeID:     nodeID,
+			NodeName:   nodeName,
+			SessionKey: sessionKey,
+			Locator:    relPath,
+		},
+		Agent:        "jsonl",
+		ProjectPath:  projectPath,
+		App:          app,
+		Online:       true,
+		CreatedAtMs:  createdMs,
+		UpdatedAtMs:  updatedMs,
+		MessageCount: int64(len(msgs)),
+	}
+	return cand, msgs, nil
+}

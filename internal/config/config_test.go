@@ -86,6 +86,35 @@ func TestResolveNodeIdentity(t *testing.T) {
 	}
 }
 
+func TestResolveH8CDir(t *testing.T) {
+	tmp := t.TempDir()
+	envDir := filepath.Join(tmp, "env-h8c")
+	userCfg := filepath.Join(tmp, "user-cfg")
+	home := filepath.Join(tmp, "home")
+	xdgDir := filepath.Join(home, ".config", "hebi8xc")
+	if err := os.MkdirAll(xdgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(xdgDir, "control.sock"), []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. $HEBI8XC_DIR wins unconditionally
+	if got := ResolveH8CDirWithEnv(func(k string) string {
+		if k == "HEBI8XC_DIR" {
+			return envDir
+		}
+		return ""
+	}, home, userCfg); got != envDir {
+		t.Fatalf("expected envDir %q, got %q", envDir, got)
+	}
+
+	// 2. When $HEBI8XC_DIR is empty, picks directory containing control.sock (~/.config/hebi8xc)
+	if got := ResolveH8CDirWithEnv(func(string) string { return "" }, home, userCfg); got != xdgDir {
+		t.Fatalf("expected xdgDir %q, got %q", xdgDir, got)
+	}
+}
+
 func TestConfigProfilesDomainRoutesAndVisibility(t *testing.T) {
 	// Parse craft profile with explicit map-style domain_routes
 	raw := []byte(`{

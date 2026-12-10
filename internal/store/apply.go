@@ -69,7 +69,7 @@ func (w *Writer) ApplyOutboxOps(ctx context.Context, cfg *config.Config, ops []o
 		if _, err := tx.ExecContext(ctx, `SAVEPOINT apply_op;`); err != nil {
 			return sum, err
 		}
-		applyErr := applySingleOp(ctx, tx, cfg, op, nowMs)
+		applyErr := ApplySingleOp(ctx, tx, cfg, op, nowMs)
 		if applyErr != nil {
 			if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT apply_op; RELEASE SAVEPOINT apply_op;`); rbErr != nil {
 				return sum, rbErr
@@ -113,7 +113,8 @@ func (w *Writer) ApplyOutboxOps(ctx context.Context, cfg *config.Config, ops []o
 	return sum, nil
 }
 
-func applySingleOp(ctx context.Context, tx *sql.Tx, cfg *config.Config, op outbox.Op, nowMs int64) error {
+// ApplySingleOp executes a single validated outbox.Op inside tx.
+func ApplySingleOp(ctx context.Context, tx *sql.Tx, cfg *config.Config, op outbox.Op, nowMs int64) error {
 	switch op.Kind {
 	case outbox.KindSessionBind:
 		var p outbox.SessionBindPayload

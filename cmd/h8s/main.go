@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Hebi8/hebi8-spine/internal/compile"
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/guard"
 	"github.com/Hebi8/hebi8-spine/internal/hook"
@@ -67,8 +68,14 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runCore(ctx, paths, rest, stdout)
 	case "import":
 		return runImport(ctx, paths, rest, stdout)
+	case "compile":
+		return runCompile(ctx, paths, rest, stdout)
 	case "sync":
 		return runSync(ctx, paths, rest, stdout)
+	case "serve-sync":
+		return runServeSync(ctx, paths, rest, stdout)
+	case "stdio-sync":
+		return runStdioSync(ctx, paths, rest, stdin, stdout)
 	case "mcp":
 		return runMCP(ctx, paths, rest, stdin, stdout)
 	case "status":
@@ -88,10 +95,13 @@ Usage:
   h8s recall   [query] [--scope S] [--domain <slug>|all] [--include-superseded] [--include-retracted] [--json] [--cwd DIR]
   h8s record   <rule|note|handoff|retract|proposal> [flags...] [--apply]
   h8s core     <export|edit> [--target self.md|counterpart.md] [--file PATH] [--out DIR] [--apply]
-  h8s import   <jsonl_file> [--dry-run]
-  h8s sync     [--quiet]
-  h8s mcp      [--scope S] [--domain D] [--session-key K] [--cwd DIR]
-  h8s status   [--json]`)
+  h8s import     <jsonl_file> [--dry-run]
+  h8s compile    [--stage0-only] [--dry-run] [--ignore-quiet-window] [--json]
+  h8s sync       [--quiet]
+  h8s serve-sync [--listen ADDR] [--token-file PATH]
+  h8s stdio-sync
+  h8s mcp        [--scope S] [--domain D] [--session-key K] [--cwd DIR]
+  h8s status     [--json]`)
 }
 
 func loadConfigOrDefault(paths config.Paths) (*config.Config, error) {
@@ -799,10 +809,13 @@ func runImport(ctx context.Context, paths config.Paths, args []string, stdout io
 	return nil
 }
 
-func runSync(ctx context.Context, paths config.Paths, args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
+func runCompile(ctx context.Context, paths config.Paths, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("compile", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	quiet := fs.Bool("quiet", false, "suppress stdout summary")
+	stage0Only := fs.Bool("stage0-only", false, "run Stage 0 only (0-LLM inbox/outbox apply and snapshot export)")
+	dryRun := fs.Bool("dry-run", false, "inspect pending work without modifying DB or files")
+	ignoreQuiet := fs.Bool("ignore-quiet-window", false, "compile active sessions without waiting for quiet window")
+	jsonOut := fs.Bool("json", false, "output JSON summary")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -810,17 +823,81 @@ func runSync(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	if err != nil {
 		return err
 	}
-	syncCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	res, err := compile.Run(ctx, paths, cfg, compile.Options{
+		Stage0Only:        *stage0Only,
+		DryRun:            *dryRun,
+		IgnoreQuietWindow: *ignoreQuiet,
+	})
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	fmt.Fprintf(stdout, "compile stage0(applied=%d rejected=%d deferred=%d rebound=%d backbound=%d) stage1(forgotten=%d scanned=%d compiled=%d skipped=%d retry=%d quarantined=%d notes=%d rules=%d marks=%d trunk=L0:%d/L1:%d/L2:%d) rev=%d exported=%v dry_run=%v\n",
+		res.Stage0Applied, res.Stage0Rejected, res.Stage0Deferred, res.Stage0Rebound, res.Stage0Backbound,
+		res.ForgottenRedacted, res.EpisodesScanned, res.EpisodesCompiled, res.EpisodesSkipped, res.EpisodesRetry, res.EpisodesQuarantine,
+		res.NotesInserted, res.RulesUpdated, res.MarksUpserted,
+		res.TrunkL0Folded, res.TrunkL1Folded, res.TrunkL2Folded,
+		res.NewRev, res.SnapshotExported, res.DryRun)
+	return nil
+}
+
+func runSync(ctx context.Context, paths config.Paths, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	quiet := fs.Bool("quiet", false, "suppress stdout summary and enforce 2m failure backoff")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := loadConfigOrDefault(paths)
+	if err != nil {
+		return err
+	}
+	syncCtx, cancel := context.WithTimeout(ctx, syncer.SyncHardTimeout)
 	defer cancel()
-	res, err := syncer.Run(syncCtx, paths, cfg, os.Getenv("H8S_SYNC_URL"))
+	res, err := syncer.RunWithOptions(syncCtx, paths, cfg, syncer.RunOptions{
+		EnvSyncURL: os.Getenv("H8S_SYNC_URL"),
+		Quiet:      *quiet,
+	})
 	if err != nil {
 		return err
 	}
 	if !*quiet {
-		fmt.Fprintf(stdout, "sync transport=%s applied=%d rejected=%d deferred=%d pruned=%d remaining=%d rev=%d (%s)\n",
-			res.Transport, res.Applied, res.Rejected, res.Deferred, res.Pruned, res.Remaining, res.Rev, res.Message)
+		fmt.Fprintf(stdout, "sync transport=%s applied=%d rejected=%d deferred=%d accepted=%d updated=%v pruned=%d remaining=%d rev=%d (%s)\n",
+			res.Transport, res.Applied, res.Rejected, res.Deferred, res.AcceptedOps, res.Updated, res.Pruned, res.Remaining, res.Rev, res.Message)
 	}
 	return nil
+}
+
+func runServeSync(ctx context.Context, paths config.Paths, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("serve-sync", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	listen := fs.String("listen", "127.0.0.1:8789", "TCP listen address (non-loopback requires non-empty sync token)")
+	tokenFile := fs.String("token-file", "", "path to Bearer sync token file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := loadConfigOrDefault(paths)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "h8s serve-sync listening on %s\n", *listen)
+	return syncer.ServeHTTP(ctx, paths, cfg, syncer.ServeHTTPOptions{
+		ListenAddr: *listen,
+		TokenFile:  *tokenFile,
+	})
+}
+
+func runStdioSync(ctx context.Context, paths config.Paths, args []string, stdin io.Reader, stdout io.Writer) error {
+	fs := flag.NewFlagSet("stdio-sync", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	return syncer.ServeStdio(ctx, paths, stdin, stdout)
 }
 
 func runMCP(ctx context.Context, paths config.Paths, args []string, stdin io.Reader, stdout io.Writer) error {

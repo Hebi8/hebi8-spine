@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -25,6 +26,7 @@ import (
 const (
 	SyncStaleIntervalMs   = 5 * 60 * 1000
 	SyncBackoffIntervalMs = 2 * 60 * 1000
+	SyncHardTimeout       = 20 * time.Second
 )
 
 // SyncState is persisted at $H8S_CACHE_DIR/sync.state.json.
@@ -37,17 +39,29 @@ type SyncState struct {
 	LastAttemptedAt int64  `json:"last_attempted_at"`
 }
 
+// RunOptions configures a single `h8s sync` execution.
+type RunOptions struct {
+	EnvSyncURL string
+	Quiet      bool
+	NowMs      int64        // Optional test clock override
+	HTTPClient *http.Client // Optional custom HTTP client for tests
+	SSHRunner  SSHRunner    // Optional SSH runner override for tests
+}
+
 // Result reports the outcome of a sync execution.
 type Result struct {
-	Transport string
-	Locked    bool
-	Applied   int
-	Rejected  int
-	Deferred  int
-	Pruned    int
-	Remaining int
-	Rev       int64
-	Message   string
+	Transport   string
+	Locked      bool
+	BackedOff   bool
+	Applied     int
+	Rejected    int
+	Deferred    int
+	AcceptedOps int
+	Updated     bool
+	Pruned      int
+	Remaining   int
+	Rev         int64
+	Message     string
 }
 
 // ReadState reads sync.state.json if present.
@@ -109,15 +123,40 @@ func WriteState(path string, st SyncState) error {
 	return nil
 }
 
-// Run executes unidirectional sync with non-blocking sync.lock acquisition.
-// In M1:
-// - "none": clean no-op
-// - "local": Stage 0 local apply of outbox.jsonl -> spine.db -> 10-table ExportSnapshot -> outbox.Prune
-// - "http" / "ssh": clean M1 placeholder returning exit 0 while preserving outbox (M2 adds full network transport)
+// Run executes unidirectional sync with default interactive options.
 func Run(ctx context.Context, paths config.Paths, cfg *config.Config, envSyncURL string) (Result, error) {
-	transport := cfg.EffectiveSyncTransport(envSyncURL)
+	return RunWithOptions(ctx, paths, cfg, RunOptions{EnvSyncURL: envSyncURL})
+}
+
+// RunWithOptions executes unidirectional Client -> Hub sync with:
+// - H8S_SYNC_URL override (forces http even when cfg.Sync.Transport == "none")
+// - Non-blocking sync.lock (returns Locked=true, nil if another sync is running)
+// - 20s hard timeout
+// - 2-minute failure backoff in --quiet mode (bypassed on manual non-quiet runs)
+// - Full local, http, and ssh transports + 5-step verified atomic snapshot install + processed_ops pruning.
+func RunWithOptions(ctx context.Context, paths config.Paths, cfg *config.Config, opts RunOptions) (Result, error) {
+	transport := cfg.EffectiveSyncTransport(opts.EnvSyncURL)
 	if transport == config.SyncTransportNone {
 		return Result{Transport: transport, Message: "sync transport is none; skipping"}, nil
+	}
+
+	nowMs := opts.NowMs
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
+
+	// Enforce 2-minute failure backoff ONLY in --quiet mode.
+	if opts.Quiet {
+		if st, ok, err := ReadState(paths.SyncStateFile()); err == nil && ok {
+			if st.LastAttemptedAt > st.LastSyncedAt && nowMs-st.LastAttemptedAt < SyncBackoffIntervalMs {
+				return Result{
+					Transport: transport,
+					BackedOff: true,
+					Rev:       st.Rev,
+					Message:   "in 2m failure backoff; skipping quiet sync",
+				}, nil
+			}
+		}
 	}
 
 	fl, ok, err := lock.TryAcquireExclusive(paths.SyncLock())
@@ -129,112 +168,119 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, envSyncURL
 	}
 	defer fl.Close()
 
-	nowMs := time.Now().UnixMilli()
+	// Enforce 20s hard timeout on the entire sync lifecycle.
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, SyncHardTimeout)
+		defer cancel()
+	}
 
 	switch transport {
 	case config.SyncTransportLocal:
-		ops, err := outbox.ReadAll(paths.OutboxFile())
-		if err != nil {
-			return Result{}, err
-		}
-
-		w, err := store.OpenWriter(ctx, paths)
-		if err != nil {
-			return Result{}, err
-		}
-		defer w.Close()
-
-		// Ensure schema exists even if sync runs right after minimal setup.
-		if initialized, err := w.IsInitialized(ctx); err != nil {
-			return Result{}, err
-		} else if !initialized {
-			if err := w.Init(ctx, cfg, "", nowMs); err != nil {
-				return Result{}, err
-			}
-		}
-
-		sum, err := w.ApplyOutboxOps(ctx, cfg, ops, nowMs)
-		if err != nil {
-			return Result{}, err
-		}
-
-		// Compare spine.db (epoch, rev) against installed snapshot.db (epoch, rev) so a prior crash
-		// between ApplyOutboxOps commit and ExportSnapshot is automatically healed before pruning.
-		spineEpoch, _, err := w.GetMeta(ctx, "epoch")
-		if err != nil {
-			return Result{}, err
-		}
-		spineRevStr, _, err := w.GetMeta(ctx, "rev")
-		if err != nil {
-			return Result{}, err
-		}
-		spineRev, _ := strconv.ParseInt(spineRevStr, 10, 64)
-
-		needExport := sum.Applied > 0 || sum.Rejected > 0 || sum.Expired
-		var snapMeta store.SnapshotMeta
-		if !needExport {
-			installedMeta, verr := store.VerifySnapshotFile(ctx, paths.SnapshotDB())
-			if verr != nil || installedMeta.Epoch != spineEpoch || installedMeta.Rev != spineRev {
-				needExport = true
-			} else {
-				snapMeta = installedMeta
-				if prev, exists, _ := ReadState(paths.SyncStateFile()); exists && prev.Epoch == snapMeta.Epoch && prev.Rev == snapMeta.Rev {
-					snapMeta.SHA256 = prev.SHA256
-				}
-			}
-		}
-
-		if needExport {
-			snapMeta, err = w.ExportSnapshot(ctx)
-			if err != nil {
-				return Result{}, err
-			}
-		}
-		_ = w.Close()
-
-		// Strictly read processed_ops from the INSTALLED $H8S_CACHE_DIR/snapshot.db (never spine.db)
-		// to guarantee zero visibility gap when pruning outbox.jsonl.
-		processed, err := readInstalledSnapshotProcessedOps(ctx, paths.SnapshotDB())
-		if err != nil {
-			return Result{}, err
-		}
-
-		pruned, remaining, err := outbox.Prune(paths.OutboxLock(), paths.OutboxFile(), processed, func(op outbox.Op, entry outbox.ProcessedEntry) {
-			appendRejectLog(paths, op, entry)
-		})
-		if err != nil {
-			return Result{}, err
-		}
-
-		_ = WriteState(paths.SyncStateFile(), SyncState{
-			SchemaVersion:   snapMeta.SchemaVersion,
-			Epoch:           snapMeta.Epoch,
-			Rev:             snapMeta.Rev,
-			SHA256:          snapMeta.SHA256,
-			LastSyncedAt:    nowMs,
-			LastAttemptedAt: nowMs,
-		})
-
-		return Result{
-			Transport: transport,
-			Applied:   sum.Applied,
-			Rejected:  sum.Rejected,
-			Deferred:  sum.Deferred,
-			Pruned:    pruned,
-			Remaining: remaining,
-			Rev:       snapMeta.Rev,
-			Message:   "local sync completed",
-		}, nil
+		return runLocalSync(ctx, paths, cfg, nowMs)
 
 	case config.SyncTransportHTTP, config.SyncTransportSSH:
-		return Result{
-			Transport: transport,
-			Message:   fmt.Sprintf("remote sync transport %q is not enabled in Phase 1 M1; local outbox preserved", transport),
-		}, nil
+		return runRemoteSync(ctx, paths, cfg, transport, opts, nowMs)
 
 	default:
 		return Result{Transport: transport}, fmt.Errorf("unsupported sync transport %q", transport)
 	}
+}
+
+func runLocalSync(ctx context.Context, paths config.Paths, cfg *config.Config, nowMs int64) (Result, error) {
+	ops, err := outbox.ReadAll(paths.OutboxFile())
+	if err != nil {
+		return Result{}, err
+	}
+
+	w, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		return Result{}, err
+	}
+	defer w.Close()
+
+	// Ensure schema exists even if sync runs right after minimal setup.
+	if initialized, err := w.IsInitialized(ctx); err != nil {
+		return Result{}, err
+	} else if !initialized {
+		if err := w.Init(ctx, cfg, "", nowMs); err != nil {
+			return Result{}, err
+		}
+	}
+
+	sum, err := w.ApplyOutboxOps(ctx, cfg, ops, nowMs)
+	if err != nil {
+		return Result{}, err
+	}
+
+	// Compare spine.db (epoch, rev) against installed snapshot.db (epoch, rev) so a prior crash
+	// between ApplyOutboxOps commit and ExportSnapshot is automatically healed before pruning.
+	spineEpoch, _, err := w.GetMeta(ctx, "epoch")
+	if err != nil {
+		return Result{}, err
+	}
+	spineRevStr, _, err := w.GetMeta(ctx, "rev")
+	if err != nil {
+		return Result{}, err
+	}
+	spineRev, _ := strconv.ParseInt(spineRevStr, 10, 64)
+
+	needExport := sum.Applied > 0 || sum.Rejected > 0 || sum.Expired
+	var snapMeta store.SnapshotMeta
+	if !needExport {
+		installedMeta, verr := store.VerifySnapshotFile(ctx, paths.SnapshotDB())
+		if verr != nil || installedMeta.Epoch != spineEpoch || installedMeta.Rev != spineRev {
+			needExport = true
+		} else {
+			snapMeta = installedMeta
+			if prev, exists, _ := ReadState(paths.SyncStateFile()); exists && prev.Epoch == snapMeta.Epoch && prev.Rev == snapMeta.Rev {
+				snapMeta.SHA256 = prev.SHA256
+			}
+		}
+	}
+
+	if needExport {
+		snapMeta, err = w.ExportSnapshot(ctx)
+		if err != nil {
+			return Result{}, err
+		}
+	}
+	_ = w.Close()
+
+	// Strictly read processed_ops from the INSTALLED $H8S_CACHE_DIR/snapshot.db (never spine.db)
+	// to guarantee zero visibility gap when pruning outbox.jsonl.
+	processed, err := readInstalledSnapshotProcessedOps(ctx, paths.SnapshotDB())
+	if err != nil {
+		return Result{}, err
+	}
+
+	pruned, remaining, err := outbox.Prune(paths.OutboxLock(), paths.OutboxFile(), processed, func(op outbox.Op, entry outbox.ProcessedEntry) {
+		appendRejectLog(paths, op, entry)
+	})
+	if err != nil {
+		return Result{}, err
+	}
+
+	_ = WriteState(paths.SyncStateFile(), SyncState{
+		SchemaVersion:   snapMeta.SchemaVersion,
+		Epoch:           snapMeta.Epoch,
+		Rev:             snapMeta.Rev,
+		SHA256:          snapMeta.SHA256,
+		LastSyncedAt:    nowMs,
+		LastAttemptedAt: nowMs,
+	})
+
+	return Result{
+		Transport: config.SyncTransportLocal,
+		Applied:   sum.Applied,
+		Rejected:  sum.Rejected,
+		Deferred:  sum.Deferred,
+		Updated:   needExport,
+		Pruned:    pruned,
+		Remaining: remaining,
+		Rev:       snapMeta.Rev,
+		Message:   "local sync completed",
+	}, nil
 }
 
 // ShouldSpawnBackgroundSync returns true when hook/record should spawn `h8s sync --quiet`.

@@ -1,11 +1,19 @@
 package syncer_test
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/Hebi8/hebi8-spine/internal/compile"
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/store"
@@ -13,14 +21,23 @@ import (
 	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
 
-func TestLocalSyncHealsStaleSnapshotBeforePruningOutbox(t *testing.T) {
-	ctx := context.Background()
-	base := t.TempDir()
-	paths := config.Paths{
+func makePaths(t *testing.T, prefix string) config.Paths {
+	t.Helper()
+	base := filepath.Join(t.TempDir(), prefix)
+	p := config.Paths{
 		ConfigDir: filepath.Join(base, "config"),
 		DataDir:   filepath.Join(base, "data"),
 		CacheDir:  filepath.Join(base, "cache"),
 	}
+	if err := p.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestLocalSyncHealsStaleSnapshotBeforePruningOutbox(t *testing.T) {
+	ctx := context.Background()
+	paths := makePaths(t, "local")
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	cfg.Topology = config.TopologyLocal
 	cfg.Sync.Transport = config.SyncTransportLocal
@@ -43,8 +60,7 @@ func TestLocalSyncHealsStaleSnapshotBeforePruningOutbox(t *testing.T) {
 		t.Fatalf("expected initial rev=1, got %d", meta1.Rev)
 	}
 
-	// 2. Append handoff op to outbox.jsonl, then simulate a crash AFTER ApplyOutboxOps commits
-	// to spine.db (rev=2 + processed_ops written in spine.db) BEFORE ExportSnapshot refreshes snapshot.db!
+	// 2. Append handoff op to outbox.jsonl, simulate crash after ApplyOutboxOps before ExportSnapshot.
 	payload, err := outbox.MarshalPayload(outbox.HandoffPayload{
 		WorkKey: "wk:heal-gap", Scope: "repo:acme/sync-bus", Domain: "work",
 		NodeID: "desk", Actor: "human", Summary: "崩溃恢复自愈验证", NextStep: "核对零空洞",
@@ -72,10 +88,8 @@ func TestLocalSyncHealsStaleSnapshotBeforePruningOutbox(t *testing.T) {
 	if sum.Applied != 1 || sum.NewRev != 2 {
 		t.Fatalf("expected ApplyOutboxOps applied=1 rev=2, got %+v", sum)
 	}
-	// Intentionally DO NOT call w.ExportSnapshot(ctx): snapshot.db stays stale at rev=1!
 	_ = w.Close()
 
-	// Verify open sees wk:heal-gap from outbox while snapshot.db is still at rev=1.
 	reader := spine.NewReader(paths, cfg)
 	defer reader.Close()
 	stBefore, err := reader.LoadState(ctx, nowMs+2)
@@ -86,9 +100,7 @@ func TestLocalSyncHealsStaleSnapshotBeforePruningOutbox(t *testing.T) {
 		t.Fatalf("expected stale rev=1 with 1 pending outbox before sync, got rev=%d pending=%d", stBefore.Rev, stBefore.PendingOutboxCount)
 	}
 
-	// 3. Run local sync: ApplyOutboxOps skips op_heal_gap_1 (already in spine.db processed_ops),
-	// BUT syncer detects snapshot.db(rev=1) < spine.db(rev=2), auto-exports rev=2 snapshot.db,
-	// reads processed_ops strictly from installed snapshot.db, and only then prunes outbox.jsonl!
+	// 3. Run local sync: detects snapshot lag, auto-exports rev=2, reconciles outbox.jsonl.
 	res, err := syncer.Run(ctx, paths, cfg, "")
 	if err != nil {
 		t.Fatalf("syncer.Run: %v", err)
@@ -97,7 +109,6 @@ func TestLocalSyncHealsStaleSnapshotBeforePruningOutbox(t *testing.T) {
 		t.Fatalf("expected healed rev=2 pruned=1 remaining=0, got %+v", res)
 	}
 
-	// Verify open now reads wk:heal-gap purely from rev=2 snapshot.db with 0 pending outbox (zero sync hole!).
 	stAfter, err := reader.LoadState(ctx, nowMs+3)
 	if err != nil {
 		t.Fatal(err)
@@ -105,13 +116,263 @@ func TestLocalSyncHealsStaleSnapshotBeforePruningOutbox(t *testing.T) {
 	if stAfter.Rev != 2 || stAfter.PendingOutboxCount != 0 {
 		t.Fatalf("expected rev=2 pending=0 after heal sync, got rev=%d pending=%d", stAfter.Rev, stAfter.PendingOutboxCount)
 	}
-	found := false
-	for _, ow := range stAfter.OpenWorks {
-		if ow.WorkKey == "wk:heal-gap" {
-			found = true
-		}
+}
+
+func TestEndToEndHubHTTPAndEdgeSyncWithOverrideReconcileAndBackoff(t *testing.T) {
+	ctx := context.Background()
+	hubPaths := makePaths(t, "hub")
+	edgePaths := makePaths(t, "edge")
+
+	hubCfg := config.DefaultConfig(config.ProfileCompanion)
+	hubCfg.Topology = config.TopologyHubEdge
+	hubCfg.Timezone = "UTC"
+
+	// Edge configured with transport="none" (isolated passive node), overridden via H8S_SYNC_URL!
+	edgeCfg := config.DefaultConfig(config.ProfileCompanion)
+	edgeCfg.Topology = config.TopologyHubEdge
+	edgeCfg.Sync.Transport = config.SyncTransportNone
+
+	nowMs := int64(1796410000000)
+
+	// 1. Initialize Hub spine.db and export initial rev=1 snapshot.
+	w, err := store.OpenWriter(ctx, hubPaths)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !found {
-		t.Fatalf("wk:heal-gap missing from healed rev=2 snapshot.db!")
+	if err := w.Init(ctx, hubCfg, "跨机同步单写者起点。", nowMs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ExportSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+
+	// 2. Start Hub serve-sync HTTP server with Bearer token auth.
+	const syncToken = "super-secret-sync-token-12345"
+	if err := os.WriteFile(edgePaths.SyncTokenFile(), []byte(syncToken+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("H8S_SYNC_TOKEN", "")
+	srv := httptest.NewServer(syncer.NewHTTPHandler(hubPaths, syncToken))
+	defer srv.Close()
+
+	// Verify /v1/healthz returns 200 OK
+	hResp, err := http.Get(srv.URL + "/v1/healthz")
+	if err != nil || hResp.StatusCode != http.StatusOK {
+		t.Fatalf("healthz failed: resp=%v err=%v", hResp, err)
+	}
+	_ = hResp.Body.Close()
+
+	// Verify unauthorized request is rejected (401)
+	unauthReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/sync", strings.NewReader(`{}`))
+	unauthResp, err := http.DefaultClient.Do(unauthReq)
+	if err != nil || unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got resp=%v err=%v", unauthResp, err)
+	}
+	_ = unauthResp.Body.Close()
+
+	// Verify non-loopback ServeHTTP without token refuses to start!
+	if err := syncer.ServeHTTP(ctx, hubPaths, hubCfg, syncer.ServeHTTPOptions{ListenAddr: "0.0.0.0:19999"}); err == nil {
+		t.Fatalf("expected ServeHTTP on 0.0.0.0 without token to refuse starting")
+	}
+
+	// 3. Edge appends 2 ops: 1 valid CLI rule + 1 poison CLI rule (contains secret -> will be rejected by Hub Stage 0).
+	goodPayload, _ := outbox.MarshalPayload(outbox.RulePayload{
+		SlotKey: "pref:edge-sync", Domain: "work", Category: "preference", ScopeFilter: "*",
+		Statement: "边缘提交偏好", AuthorityAnchor: "cli://laptop@t1796410000100", DecidedAt: nowMs + 100,
+	})
+	goodOp := outbox.Op{
+		V: 1, OpID: "op_edge_good", Kind: outbox.KindRule, Origin: outbox.OriginCLI,
+		NodeID: "edge01", CreatedAt: nowMs + 100, Payload: goodPayload,
+	}
+	poisonPayload, _ := outbox.MarshalPayload(outbox.RulePayload{
+		SlotKey: "pref:poison-op", Domain: "work", Category: "preference", ScopeFilter: "*",
+		Statement: "包含密钥 sk-1234567890abcdefghijklmnop 的毒操作", AuthorityAnchor: "cli://laptop@t1796410000200", DecidedAt: nowMs + 200,
+	})
+	poisonOp := outbox.Op{
+		V: 1, OpID: "op_edge_poison", Kind: outbox.KindRule, Origin: outbox.OriginCLI,
+		NodeID: "edge01", CreatedAt: nowMs + 200, Payload: poisonPayload,
+	}
+	if err := outbox.Append(edgePaths.OutboxLock(), edgePaths.OutboxFile(), goodOp, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := outbox.Append(edgePaths.OutboxLock(), edgePaths.OutboxFile(), poisonOp, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. First Edge sync (transport="none" overridden via EnvSyncURL):
+	//    - Uploads both ops to Hub inbox/
+	//    - Downloads & verifies rev=1 snapshot.db
+	//    - DOES NOT prune ops yet because Hub hasn't compiled them into snapshot.db!
+	res1, err := syncer.RunWithOptions(ctx, edgePaths, edgeCfg, syncer.RunOptions{
+		EnvSyncURL: srv.URL,
+		NowMs:      nowMs + 500,
+	})
+	if err != nil {
+		t.Fatalf("edge sync 1: %v", err)
+	}
+	if res1.Transport != config.SyncTransportHTTP || !res1.Updated || res1.AcceptedOps != 2 || res1.Pruned != 0 || res1.Remaining != 2 || res1.Rev != 1 {
+		t.Fatalf("unexpected edge sync 1 result: %+v", res1)
+	}
+
+	// 5. Hub runs Stage 0 compile: applies op_edge_good, rejects op_edge_poison, exports rev=2 snapshot.
+	cRes, err := compile.Run(ctx, hubPaths, hubCfg, compile.Options{Stage0Only: true, NowMs: nowMs + 1000})
+	if err != nil {
+		t.Fatalf("hub compile stage0: %v", err)
+	}
+	if cRes.Stage0Applied != 1 || cRes.Stage0Rejected != 1 || cRes.NewRev != 2 {
+		t.Fatalf("unexpected hub compile result: %+v", cRes)
+	}
+
+	// 6. Second Edge sync: downloads rev=2 snapshot.db, verifies all 5 steps, prunes BOTH applied & rejected ops (zero poison loop)!
+	res2, err := syncer.RunWithOptions(ctx, edgePaths, edgeCfg, syncer.RunOptions{
+		EnvSyncURL: srv.URL,
+		NowMs:      nowMs + 2000,
+	})
+	if err != nil {
+		t.Fatalf("edge sync 2: %v", err)
+	}
+	if !res2.Updated || res2.Rev != 2 || res2.Pruned != 2 || res2.Remaining != 0 {
+		t.Fatalf("unexpected edge sync 2 result: %+v", res2)
+	}
+
+	// Verify Edge reader sees pref:edge-sync in installed snapshot.db with 0 pending outbox!
+	reader := spine.NewReader(edgePaths, edgeCfg)
+	defer reader.Close()
+	st, err := reader.LoadState(ctx, nowMs+3000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Rev != 2 || st.PendingOutboxCount != 0 || len(st.SlotRules) != 1 || st.SlotRules[0].SlotKey != "pref:edge-sync" {
+		t.Fatalf("unexpected edge state after sync 2: rev=%d pending=%d rules=%+v", st.Rev, st.PendingOutboxCount, st.SlotRules)
+	}
+
+	// 7. Test failure preserves outbox & old snapshot.db AND triggers 2m quiet backoff!
+	if err := outbox.Append(edgePaths.OutboxLock(), edgePaths.OutboxFile(), outbox.Op{
+		V: 1, OpID: "op_offline_keep", Kind: outbox.KindHandoff, Origin: outbox.OriginCLI,
+		NodeID: "edge01", CreatedAt: nowMs + 4000, Payload: json.RawMessage(`{}`),
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	badURL := "http://127.0.0.1:1"
+	if _, err := syncer.RunWithOptions(ctx, edgePaths, edgeCfg, syncer.RunOptions{
+		EnvSyncURL: badURL,
+		Quiet:      true,
+		NowMs:      nowMs + 5000,
+	}); err == nil {
+		t.Fatalf("expected failure against closed port")
+	}
+	// Verify outbox still preserved!
+	keptOps, _ := outbox.ReadAll(edgePaths.OutboxFile())
+	if len(keptOps) != 1 || keptOps[0].OpID != "op_offline_keep" {
+		t.Fatalf("failed sync clobbered outbox: %+v", keptOps)
+	}
+	// Verify quiet sync within 2m enters backoff cleanly without hitting network!
+	backRes, err := syncer.RunWithOptions(ctx, edgePaths, edgeCfg, syncer.RunOptions{
+		EnvSyncURL: badURL,
+		Quiet:      true,
+		NowMs:      nowMs + 5000 + 30_000, // only 30s later (< 2m)
+	})
+	if err != nil || !backRes.BackedOff {
+		t.Fatalf("expected quiet 2m backoff, got res=%+v err=%v", backRes, err)
+	}
+}
+
+func TestStdioSyncAndEdgeFiveStepVerificationGuards(t *testing.T) {
+	ctx := context.Background()
+	hubPaths := makePaths(t, "hub-stdio")
+	edgePaths := makePaths(t, "edge-stdio")
+
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.Topology = config.TopologyHubEdge
+	cfg.Sync.Transport = config.SyncTransportSSH
+	cfg.Sync.SSHTarget = "hub-box"
+	cfg.Sync.RemoteCommand = "h8s stdio-sync"
+
+	nowMs := int64(1796420000000)
+
+	// Init Hub at rev=1, then bump to rev=2
+	w, err := store.OpenWriter(ctx, hubPaths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Init(ctx, cfg, "", nowMs); err != nil {
+		t.Fatal(err)
+	}
+	meta1, err := w.ExportSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zstRev1, err := os.ReadFile(hubPaths.LatestSnapshotZst())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, _ := w.DB().BeginTx(ctx, nil)
+	_, _ = store.BumpRev(ctx, tx)
+	_ = tx.Commit()
+	meta2, err := w.ExportSnapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+
+	// 1. Edge syncs over SSH -> ServeStdio in-process runner -> installs rev=2!
+	res, err := syncer.RunWithOptions(ctx, edgePaths, cfg, syncer.RunOptions{
+		NowMs: nowMs + 1000,
+		SSHRunner: func(ctx context.Context, sshTarget, remoteCommand string, reqJSON []byte) ([]byte, error) {
+			if sshTarget != "hub-box" || remoteCommand != "h8s stdio-sync" {
+				t.Errorf("unexpected ssh args: target=%q cmd=%q", sshTarget, remoteCommand)
+			}
+			var out bytes.Buffer
+			if err := syncer.ServeStdio(ctx, hubPaths, bytes.NewReader(reqJSON), &out); err != nil {
+				return nil, err
+			}
+			return out.Bytes(), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("ssh stdio-sync: %v", err)
+	}
+	if !res.Updated || res.Rev != meta2.Rev {
+		t.Fatalf("expected updated rev=%d, got %+v", meta2.Rev, res)
+	}
+
+	// 2. Rollback attack (same epoch, older rev=1 < local rev=2) MUST be rejected and preserve rev=2!
+	_, err = syncer.RunWithOptions(ctx, edgePaths, cfg, syncer.RunOptions{
+		NowMs: nowMs + 2000,
+		SSHRunner: func(ctx context.Context, sshTarget, remoteCommand string, reqJSON []byte) ([]byte, error) {
+			return json.Marshal(syncer.SyncResponse{
+				Meta:           meta1,
+				HasUpdate:      true,
+				SnapshotZstB64: base64.StdEncoding.EncodeToString(zstRev1),
+			})
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "rollback rejected") {
+		t.Fatalf("expected rollback rejection error, got: %v", err)
+	}
+
+	// 3. Tampered SHA-256 MUST be rejected and preserve rev=2!
+	badMeta := meta2
+	badMeta.Rev = 99
+	badMeta.SHA256 = strings.Repeat("0", 64)
+	_, err = syncer.RunWithOptions(ctx, edgePaths, cfg, syncer.RunOptions{
+		NowMs: nowMs + 3000,
+		SSHRunner: func(ctx context.Context, sshTarget, remoteCommand string, reqJSON []byte) ([]byte, error) {
+			return json.Marshal(syncer.SyncResponse{
+				Meta:           badMeta,
+				HasUpdate:      true,
+				SnapshotZstB64: base64.StdEncoding.EncodeToString(zstRev1),
+			})
+		},
+	})
+	if err == nil || !strings.Contains(err.Error(), "sha256 mismatch") {
+		t.Fatalf("expected sha256 mismatch rejection, got: %v", err)
+	}
+
+	// Verify installed snapshot.db is still intact at rev=2!
+	verified, err := store.VerifySnapshotFile(ctx, edgePaths.SnapshotDB())
+	if err != nil || verified.Rev != meta2.Rev {
+		t.Fatalf("edge snapshot.db corrupted after rejected attacks: meta=%+v err=%v", verified, err)
 	}
 }

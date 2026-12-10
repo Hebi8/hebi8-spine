@@ -68,6 +68,8 @@ func (p Paths) ConfigFile() string        { return filepath.Join(p.ConfigDir, "c
 func (p Paths) SpineDB() string           { return filepath.Join(p.DataDir, "spine.db") }
 func (p Paths) CompileLock() string       { return filepath.Join(p.DataDir, "compile.lock") }
 func (p Paths) SecretsDir() string        { return filepath.Join(p.DataDir, "secrets") }
+func (p Paths) LLMKeyFile() string        { return filepath.Join(p.SecretsDir(), "llm.key") }
+func (p Paths) SyncTokenFile() string     { return filepath.Join(p.SecretsDir(), "sync.token") }
 func (p Paths) InboxDir() string          { return filepath.Join(p.DataDir, "inbox") }
 func (p Paths) SnapshotsDir() string      { return filepath.Join(p.DataDir, "snapshots") }
 func (p Paths) LatestSnapshotZst() string { return filepath.Join(p.SnapshotsDir(), "latest.db.zst") }
@@ -91,6 +93,58 @@ type NodeIdentity struct {
 type h8cNodeFile struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
+}
+
+// ResolveH8CDir locates the external h8c directory using cross-platform precedence:
+// $HEBI8XC_DIR -> filepath.Join(os.UserConfigDir(), "hebi8xc") -> ~/.config/hebi8xc.
+func ResolveH8CDir() string {
+	home, _ := os.UserHomeDir()
+	userCfgDir, _ := os.UserConfigDir()
+	return ResolveH8CDirWithEnv(os.Getenv, home, userCfgDir)
+}
+
+// ResolveH8CDirWithEnv allows deterministic testing of h8c directory resolution.
+func ResolveH8CDirWithEnv(getenv func(string) string, home, userCfgDir string) string {
+	if v := strings.TrimSpace(getenv("HEBI8XC_DIR")); v != "" {
+		return filepath.Clean(expandTilde(v, home))
+	}
+	var candidates []string
+	addCandidate := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		dir = filepath.Clean(expandTilde(dir, home))
+		for _, c := range candidates {
+			if c == dir {
+				return
+			}
+		}
+		candidates = append(candidates, dir)
+	}
+	if userCfgDir != "" {
+		addCandidate(filepath.Join(userCfgDir, "hebi8xc"))
+	}
+	if home != "" {
+		addCandidate(filepath.Join(home, ".config", "hebi8xc"))
+	}
+	for _, dir := range candidates {
+		if _, err := os.Stat(filepath.Join(dir, "control.sock")); err == nil {
+			return dir
+		}
+		if _, err := os.Stat(filepath.Join(dir, "node.json")); err == nil {
+			return dir
+		}
+	}
+	for _, dir := range candidates {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			return dir
+		}
+	}
+	if len(candidates) > 0 {
+		return candidates[0]
+	}
+	return filepath.Join(".config", "hebi8xc")
 }
 
 // ResolveNodeIdentity looks up external h8c node.json without touching sessions.db or sockets:
