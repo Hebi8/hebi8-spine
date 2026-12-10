@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 )
 
@@ -150,7 +151,7 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 		if !domainMatches(sr.Domain, visibleDomains) {
 			continue
 		}
-		if req.Scope != "" && sr.ScopeFilter != "*" && sr.ScopeFilter != req.Scope {
+		if req.Scope != "" && sr.ScopeFilter != "" && !config.MatchScopePattern(sr.ScopeFilter, req.Scope) {
 			continue
 		}
 		if len(termGroups) == 0 || matchTermGroups(ruleHaystack(sr), termGroups) {
@@ -203,12 +204,14 @@ func (r *Reader) resolveRecallDomains(req RecallRequest) []string {
 	if req.Domain != "" {
 		return []string{req.Domain}
 	}
-	scopeForVis := req.Scope
-	if scopeForVis == "" {
-		scopeForVis = req.WorkspaceScope
-	}
 	if r.cfg != nil {
-		return r.cfg.VisibleDomains(scopeForVis)
+		// Always anchor domain visibility on the caller's WorkspaceScope so passing an explicit
+		// cross-scope filter (e.g. scope="workspace:notes") from inside a restricted repo:* session
+		// cannot bypass scope_visibility to read hidden domains.
+		if req.WorkspaceScope != "" {
+			return r.cfg.VisibleDomains(req.WorkspaceScope)
+		}
+		return r.cfg.VisibleDomains(req.Scope)
 	}
 	return nil
 }

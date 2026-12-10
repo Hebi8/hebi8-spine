@@ -32,12 +32,13 @@ type Writer struct {
 	db    *sql.DB
 }
 
-// WriterDSN builds the mandatory write DSN with recursive_triggers(1), foreign_keys(1), and busy_timeout(5000).
+// WriterDSN builds the mandatory write DSN with recursive_triggers(1), foreign_keys(1),
+// busy_timeout(5000), and secure_delete(1).
 func WriterDSN(dbPath string) string {
 	u := &url.URL{
 		Scheme:   "file",
 		Path:     filepath.ToSlash(dbPath),
-		RawQuery: "_pragma=recursive_triggers(1)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)",
+		RawQuery: "_pragma=recursive_triggers(1)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=secure_delete(1)",
 	}
 	return u.String()
 }
@@ -137,6 +138,9 @@ func (w *Writer) Init(ctx context.Context, cfg *config.Config, rootContent strin
 	}
 	defer tx.Rollback()
 
+	var existingRev string
+	hadRev := tx.QueryRowContext(ctx, `SELECT v FROM meta WHERE k = 'rev'`).Scan(&existingRev) == nil
+
 	if err := setMetaIfMissing(ctx, tx, "schema_version", strconv.Itoa(schema.SchemaVersion)); err != nil {
 		return err
 	}
@@ -169,6 +173,11 @@ func (w *Writer) Init(ctx context.Context, cfg *config.Config, rootContent strin
 		}
 		if err := setMeta(ctx, tx, "root_sha256", sum); err != nil {
 			return err
+		}
+		if hadRev {
+			if _, err := BumpRev(ctx, tx); err != nil {
+				return err
+			}
 		}
 	}
 

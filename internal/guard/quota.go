@@ -141,8 +141,8 @@ type RedlineRule struct {
 
 // ValidateRedlineBudget enforces the <= 250 tokens budget on active redline + intentional
 // rules per effective opening set (visible domains under scope_filter = "*" + target scope).
-// If candidate.ScopeFilter == "*", it validates both the global set and every distinct
-// scope_filter present in existing active rules whose visible domains include candidate.Domain.
+// It handles wildcard scope_filter patterns symmetrically in both insertion orders:
+// e.g., "repo:acme/x" followed by "repo:*" AND "repo:*" followed by "repo:acme/x".
 func ValidateRedlineBudget(cfg *config.Config, existing []RedlineRule, candidate RedlineRule) (int, error) {
 	if !candidate.Active || (candidate.Category != "redline" && candidate.Category != "intentional") {
 		return 0, nil
@@ -155,12 +155,21 @@ func ValidateRedlineBudget(cfg *config.Config, existing []RedlineRule, candidate
 		maxTokens = 250
 	}
 
+	candScope := strings.TrimSpace(candidate.ScopeFilter)
+	if candScope == "" {
+		candScope = "*"
+	}
+	candidate.ScopeFilter = candScope
+
 	// Build candidate-merged active redline/intentional set.
 	merged := make([]RedlineRule, 0, len(existing)+1)
 	replaced := false
 	for _, r := range existing {
 		if !r.Active || (r.Category != "redline" && r.Category != "intentional") {
 			continue
+		}
+		if strings.TrimSpace(r.ScopeFilter) == "" {
+			r.ScopeFilter = "*"
 		}
 		if r.SlotKey == candidate.SlotKey {
 			merged = append(merged, candidate)
@@ -173,19 +182,19 @@ func ValidateRedlineBudget(cfg *config.Config, existing []RedlineRule, candidate
 		merged = append(merged, candidate)
 	}
 
-	// Collect target scopes to check.
-	var targetScopes []string
-	if candidate.ScopeFilter == "" || candidate.ScopeFilter == "*" {
-		targetScopes = append(targetScopes, "*")
+	// Collect all target scopes affected by candidate:
+	// always check candidate's own scope_filter, and if candidate is a wildcard ("*" or "prefix*"),
+	// also check every existing rule's scope_filter matched by candidate's pattern.
+	targetScopes := []string{candScope}
+	if candScope == "*" || strings.HasSuffix(candScope, "*") {
 		for _, r := range merged {
-			if r.ScopeFilter != "" && r.ScopeFilter != "*" && !slices.Contains(targetScopes, r.ScopeFilter) {
-				if cfg.IsDomainVisible(r.ScopeFilter, candidate.Domain) {
-					targetScopes = append(targetScopes, r.ScopeFilter)
-				}
+			if r.ScopeFilter == "" || r.ScopeFilter == "*" || slices.Contains(targetScopes, r.ScopeFilter) {
+				continue
+			}
+			if config.MatchScopePattern(candScope, r.ScopeFilter) && cfg.IsDomainVisible(r.ScopeFilter, candidate.Domain) {
+				targetScopes = append(targetScopes, r.ScopeFilter)
 			}
 		}
-	} else {
-		targetScopes = []string{candidate.ScopeFilter}
 	}
 
 	maxUsed := 0
@@ -201,7 +210,11 @@ func ValidateRedlineBudget(cfg *config.Config, existing []RedlineRule, candidate
 			if !slices.Contains(visible, r.Domain) {
 				continue
 			}
-			if r.ScopeFilter == "*" || r.ScopeFilter == "" || (scope != "*" && config.MatchScopePattern(r.ScopeFilter, scope)) {
+			applies := r.ScopeFilter == "*" || r.ScopeFilter == scope
+			if !applies && scope != "*" {
+				applies = config.MatchScopePattern(r.ScopeFilter, scope)
+			}
+			if applies {
 				used += EstimateTokens(r.Statement)
 			}
 		}

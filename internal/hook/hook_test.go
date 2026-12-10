@@ -365,3 +365,109 @@ func TestConcurrent20HooksOpenAndPruneRace(t *testing.T) {
 		t.Fatalf("expected all 20 concurrent session_bind ops preserved across Prune rename, got %d", len(seen))
 	}
 }
+
+func TestSubagentStartNeverOverwritesParentSessionBinding(t *testing.T) {
+	ctx := context.Background()
+	paths, cfg, repoDir := setupHookEnv(t)
+	reader := spine.NewReader(paths, cfg)
+	defer reader.Close()
+
+	for _, tc := range []struct {
+		host        string
+		parentKey   string
+		subagentKey string
+	}{
+		{hook.HostClaude, "claude-code:parent-1", "claude-code:agent-child-1"},
+		{hook.HostCodex, "codex:parent-1", "codex:agent-child-1"},
+	} {
+		// 1. Parent SessionStart writes interactive binding
+		var parentOut bytes.Buffer
+		resParent, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+			Host:             tc.host,
+			Stdin:            strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"parent-1","cwd":"` + repoDir + `"}`),
+			Stdout:           &parentOut,
+			DisableSpawnSync: true,
+		})
+		if err != nil {
+			t.Fatalf("%s parent SessionStart: %v", tc.host, err)
+		}
+		if resParent.SessionKey != tc.parentKey || resParent.PersonaMode != "interactive" || !resParent.BindWritten {
+			t.Fatalf("%s unexpected parent outcome: %+v", tc.host, resParent)
+		}
+
+		// 2. SubagentStart WITH agent_id -> independent agent-<id> key with worker mode
+		var subWithIDOut bytes.Buffer
+		resSubID, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+			Host:             tc.host,
+			Stdin:            strings.NewReader(`{"hook_event_name":"SubagentStart","session_id":"parent-1","agent_id":"child-1","cwd":"` + repoDir + `"}`),
+			Stdout:           &subWithIDOut,
+			DisableSpawnSync: true,
+		})
+		if err != nil {
+			t.Fatalf("%s SubagentStart with agent_id: %v", tc.host, err)
+		}
+		if resSubID.SessionKey != tc.subagentKey || resSubID.PersonaMode != "worker" || !resSubID.BindWritten {
+			t.Fatalf("%s unexpected subagent-with-id outcome: %+v", tc.host, resSubID)
+		}
+
+		// 3. SubagentStart WITHOUT agent_id (only parent session_id) -> outputs worker opening, SKIPS session_bind!
+		var subNoIDOut bytes.Buffer
+		resSubNoID, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+			Host:             tc.host,
+			Subagent:         true,
+			Stdin:            strings.NewReader(`{"hook_event_name":"SubagentStart","session_id":"parent-1","cwd":"` + repoDir + `"}`),
+			Stdout:           &subNoIDOut,
+			DisableSpawnSync: true,
+		})
+		if err != nil {
+			t.Fatalf("%s SubagentStart without agent_id: %v", tc.host, err)
+		}
+		if resSubNoID.PersonaMode != "worker" || resSubNoID.BindWritten || resSubNoID.SessionKey != "" {
+			t.Fatalf("%s subagent without agent_id MUST skip session_bind: %+v", tc.host, resSubNoID)
+		}
+		var subEnv struct {
+			HookSpecificOutput struct {
+				HookEventName     string `json:"hookEventName"`
+				AdditionalContext string `json:"additionalContext"`
+			} `json:"hookSpecificOutput"`
+		}
+		if err := json.Unmarshal(subNoIDOut.Bytes(), &subEnv); err != nil {
+			t.Fatalf("%s subagent stdout invalid json: %v (%s)", tc.host, err, subNoIDOut.String())
+		}
+		if !strings.Contains(subEnv.HookSpecificOutput.AdditionalContext, `mode="worker"`) {
+			t.Fatalf("%s subagent without agent_id must still output worker opening: %s", tc.host, subEnv.HookSpecificOutput.AdditionalContext)
+		}
+	}
+
+	// Apply all outbox ops to spine.db and assert parent session_bindings remain 'interactive' for both hosts!
+	ops, err := outbox.ReadAll(paths.OutboxFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if _, err := w.ApplyOutboxOps(ctx, cfg, ops, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, want := range []struct {
+		key  string
+		mode string
+	}{
+		{"claude-code:parent-1", "interactive"},
+		{"claude-code:agent-child-1", "worker"},
+		{"codex:parent-1", "interactive"},
+		{"codex:agent-child-1", "worker"},
+	} {
+		var gotMode string
+		if err := w.DB().QueryRowContext(ctx, `SELECT persona_mode FROM session_bindings WHERE node_id = ? AND session_key = ?`, cfg.NodeID, want.key).Scan(&gotMode); err != nil {
+			t.Fatalf("query session_bindings for %s: %v", want.key, err)
+		}
+		if gotMode != want.mode {
+			t.Fatalf("session_bindings[%s] persona_mode = %q, want %q", want.key, gotMode, want.mode)
+		}
+	}
+}

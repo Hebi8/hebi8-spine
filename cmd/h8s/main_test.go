@@ -119,3 +119,81 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("status json invalid: %v", err)
 	}
 }
+
+func TestInitPreservesExistingConfigAndValidatesDBFirst(t *testing.T) {
+	base := t.TempDir()
+	cfgDir := filepath.Join(base, "config")
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg-cfg"))
+	t.Setenv("H8S_CONFIG_DIR", cfgDir)
+	t.Setenv("H8S_DATA_DIR", filepath.Join(base, "data"))
+	t.Setenv("H8S_CACHE_DIR", filepath.Join(base, "cache"))
+	t.Setenv("HEBI8XC_DIR", filepath.Join(base, "nonexistent-h8c"))
+
+	ctx := context.Background()
+	execCLI := func(args ...string) (string, error) {
+		var out, errBuf bytes.Buffer
+		err := run(ctx, args, strings.NewReader(""), &out, &errBuf)
+		return out.String(), err
+	}
+
+	// 1. Initial craft setup (no root.md)
+	if _, err := execCLI("init", "--type", "craft", "--timezone", "Asia/Tokyo", "--node-id", "desk01", "--node-name", "desk"); err != nil {
+		t.Fatalf("initial craft init: %v", err)
+	}
+
+	// 2. Customize config.json with custom domains, path_rules, domain_routes, llm, and sync settings.
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	rawBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var customMap map[string]any
+	if err := json.Unmarshal(rawBytes, &customMap); err != nil {
+		t.Fatal(err)
+	}
+	customMap["domains"] = []string{"work", "life", "personal-dev"}
+	customMap["path_rules"] = []map[string]string{{"path": "/work/monorepo/billing", "scope": "repo:acme/billing"}}
+	customMap["llm"] = map[string]any{"driver": "openai_compat", "base_url": "https://api.example.com/v1", "model": "test-primary"}
+	customBytes, _ := json.MarshalIndent(customMap, "", "  ")
+	if err := os.WriteFile(cfgPath, customBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Upgrade craft -> companion and set one-time root.md: MUST preserve all custom config fields!
+	if _, err := execCLI("init", "--type", "companion", "--root", "升级为完整跨壳主体后的起点。"); err != nil {
+		t.Fatalf("upgrade init: %v", err)
+	}
+	upgradedBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var upgraded map[string]any
+	if err := json.Unmarshal(upgradedBytes, &upgraded); err != nil {
+		t.Fatal(err)
+	}
+	if upgraded["profile"] != "companion" || upgraded["persona_core"] != true || upgraded["timezone"] != "Asia/Tokyo" {
+		t.Fatalf("upgrade init failed to update profile or lost timezone: %+v", upgraded)
+	}
+	if !strings.Contains(string(upgradedBytes), "personal-dev") ||
+		!strings.Contains(string(upgradedBytes), "repo:acme/billing") ||
+		!strings.Contains(string(upgradedBytes), "https://api.example.com/v1") {
+		t.Fatalf("re-running init clobbered user custom config fields:\n%s", string(upgradedBytes))
+	}
+
+	// 4. Attempting a second --root with --type craft MUST fail in DB and leave config.json UNTOUCHED ("companion")!
+	if _, err := execCLI("init", "--type", "craft", "--root", "企图篡改起点"); err == nil {
+		t.Fatalf("expected second --root init to fail on immutable root.md")
+	}
+	afterFailBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var afterFail map[string]any
+	if err := json.Unmarshal(afterFailBytes, &afterFail); err != nil {
+		t.Fatal(err)
+	}
+	if afterFail["profile"] != "companion" {
+		t.Fatalf("failed init mutated config.json! profile=%v want companion", afterFail["profile"])
+	}
+}

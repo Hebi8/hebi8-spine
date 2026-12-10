@@ -164,12 +164,13 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 		}
 
 		// Load current read state (snapshot + outbox) to enforce active count and redline 250-token budget.
+		// Unverified MCP rules never crowd out confirmed/CLI authoritative redlines.
 		if reader != nil {
 			st, err := reader.LoadState(ctx, req.NowMs)
 			if err != nil {
 				return Result{}, fmt.Errorf("load state for rule budget check: %w", err)
 			}
-			activeRules := st.ActiveRedlineRules()
+			activeRules := st.ActiveRedlineRules(req.Origin == outbox.OriginMCP)
 			alreadyActive := false
 			for _, r := range activeRules {
 				if r.SlotKey == req.SlotKey {

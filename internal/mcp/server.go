@@ -62,7 +62,7 @@ type rpcRequest struct {
 
 type rpcResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
+	ID      json.RawMessage `json:"id"`
 	Result  any             `json:"result,omitempty"`
 	Error   *rpcError       `json:"error,omitempty"`
 }
@@ -197,6 +197,7 @@ func (s *Server) handleMessage(ctx context.Context, raw []byte) (rpcResponse, bo
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return rpcResponse{
 			JSONRPC: "2.0",
+			ID:      json.RawMessage("null"),
 			Error:   &rpcError{Code: -32700, Message: "parse error: " + err.Error()},
 		}, true
 	}

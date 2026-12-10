@@ -174,4 +174,13 @@ func TestMCPJSONRPCBothFramingsAndAll5Actions(t *testing.T) {
 	if len(ops) != 5 {
 		t.Fatalf("expected 5 valid ops in outbox.jsonl, got %d", len(ops))
 	}
+
+	// Verify JSON-RPC 2.0 parse error (-32700) explicitly emits "id":null.
+	var parseErrOut bytes.Buffer
+	if err := srv.Serve(ctx, strings.NewReader("{malformed-json\n"), &parseErrOut); err != nil {
+		t.Fatalf("Serve malformed json: %v", err)
+	}
+	if !strings.Contains(parseErrOut.String(), `"id":null`) || !strings.Contains(parseErrOut.String(), `-32700`) {
+		t.Fatalf("JSON-RPC parse error must include explicit \"id\":null and code -32700, got: %s", parseErrOut.String())
+	}
 }

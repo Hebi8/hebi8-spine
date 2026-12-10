@@ -396,6 +396,164 @@ func TestDomainIsolationSupersedesGateLexiconAndOpening(t *testing.T) {
 	if len(recSup.Notes) != 1 || recSup.Notes[0].ID != old2ID {
 		t.Fatalf("IncludeSuperseded=true should return old02, got %+v", recSup.Notes)
 	}
+
+	// Regression: passing explicit Scope="workspace:notes" while inside restricted WorkspaceScope="repo:acme/sync-bus"
+	// MUST NOT widen visible_domains to expose life notes!
+	recCrossScope, err := reader.Recall(ctx, spine.RecallRequest{
+		Query: "LIFE_ONLY_NOTE", WorkspaceScope: "repo:acme/sync-bus", Scope: "workspace:notes", NowMs: nowMs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recCrossScope.Notes) != 0 {
+		t.Fatalf("passing cross-scope workspace:notes from repo:* leaked life notes: %+v", recCrossScope.Notes)
+	}
+}
+
+func TestUnverifiedMCPOverlayCannotHideOrOverwriteAuthority(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	paths := config.Paths{
+		ConfigDir: filepath.Join(base, "config"),
+		DataDir:   filepath.Join(base, "data"),
+		CacheDir:  filepath.Join(base, "cache"),
+	}
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	now := time.Date(2026, 12, 5, 16, 0, 0, 0, time.UTC)
+	nowMs := now.UnixMilli()
+
+	// Seed 1 authoritative redline (with wildcard repo:* scope_filter) and 1 authoritative decided note.
+	w, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Init(ctx, cfg, "", nowMs); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := w.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
+		SlotKey: "rl:auth-prod", Domain: "work", Category: "redline", ScopeFilter: "repo:*",
+		Statement: "AUTH_REDLINE_禁止未经确认改动生产配置", AuthorityAnchor: "cli://desk@t1796382000000", DecidedAt: nowMs - 5000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	authNoteID, err := store.InsertEventNote(ctx, tx, cfg, store.EventNoteInput{
+		ID: "n_20261204_auth01", OccurredAt: nowMs - 5000, Scope: "repo:acme/sync-bus", Domain: "work",
+		Kind: "decision", StatusTag: "decided", ActorKind: "human",
+		Title: "AUTH_NOTE_单写者定论", Decision: "AUTH_DECISION_采用单写者快照架构",
+		Anchors: []string{"cli://desk@t1796382000000"}, AuthorityAnchor: "cli://desk@t1796382000000",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ExportSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+
+	// Append unverified MCP retract + MCP rule overwrite + MCP note retract + MCP superseding note + brand-new MCP redline.
+	mcpAnchor := "h8c://desk/claude-code:mcp99@t1796382009999"
+	appendOp := func(opID, kind string, payload any) {
+		raw, err := outbox.MarshalPayload(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := outbox.Append(paths.OutboxLock(), paths.OutboxFile(), outbox.Op{
+			V: 1, OpID: opID, Kind: kind, Origin: outbox.OriginMCP,
+			NodeID: "desk", SessionKey: "claude-code:mcp99", CreatedAt: nowMs, Payload: raw,
+		}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	appendOp("op_mcp_overwrite_rule", outbox.KindRule, outbox.RulePayload{
+		SlotKey: "rl:auth-prod", Domain: "work", Category: "redline", ScopeFilter: "repo:*",
+		Statement: "MCP_ATTEMPTED_OVERWRITE_允许自由改生产", AuthorityAnchor: mcpAnchor, DecidedAt: nowMs,
+	})
+	appendOp("op_mcp_retract_rule", outbox.KindRetract, outbox.RetractPayload{
+		TargetID: "slot:rl:auth-prod", Reason: "想撤掉红线", AuthorityAnchor: mcpAnchor, DecidedAt: nowMs,
+	})
+	appendOp("op_mcp_retract_note", outbox.KindRetract, outbox.RetractPayload{
+		TargetID: authNoteID, Reason: "想撤掉定论", AuthorityAnchor: mcpAnchor, DecidedAt: nowMs,
+	})
+	appendOp("op_mcp_supersede_note", outbox.KindNote, outbox.NotePayload{
+		OccurredAt: nowMs, Scope: "repo:acme/sync-bus", Domain: "work", Kind: "decision",
+		StatusTag: "decided", ActorKind: "main_agent", Title: "MCP_UNVERIFIED_SUPERSEDE",
+		Decision: "试图遮蔽旧定论", Anchors: []string{mcpAnchor}, AuthorityAnchor: mcpAnchor,
+		SupersedesID: authNoteID,
+	})
+	appendOp("op_mcp_new_redline", outbox.KindRule, outbox.RulePayload{
+		SlotKey: "rl:mcp-new", Domain: "work", Category: "redline", ScopeFilter: "repo:*",
+		Statement: "MCP_NEW_PENDING_REDLINE", AuthorityAnchor: mcpAnchor, DecidedAt: nowMs,
+	})
+
+	reader := spine.NewReader(paths, cfg)
+	defer reader.Close()
+
+	st, err := reader.LoadState(ctx, nowMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify ActiveRedlineRules(false) excludes brand-new unverified MCP redlines so they never crowd out confirmed redlines.
+	confirmedOnly := st.ActiveRedlineRules(false)
+	for _, r := range confirmedOnly {
+		if r.SlotKey == "rl:mcp-new" {
+			t.Fatalf("unverified MCP redline must not count in confirmed-only redline budget")
+		}
+	}
+
+	rendered := opening.Render(cfg, st, opening.Options{
+		Mode: "interactive", Scope: "repo:acme/sync-bus", Domain: "work", Now: now,
+	})
+	// Authoritative redline text MUST remain intact with pending annotations!
+	if !strings.Contains(rendered.XML, "AUTH_REDLINE_禁止未经确认改动生产配置") {
+		t.Fatalf("unverified MCP retract/rule hid or overwrote authoritative redline!\n%s", rendered.XML)
+	}
+	if !strings.Contains(rendered.XML, "[待核·拟改: MCP_ATTEMPTED_OVERWRITE_允许自由改生产]") || !strings.Contains(rendered.XML, "[待核·拟撤回]") {
+		t.Fatalf("expected pending edit & retract annotations on authoritative redline:\n%s", rendered.XML)
+	}
+	// Authoritative decided note MUST remain visible with pending retract tag!
+	if !strings.Contains(rendered.XML, "AUTH_DECISION_采用单写者快照架构") || !strings.Contains(rendered.XML, "待核·拟撤回") {
+		t.Fatalf("unverified MCP retract/supersede hid authoritative decided note!\n%s", rendered.XML)
+	}
+	// Brand-new MCP redline appears with [待核] tag.
+	if !strings.Contains(rendered.XML, "MCP_NEW_PENDING_REDLINE [待核]") {
+		t.Fatalf("expected new MCP redline rendered with [待核]:\n%s", rendered.XML)
+	}
+
+	// Also verify Recall matches wildcard scope_filter "repo:*" when filtering by Scope="repo:acme/sync-bus"
+	// AND preserves authoritative redline & decided note.
+	rec, err := reader.Recall(ctx, spine.RecallRequest{
+		WorkspaceScope: "repo:acme/sync-bus", Scope: "repo:acme/sync-bus", NowMs: nowMs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundRule := false
+	for _, r := range rec.Rules {
+		if r.SlotKey == "rl:auth-prod" && r.Statement == "AUTH_REDLINE_禁止未经确认改动生产配置" && r.PendingRetract {
+			foundRule = true
+		}
+	}
+	if !foundRule {
+		t.Fatalf("Recall failed to match repo:* wildcard rule or preserve authoritative statement: %+v", rec.Rules)
+	}
+	foundNote := false
+	for _, n := range rec.Notes {
+		if n.ID == authNoteID && !n.Retracted && n.PendingRetract {
+			foundNote = true
+		}
+	}
+	if !foundNote {
+		t.Fatalf("Recall hid authoritative note under unverified MCP retract: %+v", rec.Notes)
+	}
 }
 
 func TestLinearizableReadOrderAcrossSnapshotRenameAndOutboxPrune(t *testing.T) {

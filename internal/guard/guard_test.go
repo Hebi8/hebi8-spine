@@ -203,3 +203,53 @@ func TestRedlineBudgetEnforcement(t *testing.T) {
 		t.Fatalf("expected in-place update budget 240 to pass, got used=%d err=%v", used, err)
 	}
 }
+
+func TestRedlineBudgetSymmetricWildcardCoverage(t *testing.T) {
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	s150 := strings.Repeat("禁", 150)
+	s120 := strings.Repeat("禁", 120)
+
+	// Order A: specific repo:acme/x (150) exists, then wildcard repo:* (150) added -> 300 > 250 -> REJECT!
+	if _, err := ValidateRedlineBudget(cfg, []RedlineRule{
+		{SlotKey: "r_spec", Domain: "work", Category: "redline", ScopeFilter: "repo:acme/x", Statement: s150, Active: true},
+	}, RedlineRule{
+		SlotKey: "r_wild", Domain: "work", Category: "redline", ScopeFilter: "repo:*", Statement: s150, Active: true,
+	}); err == nil {
+		t.Fatalf("expected repo:acme/x + repo:* (300 tokens) to be rejected")
+	}
+
+	// Order B: wildcard repo:* (150) exists, then specific repo:acme/x (150) added -> 300 > 250 -> REJECT!
+	if _, err := ValidateRedlineBudget(cfg, []RedlineRule{
+		{SlotKey: "r_wild", Domain: "work", Category: "redline", ScopeFilter: "repo:*", Statement: s150, Active: true},
+	}, RedlineRule{
+		SlotKey: "r_spec", Domain: "work", Category: "redline", ScopeFilter: "repo:acme/x", Statement: s150, Active: true,
+	}); err == nil {
+		t.Fatalf("expected repo:* + repo:acme/x (300 tokens) to be rejected")
+	}
+
+	// Nested wildcards: repo:acme/* (150) + repo:* (150) in BOTH orders -> REJECT!
+	if _, err := ValidateRedlineBudget(cfg, []RedlineRule{
+		{SlotKey: "r_sub", Domain: "work", Category: "redline", ScopeFilter: "repo:acme/*", Statement: s150, Active: true},
+	}, RedlineRule{
+		SlotKey: "r_all", Domain: "work", Category: "redline", ScopeFilter: "repo:*", Statement: s150, Active: true,
+	}); err == nil {
+		t.Fatalf("expected repo:acme/* + repo:* to be rejected")
+	}
+	if _, err := ValidateRedlineBudget(cfg, []RedlineRule{
+		{SlotKey: "r_all", Domain: "work", Category: "redline", ScopeFilter: "repo:*", Statement: s150, Active: true},
+	}, RedlineRule{
+		SlotKey: "r_sub", Domain: "work", Category: "redline", ScopeFilter: "repo:acme/*", Statement: s150, Active: true,
+	}); err == nil {
+		t.Fatalf("expected repo:* + repo:acme/* to be rejected")
+	}
+
+	// Disjoint concrete repos (120 + 120) + repo:* (120) -> each concrete scope is 240 <= 250 -> PASS!
+	if used, err := ValidateRedlineBudget(cfg, []RedlineRule{
+		{SlotKey: "r_x", Domain: "work", Category: "redline", ScopeFilter: "repo:acme/x", Statement: s120, Active: true},
+		{SlotKey: "r_y", Domain: "work", Category: "redline", ScopeFilter: "repo:acme/y", Statement: s120, Active: true},
+	}, RedlineRule{
+		SlotKey: "r_wild", Domain: "work", Category: "redline", ScopeFilter: "repo:*", Statement: s120, Active: true,
+	}); err != nil || used != 240 {
+		t.Fatalf("expected disjoint concrete repos + repo:* = 240 to pass, got used=%d err=%v", used, err)
+	}
+}

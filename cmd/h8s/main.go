@@ -121,6 +121,11 @@ func runInit(ctx context.Context, paths config.Paths, args []string, stdout io.W
 		return err
 	}
 
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+
 	rootContent := strings.TrimSpace(*rootText)
 	if *rootFile != "" {
 		if rootContent != "" {
@@ -137,33 +142,76 @@ func runInit(ctx context.Context, paths config.Paths, args []string, stdout io.W
 		return err
 	}
 
-	cfg := config.DefaultConfig(*profile)
-	cfg.Topology = *topology
-	cfg.Timezone = *timezone
-	if *defaultDomain != "" {
-		cfg.DefaultDomain = *defaultDomain
-		if !cfg.HasDomain(*defaultDomain) {
-			cfg.Domains = append(cfg.Domains, *defaultDomain)
+	var cfg *config.Config
+	if _, statErr := os.Stat(paths.ConfigFile()); statErr == nil {
+		// Preserve existing config.json and apply ONLY explicitly passed flags.
+		loaded, err := config.Load(paths.ConfigFile())
+		if err != nil {
+			return err
 		}
+		cfg = loaded
+		if setFlags["type"] {
+			preset := config.DefaultConfig(*profile)
+			cfg.Profile = preset.Profile
+			cfg.PersonaCore = preset.PersonaCore
+			cfg.EnableTrunk = preset.EnableTrunk
+			cfg.EnableMarks = preset.EnableMarks
+			cfg.EnableSelfIteration = preset.EnableSelfIteration
+			if preset.Profile == config.ProfileCompanion && cfg.CounterpartHeading == "" {
+				cfg.CounterpartHeading = config.DefaultCounterpartHeading
+			}
+		}
+		if setFlags["topology"] {
+			cfg.Topology = *topology
+		}
+		if setFlags["timezone"] {
+			cfg.Timezone = *timezone
+		}
+		if setFlags["default-domain"] && *defaultDomain != "" {
+			cfg.DefaultDomain = *defaultDomain
+			if !cfg.HasDomain(*defaultDomain) {
+				cfg.Domains = append(cfg.Domains, *defaultDomain)
+			}
+		}
+		if setFlags["node-id"] {
+			cfg.NodeID = *nodeID
+		}
+		if setFlags["node-name"] {
+			cfg.NodeName = *nodeName
+		}
+		if setFlags["sync-transport"] {
+			cfg.Sync.Transport = *syncTransport
+		}
+	} else if errors.Is(statErr, os.ErrNotExist) {
+		cfg = config.DefaultConfig(*profile)
+		cfg.Topology = *topology
+		cfg.Timezone = *timezone
+		if *defaultDomain != "" {
+			cfg.DefaultDomain = *defaultDomain
+			if !cfg.HasDomain(*defaultDomain) {
+				cfg.Domains = append(cfg.Domains, *defaultDomain)
+			}
+		}
+		if *nodeID != "" {
+			cfg.NodeID = *nodeID
+		}
+		if *nodeName != "" {
+			cfg.NodeName = *nodeName
+		}
+		if *syncTransport != "" {
+			cfg.Sync.Transport = *syncTransport
+		} else if cfg.Topology == config.TopologyHubEdge {
+			cfg.Sync.Transport = config.SyncTransportNone
+		}
+	} else {
+		return fmt.Errorf("stat config.json: %w", statErr)
 	}
-	if *nodeID != "" {
-		cfg.NodeID = *nodeID
-	}
-	if *nodeName != "" {
-		cfg.NodeName = *nodeName
-	}
-	if *syncTransport != "" {
-		cfg.Sync.Transport = *syncTransport
-	} else if cfg.Topology == config.TopologyHubEdge {
-		cfg.Sync.Transport = config.SyncTransportNone
-	}
+
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	if err := config.Save(paths.ConfigFile(), cfg); err != nil {
-		return err
-	}
 
+	// Validate and apply DB init (including immutable root.md triggers) BEFORE persisting config.json.
 	nowMs := time.Now().UnixMilli()
 	w, err := store.OpenWriter(ctx, paths)
 	if err != nil {
@@ -176,6 +224,10 @@ func runInit(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	}
 	meta, err := w.ExportSnapshot(ctx)
 	if err != nil {
+		return err
+	}
+
+	if err := config.Save(paths.ConfigFile(), cfg); err != nil {
 		return err
 	}
 	_ = syncer.WriteState(paths.SyncStateFile(), syncer.SyncState{

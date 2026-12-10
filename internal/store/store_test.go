@@ -44,6 +44,12 @@ func TestSchema14Tables7TriggersAndRootImmutability(t *testing.T) {
 		t.Fatalf("Init: %v", err)
 	}
 
+	// Verify secure_delete PRAGMA is enabled via WriterDSN.
+	var sd int
+	if err := w.DB().QueryRowContext(ctx, "PRAGMA secure_delete;").Scan(&sd); err != nil || sd != 1 {
+		t.Fatalf("expected PRAGMA secure_delete = 1, got %d (err=%v)", sd, err)
+	}
+
 	// Verify exact 14 tables and 0 virtual tables.
 	rows, err := w.DB().QueryContext(ctx, `SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
 	if err != nil {

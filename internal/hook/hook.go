@@ -276,24 +276,41 @@ func resolveHookCwd(cwdFlag string, env StdinEnvelope, getenv func(string) strin
 }
 
 func resolveSessionKey(host, eventName string, subagentFlag bool, env StdinEnvelope) string {
+	isSubagent := subagentFlag || eventName == "SubagentStart" || env.IsSubagent
 	switch host {
 	case HostClaude:
-		if (eventName == "SubagentStart" || subagentFlag) && strings.TrimSpace(env.AgentID) != "" {
-			return "claude-code:agent-" + strings.TrimSpace(env.AgentID)
+		if isSubagent {
+			if id := strings.TrimSpace(env.AgentID); id != "" {
+				return "claude-code:agent-" + id
+			}
+			// Never reuse parent session_id in subagent mode (would overwrite parent interactive binding).
+			return ""
 		}
 		if s := strings.TrimSpace(env.SessionID); s != "" {
 			return "claude-code:" + s
 		}
 	case HostCodex:
+		if isSubagent {
+			if id := strings.TrimSpace(env.AgentID); id != "" {
+				return "codex:agent-" + id
+			}
+			// Never reuse parent session_id in subagent mode (would overwrite parent interactive binding).
+			return ""
+		}
 		if s := strings.TrimSpace(env.SessionID); s != "" {
 			return "codex:" + s
 		}
-		if s := strings.TrimSpace(env.AgentID); s != "" {
-			return "codex:" + s
-		}
 	case HostAntigravity:
-		if s := strings.TrimSpace(env.ConversationID); s != "" {
-			return "antigravity:" + s
+		cid := strings.TrimSpace(env.ConversationID)
+		parentCID := strings.TrimSpace(env.ParentConversationID)
+		if isSubagent || parentCID != "" {
+			if cid != "" && cid != parentCID {
+				return "antigravity:" + cid
+			}
+			return ""
+		}
+		if cid != "" {
+			return "antigravity:" + cid
 		}
 		if s := strings.TrimSpace(env.SessionID); s != "" {
 			return "antigravity:" + s

@@ -2,14 +2,19 @@ package syncer
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"syscall"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/lock"
@@ -153,31 +158,46 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, envSyncURL
 			return Result{}, err
 		}
 
+		// Compare spine.db (epoch, rev) against installed snapshot.db (epoch, rev) so a prior crash
+		// between ApplyOutboxOps commit and ExportSnapshot is automatically healed before pruning.
+		spineEpoch, _, err := w.GetMeta(ctx, "epoch")
+		if err != nil {
+			return Result{}, err
+		}
+		spineRevStr, _, err := w.GetMeta(ctx, "rev")
+		if err != nil {
+			return Result{}, err
+		}
+		spineRev, _ := strconv.ParseInt(spineRevStr, 10, 64)
+
 		needExport := sum.Applied > 0 || sum.Rejected > 0 || sum.Expired
-		if _, err := os.Stat(paths.SnapshotDB()); errors.Is(err, os.ErrNotExist) {
-			needExport = true
+		var snapMeta store.SnapshotMeta
+		if !needExport {
+			installedMeta, verr := store.VerifySnapshotFile(ctx, paths.SnapshotDB())
+			if verr != nil || installedMeta.Epoch != spineEpoch || installedMeta.Rev != spineRev {
+				needExport = true
+			} else {
+				snapMeta = installedMeta
+				if prev, exists, _ := ReadState(paths.SyncStateFile()); exists && prev.Epoch == snapMeta.Epoch && prev.Rev == snapMeta.Rev {
+					snapMeta.SHA256 = prev.SHA256
+				}
+			}
 		}
 
-		var snapMeta store.SnapshotMeta
 		if needExport {
 			snapMeta, err = w.ExportSnapshot(ctx)
 			if err != nil {
 				return Result{}, err
 			}
-		} else {
-			if prev, exists, _ := ReadState(paths.SyncStateFile()); exists {
-				snapMeta.SchemaVersion = prev.SchemaVersion
-				snapMeta.Epoch = prev.Epoch
-				snapMeta.Rev = prev.Rev
-				snapMeta.SHA256 = prev.SHA256
-			}
 		}
+		_ = w.Close()
 
-		processed, err := w.ReadProcessedOps(ctx)
+		// Strictly read processed_ops from the INSTALLED $H8S_CACHE_DIR/snapshot.db (never spine.db)
+		// to guarantee zero visibility gap when pruning outbox.jsonl.
+		processed, err := readInstalledSnapshotProcessedOps(ctx, paths.SnapshotDB())
 		if err != nil {
 			return Result{}, err
 		}
-		_ = w.Close()
 
 		pruned, remaining, err := outbox.Prune(paths.OutboxLock(), paths.OutboxFile(), processed, func(op outbox.Op, entry outbox.ProcessedEntry) {
 			appendRejectLog(paths, op, entry)
@@ -256,6 +276,36 @@ func SpawnBackgroundSync() error {
 		return err
 	}
 	return cmd.Process.Release()
+}
+
+func readInstalledSnapshotProcessedOps(ctx context.Context, snapshotPath string) (map[string]outbox.ProcessedEntry, error) {
+	u := &url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(snapshotPath),
+		RawQuery: "mode=ro&immutable=1",
+	}
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, fmt.Errorf("open installed snapshot.db for reconcile: %w", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	rows, err := db.QueryContext(ctx, `SELECT op_id, kind, status, reason, processed_at FROM processed_ops`)
+	if err != nil {
+		return nil, fmt.Errorf("query snapshot.db processed_ops: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]outbox.ProcessedEntry)
+	for rows.Next() {
+		var e outbox.ProcessedEntry
+		if err := rows.Scan(&e.OpID, &e.Kind, &e.Status, &e.Reason, &e.ProcessedAt); err != nil {
+			return nil, err
+		}
+		out[e.OpID] = e
+	}
+	return out, rows.Err()
 }
 
 func appendRejectLog(paths config.Paths, op outbox.Op, entry outbox.ProcessedEntry) {

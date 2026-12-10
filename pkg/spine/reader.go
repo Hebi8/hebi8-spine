@@ -46,6 +46,8 @@ type SlotRule struct {
 	DecidedAt         int64  `json:"decided_at"`
 	Active            bool   `json:"active"`
 	PendingVerify     bool   `json:"pending_verify,omitempty"`
+	PendingRetract    bool   `json:"pending_retract,omitempty"`
+	PendingStatement  string `json:"pending_statement,omitempty"`
 }
 
 // OpenWork represents a row in open_works (or pending outbox overlay).
@@ -85,31 +87,33 @@ type TrunkNode struct {
 
 // EventNote represents a row in event_notes (or pending outbox overlay).
 type EventNote struct {
-	ID              string   `json:"id"`
-	OccurredAt      int64    `json:"occurred_at"`
-	DayLocal        string   `json:"day_local"`
-	SealedAt        int64    `json:"sealed_at"`
-	Scope           string   `json:"scope"`
-	Domain          string   `json:"domain"`
-	Kind            string   `json:"kind"`
-	StatusTag       string   `json:"status_tag"`
-	ActorKind       string   `json:"actor_kind"`
-	NodeID          string   `json:"node_id,omitempty"`
-	AuthorModel     string   `json:"author_model,omitempty"`
-	Title           string   `json:"title"`
-	Decision        string   `json:"decision"`
-	TechWhy         string   `json:"tech_why,omitempty"`
-	HumanQuote      string   `json:"human_quote,omitempty"`
-	Premise         string   `json:"premise,omitempty"`
-	PainSummary     string   `json:"pain_summary,omitempty"`
-	FrictionScore   float64  `json:"friction_score,omitempty"`
-	Anchors         []string `json:"anchors"`
-	AuthorityAnchor string   `json:"authority_anchor,omitempty"`
-	SupersedesID    string   `json:"supersedes_id,omitempty"`
-	Retracted       bool     `json:"retracted"`
-	RetractedReason string   `json:"retracted_reason,omitempty"`
-	Redacted        bool     `json:"redacted"`
-	PendingVerify   bool     `json:"pending_verify,omitempty"`
+	ID                   string   `json:"id"`
+	OccurredAt           int64    `json:"occurred_at"`
+	DayLocal             string   `json:"day_local"`
+	SealedAt             int64    `json:"sealed_at"`
+	Scope                string   `json:"scope"`
+	Domain               string   `json:"domain"`
+	Kind                 string   `json:"kind"`
+	StatusTag            string   `json:"status_tag"`
+	ActorKind            string   `json:"actor_kind"`
+	NodeID               string   `json:"node_id,omitempty"`
+	AuthorModel          string   `json:"author_model,omitempty"`
+	Title                string   `json:"title"`
+	Decision             string   `json:"decision"`
+	TechWhy              string   `json:"tech_why,omitempty"`
+	HumanQuote           string   `json:"human_quote,omitempty"`
+	Premise              string   `json:"premise,omitempty"`
+	PainSummary          string   `json:"pain_summary,omitempty"`
+	FrictionScore        float64  `json:"friction_score,omitempty"`
+	Anchors              []string `json:"anchors"`
+	AuthorityAnchor      string   `json:"authority_anchor,omitempty"`
+	SupersedesID         string   `json:"supersedes_id,omitempty"`
+	Retracted            bool     `json:"retracted"`
+	RetractedReason      string   `json:"retracted_reason,omitempty"`
+	Redacted             bool     `json:"redacted"`
+	PendingVerify        bool     `json:"pending_verify,omitempty"`
+	PendingRetract       bool     `json:"pending_retract,omitempty"`
+	PendingRetractReason string   `json:"pending_retract_reason,omitempty"`
 }
 
 // Mark represents a row in marks with real-time half-life decayed weight.
@@ -259,6 +263,9 @@ func (r *Reader) refreshHandle() error {
 	if err != nil {
 		return fmt.Errorf("open snapshot.db read-only: %w", err)
 	}
+	// Pin pool to a single read-only connection so every query within a read pass shares the same inode.
+	newDB.SetMaxOpenConns(1)
+	newDB.SetMaxIdleConns(1)
 	// Verify connection works before swapping.
 	if err := newDB.Ping(); err != nil {
 		_ = newDB.Close()
@@ -700,7 +707,13 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 			}
 			if idx, ok := ruleIdx[p.SlotKey]; ok {
 				existing := st.SlotRules[idx]
-				if p.DecidedAt > existing.DecidedAt || (p.DecidedAt == existing.DecidedAt && existing.Active) {
+				if pendingVerify && !existing.PendingVerify && existing.Active {
+					// Never overwrite an authoritative active rule with an unverified MCP proposal;
+					// preserve original authoritative text and attach pending edit hint.
+					if p.DecidedAt >= existing.DecidedAt {
+						st.SlotRules[idx].PendingStatement = p.Statement
+					}
+				} else if p.DecidedAt > existing.DecidedAt || (p.DecidedAt == existing.DecidedAt && existing.Active) {
 					prev := existing.PreviousStatement
 					if p.Statement != existing.Statement {
 						prev = existing.Statement
@@ -828,15 +841,24 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 			if strings.HasPrefix(p.TargetID, "slot:") {
 				key := strings.TrimPrefix(p.TargetID, "slot:")
 				if idx, ok := ruleIdx[key]; ok && dec >= st.SlotRules[idx].DecidedAt {
-					st.SlotRules[idx].Active = false
-					st.SlotRules[idx].DecidedAt = dec
-					st.SlotRules[idx].AuthorityAnchor = p.AuthorityAnchor
-					st.SlotRules[idx].PendingVerify = pendingVerify
+					if pendingVerify {
+						// Unverified MCP retract MUST NOT deactivate or hide an authoritative rule.
+						st.SlotRules[idx].PendingRetract = true
+					} else {
+						st.SlotRules[idx].Active = false
+						st.SlotRules[idx].DecidedAt = dec
+						st.SlotRules[idx].AuthorityAnchor = p.AuthorityAnchor
+					}
 				}
 			} else if idx, ok := noteIdx[p.TargetID]; ok && !st.EventNotes[idx].Redacted {
-				st.EventNotes[idx].Retracted = true
-				st.EventNotes[idx].RetractedReason = p.Reason
-				st.EventNotes[idx].PendingVerify = pendingVerify
+				if pendingVerify {
+					// Unverified MCP retract MUST NOT hide an authoritative event_note.
+					st.EventNotes[idx].PendingRetract = true
+					st.EventNotes[idx].PendingRetractReason = p.Reason
+				} else {
+					st.EventNotes[idx].Retracted = true
+					st.EventNotes[idx].RetractedReason = p.Reason
+				}
 			}
 
 		case outbox.KindProposal:
@@ -845,14 +867,18 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 				continue
 			}
 			if idx, ok := propIdx[p.TargetID]; ok && st.Proposals[idx].Status == "pending" && st.Proposals[idx].CreatedAt == p.ExpectedCreatedAt {
-				if p.Verdict == "approve" {
-					st.Proposals[idx].Status = "approved"
-				} else if p.Verdict == "reject" {
-					st.Proposals[idx].Status = "rejected"
+				if pendingVerify {
+					st.Proposals[idx].PendingVerify = true
+					st.Proposals[idx].ResolutionNote = p.Reason
+				} else {
+					if p.Verdict == "approve" {
+						st.Proposals[idx].Status = "approved"
+					} else if p.Verdict == "reject" {
+						st.Proposals[idx].Status = "rejected"
+					}
+					st.Proposals[idx].ResolutionNote = p.Reason
+					st.Proposals[idx].ResolutionAnchor = p.ResolutionAnchor
 				}
-				st.Proposals[idx].ResolutionNote = p.Reason
-				st.Proposals[idx].ResolutionAnchor = p.ResolutionAnchor
-				st.Proposals[idx].PendingVerify = pendingVerify
 			}
 
 		case outbox.KindCoreEdit:
@@ -896,10 +922,14 @@ func SupersededNoteIDs(notes []EventNote) map[string]bool {
 }
 
 // ActiveRedlineRules projects active slot_rules from State into guard.RedlineRule for write-side budget checks.
-func (st *State) ActiveRedlineRules() []guard.RedlineRule {
+// Set includePendingMCP=false so unverified MCP rules never crowd out confirmed/CLI authoritative rules.
+func (st *State) ActiveRedlineRules(includePendingMCP bool) []guard.RedlineRule {
 	out := make([]guard.RedlineRule, 0, len(st.SlotRules))
 	for _, r := range st.SlotRules {
 		if !r.Active {
+			continue
+		}
+		if !includePendingMCP && r.PendingVerify {
 			continue
 		}
 		out = append(out, guard.RedlineRule{

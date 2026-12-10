@@ -131,6 +131,7 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 
 	// Section 2 items.
 	var redlineLines []string
+	var pendingRedlineLines []string
 	var softRuleLines []string
 	var lexiconParts []string
 	for _, sr := range st.SlotRules {
@@ -142,12 +143,24 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		}
 		switch sr.Category {
 		case "redline", "intentional":
-			redlineLines = append(redlineLines, formatRedlineLine(sr, isWorker))
+			line := formatRedlineLine(sr, isWorker)
+			if sr.PendingVerify {
+				// New unverified MCP redlines stay visible with [待核] but never crowd out confirmed redlines.
+				pendingRedlineLines = append(pendingRedlineLines, line)
+			} else {
+				redlineLines = append(redlineLines, line)
+			}
 		case "lexicon":
 			if !isWorker {
 				lbl := sr.Statement
 				if sr.PendingVerify {
 					lbl += " [待核]"
+				}
+				if sr.PendingRetract {
+					lbl += " [待核·拟撤回]"
+				}
+				if sr.PendingStatement != "" {
+					lbl += " [待核·拟改: " + sr.PendingStatement + "]"
 				}
 				lexiconParts = append(lexiconParts, lbl)
 			}
@@ -159,6 +172,9 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	}
 	if len(lexiconParts) > 0 {
 		softRuleLines = append([]string{"- [常用简称] " + strings.Join(lexiconParts, " | ") + "。"}, softRuleLines...)
+	}
+	if len(pendingRedlineLines) > 0 {
+		softRuleLines = append(pendingRedlineLines, softRuleLines...)
 	}
 
 	var markLines []string
@@ -567,19 +583,30 @@ func formatRedlineLine(sr spine.SlotRule, isWorker bool) string {
 			tag = "[刻意保留 · 勿提醒] "
 		}
 	}
-	pending := ""
-	if sr.PendingVerify {
-		pending = " [待核]"
-	}
+	pending := formatRulePendingSuffix(sr)
 	return fmt.Sprintf("- %s%s%s [%s]。", tag, strings.TrimRight(sr.Statement, "。."), pending, sr.AuthorityAnchor)
 }
 
 func formatPreferenceLine(sr spine.SlotRule) string {
-	pending := ""
-	if sr.PendingVerify {
-		pending = " [待核]"
-	}
+	pending := formatRulePendingSuffix(sr)
 	return fmt.Sprintf("- [偏好] %s%s [%s]。", strings.TrimRight(sr.Statement, "。."), pending, sr.AuthorityAnchor)
+}
+
+func formatRulePendingSuffix(sr spine.SlotRule) string {
+	var tags []string
+	if sr.PendingVerify {
+		tags = append(tags, "[待核]")
+	}
+	if sr.PendingStatement != "" {
+		tags = append(tags, "[待核·拟改: "+strings.TrimRight(sr.PendingStatement, "。.")+"]")
+	}
+	if sr.PendingRetract {
+		tags = append(tags, "[待核·拟撤回]")
+	}
+	if len(tags) == 0 {
+		return ""
+	}
+	return " " + strings.Join(tags, " ")
 }
 
 func formatMarkLine(m spine.Mark, isWorker bool) string {
@@ -614,6 +641,9 @@ func formatNoteLine(idx int, n spine.EventNote) string {
 	}
 	if n.PendingVerify {
 		tags = append(tags, "待核")
+	}
+	if n.PendingRetract {
+		tags = append(tags, "待核·拟撤回")
 	}
 	var parts []string
 	if n.Title != "" && n.Title != n.Decision {
