@@ -82,8 +82,8 @@ func ProcessSession(messages []source.RawMessage, cfg *config.Config, opts Sessi
 	}
 
 	// Session-level Step 1 checks (compiler sentinel, ignore_apps, ignore_first_message_regex)
-	// apply strictly at the session head (first_seq == 0 and not a continuation segment).
-	isSessionHead := !opts.IsContinuation && messages[0].Seq == 0
+	// apply strictly at the session head (!opts.IsContinuation), regardless of whether the source's first seq is 0 or >= 1.
+	isSessionHead := !opts.IsContinuation
 	if isSessionHead {
 		// Non-disableable compiler-internal sentinel check strictly on first-line prefix
 		// after stripping <spine_context>, unwrapping <USER_REQUEST>, and trimming leading whitespace.

@@ -250,3 +250,33 @@ func TestSplitQuotedContextCodeFencesQuotesAndOverlongLogs(t *testing.T) {
 		}
 	}
 }
+
+func TestStep1HeadChecksApplyWhenFirstMessageSeqIsNonZero(t *testing.T) {
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.Source.IgnoreApps = []string{"probe-bot"}
+	cfg.EnvelopeRules.IgnoreFirstMessageRegex = `^TASK:\s*`
+
+	sentinelMsgs := []source.RawMessage{
+		{ID: 1, Seq: 1, Role: "user", Text: "<USER_REQUEST>\n<!-- h8s:compiler-internal -->\nextract json\n</USER_REQUEST>"},
+	}
+	if r := envelope.ProcessSession(sentinelMsgs, cfg, envelope.SessionOptions{}); !r.SkipQuiet || r.SkipReason != "compiler_internal" {
+		t.Fatalf("expected compiler_internal skip on seq=1 head, got %+v", r)
+	}
+
+	taskMsgs := []source.RawMessage{
+		{ID: 1, Seq: 2, Role: "user", Text: "TASK: nightly_batch"},
+	}
+	if r := envelope.ProcessSession(taskMsgs, cfg, envelope.SessionOptions{}); !r.SkipQuiet || r.SkipReason != "ignore_first_message" {
+		t.Fatalf("expected ignore_first_message skip on seq=2 head, got %+v", r)
+	}
+	if r := envelope.ProcessSession(taskMsgs, cfg, envelope.SessionOptions{IsContinuation: true}); r.SkipQuiet {
+		t.Fatalf("continuation segment must not re-run ignore_first_message, got %+v", r)
+	}
+
+	appMsgs := []source.RawMessage{
+		{ID: 1, Seq: 1, Role: "user", Text: "normal text"},
+	}
+	if r := envelope.ProcessSession(appMsgs, cfg, envelope.SessionOptions{SessionApp: "probe-bot"}); !r.SkipQuiet || r.SkipReason != "ignore_app" {
+		t.Fatalf("expected ignore_app skip on seq=1 head, got %+v", r)
+	}
+}

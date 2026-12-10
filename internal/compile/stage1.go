@@ -491,8 +491,8 @@ func processCandidateSession(
 			return changed, nil
 		}
 
-		// If retrying from session head (seq == 0), still honor Step 1 head skip.
-		if prev.FirstSeq == 0 && len(retryRaw) > 0 && retryRaw[0].Seq == 0 {
+		// If retrying from session head (no preceding prefix messages), still honor Step 1 head skip even when initial seq >= 1.
+		if len(prefix) == 0 && len(retryRaw) > 0 && (!hasFirst || firstEp.FirstSeq == prev.FirstSeq) {
 			envHead := envelope.ProcessSession(batch.Messages, cfg, envelope.SessionOptions{
 				SessionApp:     cand.App,
 				PersonaMode:    personaMode,
