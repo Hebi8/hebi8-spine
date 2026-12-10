@@ -13,11 +13,12 @@ import (
 // Provide NodeID and optional NodeName + SessionKey so both hex node_id and human node_name anchors match,
 // or provide an exact Anchor string.
 type RedactionSource struct {
-	NodeID     string
-	NodeName   string
-	SessionKey string
-	Anchor     string
-	Reason     string
+	NodeID         string
+	NodeName       string
+	ExtraNodeNames []string
+	SessionKey     string
+	Anchor         string
+	Reason         string
 }
 
 // RedactionReport summarizes all records modified across the 5-level cascade (doc 02 §IV.4).
@@ -46,6 +47,15 @@ func (s RedactionSource) prefixes() []string {
 		}
 		if s.NodeName != "" && s.NodeName != s.NodeID {
 			out = append(out, fmt.Sprintf("h8c://%s/%s", s.NodeName, s.SessionKey))
+		}
+		for _, extra := range s.ExtraNodeNames {
+			extra = strings.TrimSpace(extra)
+			if extra != "" && extra != s.NodeID && extra != s.NodeName {
+				p := fmt.Sprintf("h8c://%s/%s", extra, s.SessionKey)
+				if !slices.Contains(out, p) {
+					out = append(out, p)
+				}
+			}
 		}
 	}
 	return out

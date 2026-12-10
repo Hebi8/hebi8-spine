@@ -86,24 +86,17 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, opts Optio
 	}
 
 	reader := opts.Reader
+	var readerInitErr error
 	if reader == nil && (cfg.Source.Driver != "" || cfg.Source.ControlSock != "" || cfg.Source.JSONLDir != "") {
 		if r, rerr := source.NewReader(cfg.Source); rerr == nil {
 			reader = r
-		} else if !opts.Stage0Only {
-			return res, rerr
+		} else {
+			readerInitErr = rerr
 		}
-	}
-
-	gen := opts.Generator
-	if gen == nil && !opts.Stage0Only && cfg.LLM.Driver != "" {
-		g, gerr := llm.NewGenerator(cfg.LLM, paths)
-		if gerr != nil {
-			return res, gerr
-		}
-		gen = g
 	}
 
 	// Stage 0: 0-LLM deterministic inbox/outbox ledger + late session_bind + MCP 6h back-binding + expiration.
+	// Always runs before Stage 1 even when source/LLM initialization fails so CLI records & handoffs commit cleanly.
 	s0, err := runStage0(ctx, w, paths, cfg, reader, nowMs, opts.DryRun)
 	if err != nil {
 		return res, err
@@ -114,15 +107,32 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, opts Optio
 	res.Stage0Rebound = s0.Rebound
 	res.Stage0Backbound = s0.Backbound
 	stateChanged := s0.StateDirty
+	lastStage0FP := captureStage0InputFingerprint(paths)
 
 	// Stage 1: Forgotten redaction, incremental episode extraction, and per-(day_local, domain) trunk folding.
+	var stage1Err error
 	if !opts.Stage0Only {
-		s1Changed, err := runStage1(ctx, w, paths, cfg, reader, gen, opts, nowMs, &res)
-		if err != nil {
-			return res, err
-		}
-		if s1Changed {
-			stateChanged = true
+		if readerInitErr != nil {
+			stage1Err = readerInitErr
+		} else {
+			gen := opts.Generator
+			if gen == nil && cfg.LLM.Driver != "" {
+				g, gerr := llm.NewGenerator(cfg.LLM, paths)
+				if gerr != nil {
+					stage1Err = gerr
+				} else {
+					gen = g
+				}
+			}
+			if stage1Err == nil {
+				s1Changed, err := runStage1(ctx, w, paths, cfg, reader, gen, opts, nowMs, &lastStage0FP, &res)
+				if s1Changed {
+					stateChanged = true
+				}
+				if err != nil {
+					stage1Err = err
+				}
+			}
 		}
 	}
 
@@ -131,16 +141,24 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, opts Optio
 	if opts.DryRun {
 		revStr, _, _ := w.GetMeta(ctx, "rev")
 		res.NewRev, _ = strconv.ParseInt(revStr, 10, 64)
-		return res, nil
+		return res, stage1Err
 	}
 
 	// Export 10-table snapshot if state changed OR installed snapshot.db lags behind spine.db.
+	// Executed even when Stage 1 encountered an error (e.g., h8c control.sock offline) so
+	// Stage 0 explicit records/handoffs are never stranded without a published snapshot.
 	spineEpoch, _, err := w.GetMeta(ctx, "epoch")
 	if err != nil {
+		if stage1Err != nil {
+			return res, stage1Err
+		}
 		return res, err
 	}
 	spineRevStr, _, err := w.GetMeta(ctx, "rev")
 	if err != nil {
+		if stage1Err != nil {
+			return res, stage1Err
+		}
 		return res, err
 	}
 	spineRev, _ := strconv.ParseInt(spineRevStr, 10, 64)
@@ -155,9 +173,13 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, opts Optio
 	}
 
 	if needExport {
-		meta, err := w.ExportSnapshot(ctx)
-		if err != nil {
-			return res, err
+		meta, exportErr := w.ExportSnapshot(ctx)
+		if exportErr != nil {
+			if stage1Err != nil {
+				res.Warnings = append(res.Warnings, "export snapshot after stage1 error: "+exportErr.Error())
+				return res, stage1Err
+			}
+			return res, exportErr
 		}
 		res.NewRev = meta.Rev
 		res.SnapshotExported = true
@@ -168,7 +190,7 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, opts Optio
 		res.Warnings = append(res.Warnings, "prune local outbox: "+err.Error())
 	}
 
-	return res, nil
+	return res, stage1Err
 }
 
 func pruneLocalOutboxFromInstalledSnapshot(ctx context.Context, paths config.Paths) error {

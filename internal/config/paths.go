@@ -76,9 +76,12 @@ func (p Paths) LatestSnapshotZst() string { return filepath.Join(p.SnapshotsDir(
 func (p Paths) LatestSnapshotMeta() string {
 	return filepath.Join(p.SnapshotsDir(), "latest.meta.json")
 }
-func (p Paths) OutboxFile() string    { return filepath.Join(p.DataDir, "outbox.jsonl") }
-func (p Paths) OutboxLock() string    { return filepath.Join(p.DataDir, "outbox.lock") }
-func (p Paths) LogsDir() string       { return filepath.Join(p.DataDir, "logs") }
+func (p Paths) OutboxFile() string { return filepath.Join(p.DataDir, "outbox.jsonl") }
+func (p Paths) OutboxLock() string { return filepath.Join(p.DataDir, "outbox.lock") }
+func (p Paths) LogsDir() string    { return filepath.Join(p.DataDir, "logs") }
+func (p Paths) SourceWatermarksFile() string {
+	return filepath.Join(p.DataDir, "source-watermarks.json")
+}
 func (p Paths) SnapshotDB() string    { return filepath.Join(p.CacheDir, "snapshot.db") }
 func (p Paths) SyncLock() string      { return filepath.Join(p.CacheDir, "sync.lock") }
 func (p Paths) SyncStateFile() string { return filepath.Join(p.CacheDir, "sync.state.json") }

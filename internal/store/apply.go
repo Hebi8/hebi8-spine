@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -117,25 +118,8 @@ func (w *Writer) ApplyOutboxOps(ctx context.Context, cfg *config.Config, ops []o
 func ApplySingleOp(ctx context.Context, tx *sql.Tx, cfg *config.Config, op outbox.Op, nowMs int64) error {
 	switch op.Kind {
 	case outbox.KindSessionBind:
-		var p outbox.SessionBindPayload
-		if err := json.Unmarshal(op.Payload, &p); err != nil {
-			return fmt.Errorf("decode session_bind payload: %w", err)
-		}
-		if p.BoundAt <= 0 {
-			p.BoundAt = op.CreatedAt
-		}
-		return UpsertSessionBinding(ctx, tx, cfg, SessionBindingInput{
-			NodeID:        p.NodeID,
-			NodeName:      p.NodeName,
-			SessionKey:    p.SessionKey,
-			Host:          p.Host,
-			HostSessionID: p.HostSessionID,
-			Scope:         p.Scope,
-			Domain:        p.Domain,
-			ParentRef:     p.ParentRef,
-			PersonaMode:   p.PersonaMode,
-			BoundAt:       p.BoundAt,
-		})
+		_, err := ApplySessionBindWithLateCorrection(ctx, tx, cfg, op, nowMs)
+		return err
 
 	case outbox.KindRule:
 		var p outbox.RulePayload
@@ -279,6 +263,340 @@ func ApplySingleOp(ctx context.Context, tx *sql.Tx, cfg *config.Config, op outbo
 	default:
 		return fmt.Errorf("unsupported outbox op kind %q", op.Kind)
 	}
+}
+
+// ApplySessionBindWithLateCorrection applies session_bind monotonically on bound_at and performs
+// doc 02 §I.2 late correction/redaction when a new or updated authoritative binding changes
+// (scope, domain, persona_mode) relative to prior fallback episodes or previous binding.
+// Shared identically by local sync (ApplyOutboxOps) and Hub compile Stage 0.
+func ApplySessionBindWithLateCorrection(ctx context.Context, tx *sql.Tx, cfg *config.Config, op outbox.Op, nowMs int64) (bool, error) {
+	var p outbox.SessionBindPayload
+	if err := json.Unmarshal(op.Payload, &p); err != nil {
+		return false, fmt.Errorf("decode session_bind payload: %w", err)
+	}
+	if p.BoundAt <= 0 {
+		p.BoundAt = op.CreatedAt
+	}
+	if p.BoundAt <= 0 {
+		p.BoundAt = nowMs
+	}
+
+	// Capture existing binding before monotonic upsert so stale bound_at or unchanged attributes never trigger correction.
+	var prevExists bool
+	var prevNodeName, prevScope, prevDomain, prevMode string
+	var prevBoundAt int64
+	qErr := tx.QueryRowContext(ctx, `
+SELECT node_name, scope, domain, persona_mode, bound_at
+FROM session_bindings
+WHERE node_id = ? AND session_key = ?;`, p.NodeID, p.SessionKey).Scan(
+		&prevNodeName, &prevScope, &prevDomain, &prevMode, &prevBoundAt,
+	)
+	if qErr == nil {
+		prevExists = true
+	} else if !errors.Is(qErr, sql.ErrNoRows) {
+		return false, qErr
+	}
+
+	if err := UpsertSessionBinding(ctx, tx, cfg, SessionBindingInput{
+		NodeID:        p.NodeID,
+		NodeName:      p.NodeName,
+		SessionKey:    p.SessionKey,
+		Host:          p.Host,
+		HostSessionID: p.HostSessionID,
+		Scope:         p.Scope,
+		Domain:        p.Domain,
+		ParentRef:     p.ParentRef,
+		PersonaMode:   p.PersonaMode,
+		BoundAt:       p.BoundAt,
+	}); err != nil {
+		return false, err
+	}
+
+	if prevExists {
+		// Stale out-of-order session_bind did not update stored binding; never trigger late correction or redaction.
+		if p.BoundAt < prevBoundAt {
+			return false, nil
+		}
+		// Authoritative attribution (scope, domain, persona_mode) did not change.
+		if prevScope == p.Scope && prevDomain == p.Domain && prevMode == p.PersonaMode {
+			return false, nil
+		}
+	}
+
+	// Inspect existing episodes for (node_id, session_key).
+	rows, err := tx.QueryContext(ctx, `
+SELECT scope, domain, mode, status
+FROM episodes
+WHERE node_id = ? AND session_key = ?;`, p.NodeID, p.SessionKey)
+	if err != nil {
+		return false, err
+	}
+	type epInfo struct {
+		scope, domain, mode, status string
+	}
+	var existing []epInfo
+	for rows.Next() {
+		var e epInfo
+		if err := rows.Scan(&e.scope, &e.domain, &e.mode, &e.status); err != nil {
+			rows.Close()
+			return false, err
+		}
+		existing = append(existing, e)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+
+	var extraNames []string
+	if prevNodeName != "" && prevNodeName != p.NodeName && prevNodeName != p.NodeID {
+		extraNames = append(extraNames, prevNodeName)
+	}
+	prefixes := SessionAnchorPrefixes(p.NodeID, p.NodeName, p.SessionKey, extraNames...)
+
+	if p.PersonaMode == "off" {
+		needRedact := false
+		for _, e := range existing {
+			if e.mode != "off" || e.status != "skipped_quiet" {
+				needRedact = true
+				break
+			}
+		}
+		// Also redact even if notes/rules exist for this session without episodes yet.
+		if !needRedact && hasSessionNotesOrOpenWorks(ctx, tx, prefixes) {
+			needRedact = true
+		}
+		if !needRedact {
+			return false, nil
+		}
+		if _, err := RedactByAnchors(ctx, tx, []RedactionSource{{
+			NodeID:         p.NodeID,
+			NodeName:       p.NodeName,
+			ExtraNodeNames: extraNames,
+			SessionKey:     p.SessionKey,
+			Reason:         "session_bound_off",
+		}}, nowMs); err != nil {
+			return false, fmt.Errorf("late session_bind off redaction: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE episodes
+SET scope = ?, domain = ?, mode = 'off', status = 'skipped_quiet', updated_at = ?
+WHERE node_id = ? AND session_key = ?;`, p.Scope, p.Domain, nowMs, p.NodeID, p.SessionKey); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	if len(existing) == 0 {
+		return false, nil
+	}
+
+	// Mismatch covers scope/domain changes as well as any mode mismatch (including fallback
+	// worker/automated/scheduled/off upgrading to authoritative interactive, or interactive -> worker).
+	mismatch := false
+	for _, e := range existing {
+		if e.scope != p.Scope || e.domain != p.Domain || e.mode != p.PersonaMode {
+			mismatch = true
+			break
+		}
+	}
+	if !mismatch {
+		return false, nil
+	}
+
+	// Update open_works belonging to this session to authoritative scope/domain.
+	if err := rebindSessionOpenWorks(ctx, tx, prefixes, p.Scope, p.Domain); err != nil {
+		return false, err
+	}
+
+	// Retract unreferenced fallback event_notes from this session so L0 becomes dirty and re-folds.
+	if err := RetractUnreferencedSessionNotes(ctx, tx, prefixes, "session_rebound"); err != nil {
+		return false, err
+	}
+
+	// Reset episode watermarks so Stage 1 re-extracts under authoritative scope/domain/mode.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM episodes WHERE node_id = ? AND session_key = ?;`, p.NodeID, p.SessionKey); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// SessionAnchorPrefixes constructs all canonical h8c:// session prefixes for nodeID, nodeName, and optional historical names.
+func SessionAnchorPrefixes(nodeID, nodeName, sessionKey string, extraNodeNames ...string) []string {
+	if sessionKey == "" {
+		return nil
+	}
+	var out []string
+	add := func(node string) {
+		node = strings.TrimSpace(node)
+		if node == "" {
+			return
+		}
+		p := fmt.Sprintf("h8c://%s/%s", node, sessionKey)
+		if !slices.Contains(out, p) {
+			out = append(out, p)
+		}
+	}
+	add(nodeID)
+	add(nodeName)
+	for _, n := range extraNodeNames {
+		add(n)
+	}
+	return out
+}
+
+func hasSessionNotesOrOpenWorks(ctx context.Context, tx *sql.Tx, prefixes []string) bool {
+	if len(prefixes) == 0 {
+		return false
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT anchors_json, COALESCE(authority_anchor, '') FROM event_notes WHERE redacted = 0`)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var anchorsStr, auth string
+			if err := rows.Scan(&anchorsStr, &auth); err != nil {
+				break
+			}
+			if anchorMatchesSources(auth, prefixes) {
+				return true
+			}
+			var anchors []string
+			_ = json.Unmarshal([]byte(anchorsStr), &anchors)
+			for _, a := range anchors {
+				if anchorMatchesSources(a, prefixes) {
+					return true
+				}
+			}
+		}
+	}
+	owRows, err := tx.QueryContext(ctx, `SELECT anchor FROM open_works`)
+	if err == nil {
+		defer owRows.Close()
+		for owRows.Next() {
+			var a string
+			if err := owRows.Scan(&a); err != nil {
+				break
+			}
+			if anchorMatchesSources(a, prefixes) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func rebindSessionOpenWorks(ctx context.Context, tx *sql.Tx, prefixes []string, scope, domain string) error {
+	rows, err := tx.QueryContext(ctx, `SELECT work_key, anchor FROM open_works`)
+	if err != nil {
+		return err
+	}
+	var keys []string
+	for rows.Next() {
+		var k, a string
+		if err := rows.Scan(&k, &a); err != nil {
+			rows.Close()
+			return err
+		}
+		if anchorMatchesSources(a, prefixes) {
+			keys = append(keys, k)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if _, err := tx.ExecContext(ctx, `UPDATE open_works SET scope = ?, domain = ? WHERE work_key = ?;`, scope, domain, k); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RetractUnreferencedSessionNotes retracts un-redacted event_notes matching any session anchor prefix,
+// while leaving notes externally cited via note://<id> in core_files, threads, or pending proposals intact.
+func RetractUnreferencedSessionNotes(ctx context.Context, tx *sql.Tx, prefixes []string, reason string) error {
+	if len(prefixes) == 0 {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `
+SELECT id, anchors_json, COALESCE(authority_anchor, '')
+FROM event_notes
+WHERE retracted = 0 AND redacted = 0;`)
+	if err != nil {
+		return err
+	}
+	var matchedIDs []string
+	for rows.Next() {
+		var id, anchorsStr, auth string
+		if err := rows.Scan(&id, &anchorsStr, &auth); err != nil {
+			rows.Close()
+			return err
+		}
+		hit := anchorMatchesSources(auth, prefixes)
+		if !hit {
+			var anchors []string
+			_ = json.Unmarshal([]byte(anchorsStr), &anchors)
+			for _, a := range anchors {
+				if anchorMatchesSources(a, prefixes) {
+					hit = true
+					break
+				}
+			}
+		}
+		if hit {
+			matchedIDs = append(matchedIDs, id)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(matchedIDs) == 0 {
+		return nil
+	}
+
+	extRefTexts := make([]string, 0, 16)
+	for _, q := range []string{
+		`SELECT content FROM core_files`,
+		`SELECT anchors_json FROM threads`,
+		`SELECT anchors_json FROM proposals WHERE status = 'pending'`,
+	} {
+		r, qerr := tx.QueryContext(ctx, q)
+		if qerr != nil {
+			return qerr
+		}
+		for r.Next() {
+			var s string
+			if err := r.Scan(&s); err != nil {
+				r.Close()
+				return err
+			}
+			extRefTexts = append(extRefTexts, s)
+		}
+		r.Close()
+	}
+
+	for _, id := range matchedIDs {
+		ref := "note://" + id
+		externallyCited := false
+		for _, txt := range extRefTexts {
+			if strings.Contains(txt, ref) {
+				externallyCited = true
+				break
+			}
+		}
+		if externallyCited {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE event_notes
+SET retracted = 1, retracted_reason = ?
+WHERE id = ? AND redacted = 0;`, reason, id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ReadProcessedOps loads all terminal reconciliation records from processed_ops.

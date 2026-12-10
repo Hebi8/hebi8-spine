@@ -55,6 +55,45 @@ func TestSessionQuietSkipAndCompilerSentinel(t *testing.T) {
 	if resProse.SkipQuiet {
 		t.Fatalf("mid-sentence TASK: should not trigger ignore_first_message skip: %+v", resProse)
 	}
+
+	// B1.1: Prose mentioning <!-- h8s:compiler-internal --> in body MUST NOT be skipped!
+	discussSentinelRaw := []source.RawMessage{
+		{ID: 1, Seq: 0, Role: "user", Text: "请核对 <!-- h8s:compiler-internal --> 逻辑，防止误判正常会话。"},
+	}
+	resDiscussRaw := envelope.ProcessSession(discussSentinelRaw, cfg, envelope.SessionOptions{})
+	if resDiscussRaw.SkipQuiet {
+		t.Fatalf("body mention of compiler sentinel must NOT trigger skip: %+v", resDiscussRaw)
+	}
+	discussSentinelWrapped := []source.RawMessage{
+		{ID: 1, Seq: 0, Role: "user", Text: "<USER_REQUEST>\n请核对 <!-- h8s:compiler-internal --> 逻辑\n</USER_REQUEST>\n<ADDITIONAL_METADATA>now</ADDITIONAL_METADATA>"},
+	}
+	resDiscussWrapped := envelope.ProcessSession(discussSentinelWrapped, cfg, envelope.SessionOptions{})
+	if resDiscussWrapped.SkipQuiet {
+		t.Fatalf("wrapped body mention of compiler sentinel must NOT trigger skip: %+v", resDiscussWrapped)
+	}
+
+	// B1.2: Leading compiler sentinel inside <USER_REQUEST> or after <spine_context> + whitespace MUST be skipped!
+	wrappedSentinel := []source.RawMessage{
+		{ID: 1, Seq: 0, Role: "user", Text: "<spine_context>ctx</spine_context>\n<USER_REQUEST>\n  \n" + envelope.CompilerInternalSentinel + "\n## EPISODE METADATA\n</USER_REQUEST>"},
+	}
+	resWrappedSent := envelope.ProcessSession(wrappedSentinel, cfg, envelope.SessionOptions{})
+	if !resWrappedSent.SkipQuiet || resWrappedSent.SkipReason != "compiler_internal" {
+		t.Fatalf("leading compiler sentinel inside USER_REQUEST must skip: %+v", resWrappedSent)
+	}
+
+	// B1.3: Non-head continuation segment (first_seq > 0 or IsContinuation) must NOT run ignore_first_message_regex!
+	contTaskMsgs := []source.RawMessage{
+		{ID: 5, Seq: 4, Role: "user", Text: "TASK: 讨论第二分段任务边界"},
+	}
+	resCont := envelope.ProcessSession(contTaskMsgs, cfg, envelope.SessionOptions{IsContinuation: true})
+	if resCont.SkipQuiet {
+		t.Fatalf("continuation segment must not run ignore_first_message_regex: %+v", resCont)
+	}
+	// PersonaMode=off still skips even on continuation segments.
+	resContOff := envelope.ProcessSession(contTaskMsgs, cfg, envelope.SessionOptions{IsContinuation: true, PersonaMode: "off"})
+	if !resContOff.SkipQuiet || resContOff.SkipReason != "persona_mode_off" {
+		t.Fatalf("persona_mode=off must still skip continuation segment: %+v", resContOff)
+	}
 }
 
 func TestUserRequestUnwrapAgentTakeoverAndSpineContextStrip(t *testing.T) {

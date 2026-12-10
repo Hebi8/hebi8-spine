@@ -49,8 +49,9 @@ type CleanedMessage struct {
 
 // SessionOptions supplies session-level metadata for Step 1 quiet-skip checks.
 type SessionOptions struct {
-	SessionApp  string
-	PersonaMode string // from session_bindings if present ("interactive"|"worker"|"off"|"")
+	SessionApp     string
+	PersonaMode    string // from session_bindings if present ("interactive"|"worker"|"off"|"")
+	IsContinuation bool   // true when processing a non-initial segment (first_seq > 0)
 }
 
 // SessionResult holds the full Step 1-3 deterministic envelope pipeline output.
@@ -73,31 +74,6 @@ func ProcessSession(messages []source.RawMessage, cfg *config.Config, opts Sessi
 		return SessionResult{SkipQuiet: true, SkipReason: "persona_mode_off"}
 	}
 
-	// Non-disableable compiler-internal sentinel check on system messages and first message / first user message.
-	checkedFirstUser := false
-	for i, m := range messages {
-		if i == 0 || strings.EqualFold(m.Role, "system") {
-			if strings.Contains(m.Text, CompilerInternalSentinel) {
-				return SessionResult{SkipQuiet: true, SkipReason: "compiler_internal"}
-			}
-		}
-		if !checkedFirstUser && strings.EqualFold(m.Role, "user") {
-			checkedFirstUser = true
-			if strings.Contains(m.Text, CompilerInternalSentinel) {
-				return SessionResult{SkipQuiet: true, SkipReason: "compiler_internal"}
-			}
-		}
-	}
-
-	if cfg != nil && opts.SessionApp != "" {
-		appLower := strings.ToLower(strings.TrimSpace(opts.SessionApp))
-		for _, ig := range cfg.Source.IgnoreApps {
-			if strings.ToLower(strings.TrimSpace(ig)) == appLower && appLower != "" {
-				return SessionResult{SkipQuiet: true, SkipReason: "ignore_app"}
-			}
-		}
-	}
-
 	var rules config.EnvelopeRulesConfig
 	var scopeRegexes []config.ScopeExtractRegex
 	if cfg != nil {
@@ -105,11 +81,45 @@ func ProcessSession(messages []source.RawMessage, cfg *config.Config, opts Sessi
 		scopeRegexes = cfg.ScopeExtractRegexes
 	}
 
-	if pat := strings.TrimSpace(rules.IgnoreFirstMessageRegex); pat != "" {
-		if re, err := regexp.Compile(pat); err == nil {
-			firstText := firstUserUnwrappedText(messages)
-			if matchAtHeadEnvelope(re, firstText) {
-				return SessionResult{SkipQuiet: true, SkipReason: "ignore_first_message"}
+	// Session-level Step 1 checks (compiler sentinel, ignore_apps, ignore_first_message_regex)
+	// apply strictly at the session head (first_seq == 0 and not a continuation segment).
+	isSessionHead := !opts.IsContinuation && messages[0].Seq == 0
+	if isSessionHead {
+		// Non-disableable compiler-internal sentinel check strictly on first-line prefix
+		// after stripping <spine_context>, unwrapping <USER_REQUEST>, and trimming leading whitespace.
+		checkedFirstUser := false
+		for i, m := range messages {
+			if i == 0 && hasLeadingCompilerSentinel(m.Text) {
+				return SessionResult{SkipQuiet: true, SkipReason: "compiler_internal"}
+			}
+			if strings.EqualFold(m.Role, "system") && hasLeadingCompilerSentinel(m.Text) {
+				return SessionResult{SkipQuiet: true, SkipReason: "compiler_internal"}
+			}
+			if !checkedFirstUser && strings.EqualFold(m.Role, "user") &&
+				!strings.EqualFold(strings.TrimSpace(m.Kind), "meta") && strings.TrimSpace(m.Sidechain) == "" {
+				checkedFirstUser = true
+				if hasLeadingCompilerSentinel(m.Text) {
+					return SessionResult{SkipQuiet: true, SkipReason: "compiler_internal"}
+				}
+				break
+			}
+		}
+
+		if cfg != nil && opts.SessionApp != "" {
+			appLower := strings.ToLower(strings.TrimSpace(opts.SessionApp))
+			for _, ig := range cfg.Source.IgnoreApps {
+				if strings.ToLower(strings.TrimSpace(ig)) == appLower && appLower != "" {
+					return SessionResult{SkipQuiet: true, SkipReason: "ignore_app"}
+				}
+			}
+		}
+
+		if pat := strings.TrimSpace(rules.IgnoreFirstMessageRegex); pat != "" {
+			if re, err := regexp.Compile(pat); err == nil {
+				firstText := firstUserUnwrappedText(messages)
+				if matchAtHeadEnvelope(re, firstText) {
+					return SessionResult{SkipQuiet: true, SkipReason: "ignore_first_message"}
+				}
 			}
 		}
 	}
@@ -180,9 +190,19 @@ func compileRegexList(patterns []string) []*regexp.Regexp {
 	return out
 }
 
+func hasLeadingCompilerSentinel(raw string) bool {
+	t := stripSpineContext(raw)
+	if inner, ok := unwrapUserRequest(t); ok {
+		t = inner
+	}
+	trimmed := strings.TrimLeft(t, " \t\r\n\ufeff")
+	return strings.HasPrefix(trimmed, CompilerInternalSentinel)
+}
+
 func firstUserUnwrappedText(messages []source.RawMessage) string {
 	for _, m := range messages {
-		if strings.EqualFold(m.Role, "user") {
+		if strings.EqualFold(m.Role, "user") &&
+			!strings.EqualFold(strings.TrimSpace(m.Kind), "meta") && strings.TrimSpace(m.Sidechain) == "" {
 			t := stripSpineContext(m.Text)
 			if inner, ok := unwrapUserRequest(t); ok {
 				return strings.TrimSpace(inner)

@@ -8,16 +8,20 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // JSONLReader reads standard JSONL transcript files from a local directory,
 // emitting provenance anchors of the form jsonl://<rel_path>#L<1-based-line>.
 type JSONLReader struct {
-	dir string
+	dir      string
+	mu       sync.Mutex
+	warnings []string
 }
 
 // NewJSONLReader constructs a JSONL directory transcript adapter.
@@ -27,6 +31,24 @@ func NewJSONLReader(dir string) *JSONLReader {
 
 // SourceID returns "jsonl".
 func (r *JSONLReader) SourceID() string { return "jsonl" }
+
+// DrainWarnings returns and clears accumulated non-fatal read/parse warnings.
+func (r *JSONLReader) DrainWarnings() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.warnings) == 0 {
+		return nil
+	}
+	out := append([]string(nil), r.warnings...)
+	r.warnings = nil
+	return out
+}
+
+func (r *JSONLReader) recordWarning(msg string) {
+	r.mu.Lock()
+	r.warnings = append(r.warnings, msg)
+	r.mu.Unlock()
+}
 
 type jsonlRecord struct {
 	ID           int64      `json:"id,omitempty"`
@@ -63,7 +85,11 @@ func (r *JSONLReader) ScanCandidates(ctx context.Context, sinceUnixMs int64) ([]
 	var relPaths []string
 	err := filepath.WalkDir(r.dir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return walkErr
+			if path == r.dir {
+				return walkErr
+			}
+			r.recordWarning(fmt.Sprintf("jsonl: skip unreadable path %s: %v", path, walkErr))
+			return nil
 		}
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -74,7 +100,8 @@ func (r *JSONLReader) ScanCandidates(ctx context.Context, sinceUnixMs int64) ([]
 		if strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
 			rel, rerr := filepath.Rel(r.dir, path)
 			if rerr != nil {
-				return rerr
+				r.recordWarning(fmt.Sprintf("jsonl: skip path %s: %v", path, rerr))
+				return nil
 			}
 			relPaths = append(relPaths, filepath.ToSlash(rel))
 		}
@@ -91,9 +118,13 @@ func (r *JSONLReader) ScanCandidates(ctx context.Context, sinceUnixMs int64) ([]
 			return nil, ctx.Err()
 		}
 		fullPath := filepath.Join(r.dir, filepath.FromSlash(rel))
-		cand, _, err := r.readFile(rel, fullPath)
+		cand, msgs, err := r.readFile(rel, fullPath)
 		if err != nil {
-			return nil, err
+			r.recordWarning(fmt.Sprintf("jsonl: skip unreadable file %s: %v", rel, err))
+			continue
+		}
+		if len(msgs) == 0 {
+			continue
 		}
 		if sinceUnixMs > 0 && cand.UpdatedAtMs > 0 && cand.UpdatedAtMs < sinceUnixMs {
 			continue
@@ -121,6 +152,20 @@ func (r *JSONLReader) LoadMessages(ctx context.Context, ref SessionRef, afterMsg
 	}
 	fullPath := filepath.Join(r.dir, filepath.FromSlash(cleanRel))
 	info, err := os.Stat(fullPath)
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		if unescaped, uerr := url.PathUnescape(cleanRel); uerr == nil && unescaped != cleanRel {
+			uClean := filepath.ToSlash(filepath.Clean(unescaped))
+			if !strings.HasPrefix(uClean, "../") && uClean != ".." && !filepath.IsAbs(unescaped) {
+				uFull := filepath.Join(r.dir, filepath.FromSlash(uClean))
+				if uInfo, uStatErr := os.Stat(uFull); uStatErr == nil {
+					cleanRel = uClean
+					fullPath = uFull
+					info = uInfo
+					err = nil
+				}
+			}
+		}
+	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return MessageBatch{Unavailable: true}, fmt.Errorf("%w: jsonl file %q not found", ErrSessionUnavailable, cleanRel)
@@ -176,15 +221,28 @@ func (r *JSONLReader) readFile(relPath, fullPath string) (SessionCandidate, []Ra
 	lineNum := int64(0)
 	seqCounter := int64(0)
 
+	escapedLocator := escapeJSONLLocator(relPath)
+
 	for {
 		rawLine, rerr := br.ReadBytes('\n')
 		if len(rawLine) > 0 {
+			// Ignore incomplete trailing line without '\n' (in-flight write).
+			if errors.Is(rerr, io.EOF) && rawLine[len(rawLine)-1] != '\n' {
+				break
+			}
 			lineNum++
 			trimmed := strings.TrimSpace(string(rawLine))
 			if trimmed != "" {
 				var rec jsonlRecord
 				if err := json.Unmarshal([]byte(trimmed), &rec); err != nil {
-					return SessionCandidate{}, nil, fmt.Errorf("parse %s line %d: %w", relPath, lineNum, err)
+					r.recordWarning(fmt.Sprintf("jsonl: skip corrupt line %s:%d: %v", relPath, lineNum, err))
+					if rerr != nil {
+						if errors.Is(rerr, io.EOF) {
+							break
+						}
+						return SessionCandidate{}, nil, fmt.Errorf("read %s: %w", relPath, rerr)
+					}
+					continue
 				}
 				if rec.NodeID != "" && nodeID == "local" {
 					nodeID = rec.NodeID
@@ -242,7 +300,7 @@ func (r *JSONLReader) readFile(relPath, fullPath string) (SessionCandidate, []Ra
 					Truncated:    rec.Truncated,
 					CallsDropped: rec.CallsDropped,
 					Model:        rec.Model,
-					Anchor:       fmt.Sprintf("jsonl://%s#L%d", relPath, lineNum),
+					Anchor:       fmt.Sprintf("jsonl://%s#L%d", escapedLocator, lineNum),
 					ScopeHint:    rec.Scope,
 				})
 			}
@@ -280,4 +338,16 @@ func (r *JSONLReader) readFile(relPath, fullPath string) (SessionCandidate, []Ra
 		MessageCount: int64(len(msgs)),
 	}
 	return cand, msgs, nil
+}
+
+// escapeJSONLLocator URL-path-escapes each slash-separated segment of relPath and escapes commas
+// so filenames containing spaces, brackets, or commas always produce valid no-whitespace anchors.
+func escapeJSONLLocator(relPath string) string {
+	parts := strings.Split(filepath.ToSlash(relPath), "/")
+	for i, p := range parts {
+		escaped := url.PathEscape(p)
+		escaped = strings.ReplaceAll(escaped, ",", "%2C")
+		parts[i] = escaped
+	}
+	return strings.Join(parts, "/")
 }

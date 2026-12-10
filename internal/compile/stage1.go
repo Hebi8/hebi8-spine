@@ -18,13 +18,16 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/envelope"
 	"github.com/Hebi8/hebi8-spine/internal/guard"
 	"github.com/Hebi8/hebi8-spine/internal/llm"
-	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/source"
 	"github.com/Hebi8/hebi8-spine/internal/store"
 	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
 
-const maxEpisodeRetries = 3
+const (
+	maxEpisodeRetries       = 3
+	maxEpisodeChunkMessages = 40
+	maxEpisodeChunkRunes    = 24000
+)
 
 type prevEpisodeState struct {
 	FirstSeq    int64
@@ -38,12 +41,40 @@ type prevEpisodeState struct {
 	RetryCount  int
 }
 
+type firstEpisodeState struct {
+	FirstSeq int64
+	Mode     string
+	Status   string
+	Scope    string
+	Domain   string
+}
+
+type episodeChunk struct {
+	Raw     []source.RawMessage
+	Cleaned []envelope.CleanedMessage
+}
+
 type sessionBindingRow struct {
 	NodeID      string
 	NodeName    string
 	Scope       string
 	Domain      string
 	PersonaMode string
+}
+
+type warningDrainer interface {
+	DrainWarnings() []string
+}
+
+func drainReaderWarnings(reader source.Reader, paths config.Paths, nowMs int64, res *Result) {
+	wd, ok := reader.(warningDrainer)
+	if !ok {
+		return
+	}
+	for _, w := range wd.DrainWarnings() {
+		res.Warnings = append(res.Warnings, w)
+		appendCompileLog(paths, nowMs, "source_warning", map[string]any{"warning": w})
+	}
 }
 
 // runStage1 executes forgotten tombstone redaction, incremental episode extraction with
@@ -58,13 +89,23 @@ func runStage1(
 	gen llm.Generator,
 	opts Options,
 	nowMs int64,
+	lastStage0FP *stage0InputFingerprint,
 	res *Result,
 ) (bool, error) {
 	stateChanged := false
 
+	watermarks := loadSourceWatermarks(paths.SourceWatermarksFile())
+	if !opts.DryRun {
+		defer func() {
+			if err := watermarks.Save(); err != nil {
+				res.Warnings = append(res.Warnings, "save source watermarks: "+err.Error())
+			}
+		}()
+	}
+
 	// 1. Forgotten Tombstone In-Place Redaction via Reader.ScanForgotten.
 	if reader != nil {
-		redactedCount, err := processForgotten(ctx, w, paths, reader, nowMs, opts.DryRun, res)
+		redactedCount, err := processForgotten(ctx, w, paths, reader, watermarks, nowMs, opts.DryRun, res)
 		if err != nil {
 			return stateChanged, err
 		}
@@ -78,6 +119,7 @@ func runStage1(
 	if reader != nil {
 		sinceMs := parseSinceMs(cfg.Source.Since)
 		candidates, err := reader.ScanCandidates(ctx, sinceMs)
+		drainReaderWarnings(reader, paths, nowMs, res)
 		if err != nil {
 			return stateChanged, fmt.Errorf("scan candidates: %w", err)
 		}
@@ -108,35 +150,35 @@ func runStage1(
 			}
 
 			// Check if candidate has new activity or is eligible for retry.
-			if hasPrev {
-				if prev.Status == "quarantined" {
-					continue
-				}
-				if prev.Status != "retry_pending" {
-					hasNewByTime := cand.UpdatedAtMs > prev.LastMsgTime
-					hasNewByCount := cand.MessageCount > prev.LastMsgID || cand.MessageCount > prev.LastSeq+1
-					if !hasNewByTime && !hasNewByCount {
-						continue
+			// Never compare list-level cand.MessageCount (e.g., Wake step_count) against prev.LastSeq+1 or prev.LastMsgID!
+			// Also allow quarantined sessions to resume compiling newly arrived messages (seq > quarantined.LastSeq).
+			if hasPrev && prev.Status != "retry_pending" {
+				wm, hasWM := watermarks.Get(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey)
+				var hasNew bool
+				if hasWM {
+					highTime := prev.LastMsgTime
+					if wm.UpdatedAtMs > highTime {
+						highTime = wm.UpdatedAtMs
 					}
+					hasNew = cand.UpdatedAtMs > highTime || cand.MessageCount != wm.MessageCount
+				} else {
+					hasNew = cand.UpdatedAtMs > prev.LastMsgTime
+					if !hasNew && cand.UpdatedAtMs == 0 && prev.LastMsgTime == 0 {
+						hasNew = cand.MessageCount > prev.LastSeq+1
+					}
+				}
+				if !hasNew {
+					continue
 				}
 			}
 
-			res.EpisodesScanned++
-			changed, err := processCandidateSession(ctx, w, paths, cfg, reader, gen, cand, prev, hasPrev, opts.DryRun, nowMs, res)
+			changed, err := processCandidateSession(ctx, w, paths, cfg, reader, gen, watermarks, cand, prev, hasPrev, sinceMs, opts.DryRun, nowMs, lastStage0FP, res)
+			drainReaderWarnings(reader, paths, nowMs, res)
 			if err != nil {
 				return stateChanged, err
 			}
 			if changed {
 				stateChanged = true
-			}
-
-			// Inter-unit Stage 0 yield: ensure newly arrived inbox/ ops flush promptly without starvation.
-			if !opts.DryRun {
-				if yieldChanged, yerr := yieldStage0IfInboxPresent(ctx, w, paths, cfg, reader, nowMs, res); yerr != nil {
-					return stateChanged, yerr
-				} else if yieldChanged {
-					stateChanged = true
-				}
 			}
 		}
 	}
@@ -161,6 +203,7 @@ func processForgotten(
 	w *store.Writer,
 	paths config.Paths,
 	reader source.Reader,
+	watermarks *sourceWatermarkStore,
 	nowMs int64,
 	dryRun bool,
 	res *Result,
@@ -196,7 +239,11 @@ func processForgotten(
 		if !f.Purged && !f.PendingForget {
 			continue
 		}
-		prefixes := sessionAnchorPrefixes(f.NodeID, f.NodeName, f.SessionKey)
+		histNames, err := loadHistoricalNodeNames(ctx, w.DB(), f.NodeID)
+		if err != nil {
+			return 0, err
+		}
+		prefixes := store.SessionAnchorPrefixes(f.NodeID, f.NodeName, f.SessionKey, histNames...)
 		allKnown := len(prefixes) > 0
 		for _, p := range prefixes {
 			if !existing[p] {
@@ -212,10 +259,11 @@ func processForgotten(
 			reason = "h8c_pending_forget"
 		}
 		sources = append(sources, store.RedactionSource{
-			NodeID:     f.NodeID,
-			NodeName:   f.NodeName,
-			SessionKey: f.SessionKey,
-			Reason:     reason,
+			NodeID:         f.NodeID,
+			NodeName:       f.NodeName,
+			ExtraNodeNames: histNames,
+			SessionKey:     f.SessionKey,
+			Reason:         reason,
 		})
 	}
 	if len(sources) == 0 {
@@ -245,7 +293,35 @@ func processForgotten(
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	for _, src := range sources {
+		watermarks.Delete(reader.SourceID(), src.NodeID, src.SessionKey)
+	}
 	return len(sources), nil
+}
+
+func loadHistoricalNodeNames(ctx context.Context, db *sql.DB, nodeID string) ([]string, error) {
+	if strings.TrimSpace(nodeID) == "" {
+		return nil, nil
+	}
+	rows, err := db.QueryContext(ctx, `
+SELECT DISTINCT node_name
+FROM session_bindings
+WHERE node_id = ? AND node_name <> '';`, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		if t := strings.TrimSpace(n); t != "" {
+			names = append(names, t)
+		}
+	}
+	return names, rows.Err()
 }
 
 func processCandidateSession(
@@ -255,19 +331,100 @@ func processCandidateSession(
 	cfg *config.Config,
 	reader source.Reader,
 	gen llm.Generator,
+	watermarks *sourceWatermarkStore,
 	cand source.SessionCandidate,
 	prev prevEpisodeState,
 	hasPrev bool,
+	sinceMs int64,
 	dryRun bool,
 	nowMs int64,
+	lastStage0FP *stage0InputFingerprint,
 	res *Result,
 ) (bool, error) {
-	// Load incremental messages with after=last_msg_id and prefix_hash self-healing fallback.
-	var unitMsgs []source.RawMessage
+	binding, hasBinding, err := loadSessionBinding(ctx, w.DB(), cand.Ref.NodeID, cand.Ref.SessionKey)
+	if err != nil {
+		return false, err
+	}
+	personaMode := ""
+	if hasBinding {
+		personaMode = binding.PersonaMode
+	}
+
+	var firstEp firstEpisodeState
+	var hasFirst bool
+	if hasPrev {
+		firstEp, hasFirst, err = loadFirstEpisode(ctx, w.DB(), reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey)
+		if err != nil {
+			return false, err
+		}
+	}
+
+	var chunks []episodeChunk
 	var priorRaw []source.RawMessage
+	var basePrefixHash string
 	var contentRev int64
-	var newPrefixHash string
+	var extractedScope string
 	sourceRewritten := false
+
+	handleFullHeadLoad := func(allMsgs []source.RawMessage, rev int64, rewritten bool) (bool, bool, error) {
+		if len(allMsgs) == 0 {
+			return false, true, nil
+		}
+		envHead := envelope.ProcessSession(allMsgs, cfg, envelope.SessionOptions{
+			SessionApp:     cand.App,
+			PersonaMode:    personaMode,
+			IsContinuation: false,
+		})
+		if envHead.Empty {
+			return false, true, nil
+		}
+		if envHead.SkipQuiet {
+			res.EpisodesScanned++
+			res.EpisodesSkipped++
+			if dryRun {
+				return false, true, nil
+			}
+			scope, domain, mode := resolveEpisodeAttribution(cfg, cand, binding, hasBinding, envHead)
+			changed, uerr := upsertSkippedRange(ctx, w, reader.SourceID(), cand, allMsgs, "", rev, scope, domain, mode, nowMs, rewritten)
+			if uerr != nil {
+				return false, true, uerr
+			}
+			watermarks.Set(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey, cand.UpdatedAtMs, cand.MessageCount)
+			return changed, true, nil
+		}
+
+		// B3: Message-level source.since trimming on first compile (or full rewrite).
+		if sinceMs > 0 {
+			cutIdx, hasAnyTS := findSinceCutoff(allMsgs, sinceMs)
+			if hasAnyTS && cutIdx < 0 {
+				// All timestamped messages precede source.since: seal skipped_quiet watermark (keep non-automated mode!).
+				res.EpisodesScanned++
+				res.EpisodesSkipped++
+				if dryRun {
+					return false, true, nil
+				}
+				scope, domain, mode := resolveEpisodeAttribution(cfg, cand, binding, hasBinding, envHead)
+				changed, uerr := upsertSkippedRange(ctx, w, reader.SourceID(), cand, allMsgs, "", rev, scope, domain, mode, nowMs, rewritten)
+				if uerr != nil {
+					return false, true, uerr
+				}
+				watermarks.Set(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey, cand.UpdatedAtMs, cand.MessageCount)
+				return changed, true, nil
+			}
+			if cutIdx > 0 {
+				preSince := allMsgs[:cutIdx]
+				priorRaw = tailMessages(preSince, 2)
+				basePrefixHash = chainPrefixHash("", preSince)
+				allMsgs = allMsgs[cutIdx:]
+				envHead.Messages = envHead.Messages[cutIdx:]
+			}
+		}
+
+		extractedScope = envHead.ExtractedScope
+		contentRev = rev
+		chunks = splitEpisodeChunks(allMsgs, envHead.Messages, maxEpisodeChunkMessages, maxEpisodeChunkRunes)
+		return false, false, nil
+	}
 
 	switch {
 	case !hasPrev:
@@ -281,13 +438,10 @@ func processCandidateSession(
 			})
 			return false, nil
 		}
-		if len(batch.Messages) == 0 {
-			// Empty session: skip without inserting an empty episodes row.
-			return false, nil
+		changed, done, herr := handleFullHeadLoad(batch.Messages, batch.Rev, false)
+		if done || herr != nil {
+			return changed, herr
 		}
-		unitMsgs = batch.Messages
-		contentRev = batch.Rev
-		newPrefixHash = chainPrefixHash("", unitMsgs)
 
 	case prev.Status == "retry_pending":
 		batch, err := reader.LoadMessages(ctx, cand.Ref, 0, 0)
@@ -303,23 +457,81 @@ func processCandidateSession(
 		if len(batch.Messages) == 0 {
 			return false, nil
 		}
-		var prefix []source.RawMessage
+
+		var prefix, retryRaw, afterRaw []source.RawMessage
 		for _, m := range batch.Messages {
-			if m.Seq < prev.FirstSeq {
+			switch {
+			case m.Seq < prev.FirstSeq:
 				prefix = append(prefix, m)
-			} else {
-				unitMsgs = append(unitMsgs, m)
+			case m.Seq <= prev.LastSeq:
+				retryRaw = append(retryRaw, m)
+			default:
+				afterRaw = append(afterRaw, m)
 			}
 		}
-		if len(unitMsgs) == 0 {
+		if len(retryRaw) == 0 && len(afterRaw) == 0 {
 			return false, nil
 		}
+
+		// Inherit Step 1 skipped_quiet if session head was automated/off or persona_mode is off.
+		if (hasBinding && binding.PersonaMode == "off") ||
+			(hasFirst && firstEp.FirstSeq < prev.FirstSeq && (firstEp.Mode == "automated" || firstEp.Mode == "off") && firstEp.Status == "skipped_quiet") {
+			combined := append(append([]source.RawMessage(nil), retryRaw...), afterRaw...)
+			res.EpisodesScanned++
+			res.EpisodesSkipped++
+			if dryRun {
+				return false, nil
+			}
+			scope, domain, mode := inheritedSkipAttribution(cfg, cand, binding, hasBinding, firstEp, hasFirst)
+			changed, uerr := upsertSkippedRange(ctx, w, reader.SourceID(), cand, combined, chainPrefixHash("", prefix), batch.Rev, scope, domain, mode, nowMs, false)
+			if uerr != nil {
+				return false, uerr
+			}
+			watermarks.Set(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey, cand.UpdatedAtMs, cand.MessageCount)
+			return changed, nil
+		}
+
+		// If retrying from session head (seq == 0), still honor Step 1 head skip.
+		if prev.FirstSeq == 0 && len(retryRaw) > 0 && retryRaw[0].Seq == 0 {
+			envHead := envelope.ProcessSession(batch.Messages, cfg, envelope.SessionOptions{
+				SessionApp:     cand.App,
+				PersonaMode:    personaMode,
+				IsContinuation: false,
+			})
+			if envHead.SkipQuiet {
+				res.EpisodesScanned++
+				res.EpisodesSkipped++
+				if dryRun {
+					return false, nil
+				}
+				scope, domain, mode := resolveEpisodeAttribution(cfg, cand, binding, hasBinding, envHead)
+				changed, uerr := upsertSkippedRange(ctx, w, reader.SourceID(), cand, batch.Messages, "", batch.Rev, scope, domain, mode, nowMs, false)
+				if uerr != nil {
+					return false, uerr
+				}
+				watermarks.Set(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey, cand.UpdatedAtMs, cand.MessageCount)
+				return changed, nil
+			}
+		}
+
 		priorRaw = tailMessages(prefix, 2)
+		basePrefixHash = chainPrefixHash("", prefix)
 		contentRev = batch.Rev
-		newPrefixHash = chainPrefixHash("", batch.Messages)
+		if len(retryRaw) > 0 {
+			retryCleaned := envelope.CleanMessages(retryRaw, cfg.EnvelopeRules, cfg.ScopeExtractRegexes)
+			extractedScope = firstExtractedScope(retryCleaned)
+			chunks = append(chunks, splitEpisodeChunks(retryRaw, retryCleaned, maxEpisodeChunkMessages, maxEpisodeChunkRunes)...)
+		}
+		if len(afterRaw) > 0 {
+			afterCleaned := envelope.CleanMessages(afterRaw, cfg.EnvelopeRules, cfg.ScopeExtractRegexes)
+			if extractedScope == "" {
+				extractedScope = firstExtractedScope(afterCleaned)
+			}
+			chunks = append(chunks, splitEpisodeChunks(afterRaw, afterCleaned, maxEpisodeChunkMessages, maxEpisodeChunkRunes)...)
+		}
 
 	default:
-		// Normal incremental fetch: after = prev.LastMsgID
+		// Normal incremental fetch for compiled, skipped_quiet, or quarantined (resuming after quarantined.LastSeq).
 		batch, err := reader.LoadMessages(ctx, cand.Ref, prev.LastMsgID, 0)
 		if errors.Is(err, source.ErrSessionUnavailable) || errors.Is(err, source.ErrSessionIncomplete) {
 			return false, nil
@@ -331,6 +543,7 @@ func processCandidateSession(
 			return false, nil
 		}
 
+		var pendingRaw []source.RawMessage
 		needFallback := len(batch.Messages) == 0 || batch.Messages[0].Seq <= prev.LastSeq
 		if needFallback {
 			fullBatch, ferr := reader.LoadMessages(ctx, cand.Ref, 0, 0)
@@ -362,182 +575,312 @@ func processCandidateSession(
 					"prev_hash":   prev.PrefixHash,
 					"actual_hash": actualPrefixHash,
 				})
-				unitMsgs = fullBatch.Messages
-				priorRaw = nil
-				contentRev = fullBatch.Rev
-				newPrefixHash = chainPrefixHash("", fullBatch.Messages)
+				changed, done, herr := handleFullHeadLoad(fullBatch.Messages, fullBatch.Rev, true)
+				if done || herr != nil {
+					return changed, herr
+				}
 			} else {
 				if len(newerMsgs) == 0 {
+					// B2: Confirmed zero new messages despite list metadata change -> advance observed watermark.
+					if !dryRun {
+						if cand.UpdatedAtMs > prev.LastMsgTime {
+							if err := advanceEpisodeLastMsgTime(ctx, w, reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey, prev.FirstSeq, cand.UpdatedAtMs, nowMs); err != nil {
+								return false, err
+							}
+						}
+						watermarks.Set(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey, cand.UpdatedAtMs, cand.MessageCount)
+					}
 					return false, nil
 				}
-				unitMsgs = newerMsgs
+				pendingRaw = newerMsgs
 				priorRaw = tailMessages(prefixMsgs, 2)
+				basePrefixHash = actualPrefixHash
 				contentRev = fullBatch.Rev
-				newPrefixHash = chainPrefixHash("", fullBatch.Messages)
 			}
 		} else {
 			// Fast incremental path succeeded!
-			unitMsgs = batch.Messages
+			pendingRaw = batch.Messages
 			contentRev = batch.Rev
-			newPrefixHash = chainPrefixHash(prev.PrefixHash, unitMsgs)
-
-			// Fetch last 2 messages of previous segment as read-only prior_context.
+			basePrefixHash = prev.PrefixHash
 			priorRaw = fetchPriorContext(ctx, reader, cand.Ref, prev.LastMsgID, prev.LastSeq)
 		}
+
+		if !sourceRewritten {
+			if len(pendingRaw) == 0 {
+				return false, nil
+			}
+			// B1: Inherit session-level Step 1 skipped_quiet from first episode (mode IN ('automated','off')) or persona_mode=='off'.
+			if (hasBinding && binding.PersonaMode == "off") ||
+				(hasFirst && (firstEp.Mode == "automated" || firstEp.Mode == "off") && firstEp.Status == "skipped_quiet") {
+				res.EpisodesScanned++
+				res.EpisodesSkipped++
+				if dryRun {
+					return false, nil
+				}
+				scope, domain, mode := inheritedSkipAttribution(cfg, cand, binding, hasBinding, firstEp, hasFirst)
+				changed, uerr := upsertSkippedRange(ctx, w, reader.SourceID(), cand, pendingRaw, basePrefixHash, contentRev, scope, domain, mode, nowMs, false)
+				if uerr != nil {
+					return false, uerr
+				}
+				watermarks.Set(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey, cand.UpdatedAtMs, cand.MessageCount)
+				return changed, nil
+			}
+
+			// Continuation segment: do NOT re-run session-head Step 1 rules (ignore_first_message_regex / sentinel).
+			envRes := envelope.ProcessSession(pendingRaw, cfg, envelope.SessionOptions{
+				SessionApp:     cand.App,
+				PersonaMode:    personaMode,
+				IsContinuation: true,
+			})
+			if envRes.Empty {
+				return false, nil
+			}
+			if envRes.SkipQuiet {
+				res.EpisodesScanned++
+				res.EpisodesSkipped++
+				if dryRun {
+					return false, nil
+				}
+				scope, domain, mode := resolveEpisodeAttribution(cfg, cand, binding, hasBinding, envRes)
+				changed, uerr := upsertSkippedRange(ctx, w, reader.SourceID(), cand, pendingRaw, basePrefixHash, contentRev, scope, domain, mode, nowMs, false)
+				if uerr != nil {
+					return false, uerr
+				}
+				watermarks.Set(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey, cand.UpdatedAtMs, cand.MessageCount)
+				return changed, nil
+			}
+			extractedScope = envRes.ExtractedScope
+			chunks = splitEpisodeChunks(pendingRaw, envRes.Messages, maxEpisodeChunkMessages, maxEpisodeChunkRunes)
+		}
 	}
 
-	if len(unitMsgs) == 0 {
+	if len(chunks) == 0 {
 		return false, nil
 	}
 
-	// Load authoritative session binding if present.
-	binding, hasBinding, err := loadSessionBinding(ctx, w.DB(), cand.Ref.NodeID, cand.Ref.SessionKey)
-	if err != nil {
-		return false, err
-	}
+	runningPrefixHash := basePrefixHash
+	curPriorRaw := priorRaw
+	allSettled := true
+	anyChanged := false
 
-	// Step 1-3 deterministic envelope cleaning.
-	personaMode := ""
-	if hasBinding {
-		personaMode = binding.PersonaMode
-	}
-	envRes := envelope.ProcessSession(unitMsgs, cfg, envelope.SessionOptions{
-		SessionApp:  cand.App,
-		PersonaMode: personaMode,
-	})
-	if envRes.Empty {
-		return false, nil
-	}
-
-	// Determine authoritative scope, domain, mode.
-	scope, domain, mode := resolveEpisodeAttribution(cfg, cand, binding, hasBinding, envRes)
-
-	firstSeq := unitMsgs[0].Seq
-	lastSeq := unitMsgs[len(unitMsgs)-1].Seq
-	firstMsgID := unitMsgs[0].ID
-	lastMsgID := unitMsgs[len(unitMsgs)-1].ID
-	if firstMsgID < 1 {
-		firstMsgID = 1
-	}
-	if lastMsgID < firstMsgID {
-		lastMsgID = firstMsgID
-	}
-	var lastMsgTime int64
-	for _, m := range unitMsgs {
-		if m.Time > lastMsgTime {
-			lastMsgTime = m.Time
+	for idx, ch := range chunks {
+		if ctx.Err() != nil {
+			return anyChanged, ctx.Err()
 		}
-	}
-	if lastMsgTime <= 0 {
-		lastMsgTime = cand.UpdatedAtMs
-	}
-	occurredAt := lastMsgTime
-	if occurredAt <= 0 {
-		occurredAt = nowMs
-	}
+		res.EpisodesScanned++
+		runningPrefixHash = chainPrefixHash(runningPrefixHash, ch.Raw)
+		isLastChunk := idx == len(chunks)-1
+		chunkSourceRewritten := sourceRewritten && idx == 0
 
-	if envRes.SkipQuiet {
-		res.EpisodesSkipped++
+		chunkScopeHint := firstExtractedScope(ch.Cleaned)
+		if chunkScopeHint == "" {
+			chunkScopeHint = extractedScope
+		}
+		envChunk := envelope.SessionResult{
+			ExtractedScope: chunkScopeHint,
+			Messages:       ch.Cleaned,
+		}
+		scope, domain, mode := resolveEpisodeAttribution(cfg, cand, binding, hasBinding, envChunk)
+
+		firstSeq := ch.Raw[0].Seq
+		lastSeq := ch.Raw[len(ch.Raw)-1].Seq
+		firstMsgID := ch.Raw[0].ID
+		lastMsgID := ch.Raw[len(ch.Raw)-1].ID
+		if firstMsgID < 1 {
+			firstMsgID = 1
+		}
+		if lastMsgID < firstMsgID {
+			lastMsgID = firstMsgID
+		}
+		chunkMaxTime := maxMessageTime(ch.Raw)
+		occurredAt := chunkMaxTime
+		if occurredAt <= 0 {
+			occurredAt = cand.UpdatedAtMs
+		}
+		if occurredAt <= 0 {
+			occurredAt = nowMs
+		}
+		epLastMsgTime := chunkMaxTime
+		if isLastChunk && cand.UpdatedAtMs > epLastMsgTime {
+			epLastMsgTime = cand.UpdatedAtMs
+		}
+		if epLastMsgTime <= 0 {
+			epLastMsgTime = occurredAt
+		}
+
+		priorCleaned := envelope.CleanMessages(curPriorRaw, cfg.EnvelopeRules, cfg.ScopeExtractRegexes)
+
+		// Dual-channel extraction gate (Channel A Recall-First + Channel B deduplicated Friction(E)).
+		gateRes := EvaluateGate(cfg, cand, priorCleaned, ch.Cleaned)
+		if !gateRes.Enter {
+			res.EpisodesSkipped++
+			if !dryRun {
+				changed, uerr := upsertSkippedEpisode(ctx, w, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, epLastMsgTime, contentRev, runningPrefixHash, scope, domain, mode, occurredAt, nowMs, chunkSourceRewritten)
+				if uerr != nil {
+					return anyChanged, uerr
+				}
+				if changed {
+					anyChanged = true
+				}
+				if yChanged, yerr := yieldStage0IfInputsChanged(ctx, w, paths, cfg, reader, nowMs, lastStage0FP, res); yerr != nil {
+					return anyChanged, yerr
+				} else if yChanged {
+					anyChanged = true
+				}
+			}
+			curPriorRaw = tailMessages(ch.Raw, 2)
+			continue
+		}
+
 		if dryRun {
-			return false, nil
+			res.EpisodesCompiled++
+			curPriorRaw = tailMessages(ch.Raw, 2)
+			continue
 		}
-		return upsertSkippedEpisode(ctx, w, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, lastMsgTime, contentRev, newPrefixHash, scope, domain, mode, occurredAt, nowMs, sourceRewritten)
-	}
 
-	priorCleaned := envelope.CleanMessages(priorRaw, cfg.EnvelopeRules, cfg.ScopeExtractRegexes)
-
-	// Dual-channel extraction gate (Channel A Recall-First + Channel B deduplicated Friction(E)).
-	gateRes := EvaluateGate(cfg, cand, priorCleaned, envRes.Messages)
-	if !gateRes.Enter {
-		res.EpisodesSkipped++
-		if dryRun {
-			return false, nil
+		if gen == nil {
+			return anyChanged, fmt.Errorf("stage 1 extract_episode requires configured llm.Generator")
 		}
-		return upsertSkippedEpisode(ctx, w, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, lastMsgTime, contentRev, newPrefixHash, scope, domain, mode, occurredAt, nowMs, sourceRewritten)
-	}
 
-	if dryRun {
+		// Prepare directories for prompt anti-drift injection.
+		activeRules, _ := loadActiveRuleSummaries(ctx, w.DB())
+		activeMarks, _ := loadActiveMarkSummaries(ctx, w.DB())
+		recentNotes, _ := loadRecentScopeNotes(ctx, w.DB(), scope)
+
+		req := buildExtractEpisodeRequest(
+			cfg, cand, scope, domain, mode, gateRes.MarksOnly,
+			priorCleaned, ch.Cleaned, gateRes,
+			activeRules, activeMarks, recentNotes,
+		)
+
+		chunkHasPrev := hasPrev && idx == 0
+		resp, llmErr := gen.GenerateJSON(ctx, req)
+		if llmErr != nil {
+			status, fChanged, ferr := recordEpisodeFailure(ctx, w, paths, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, epLastMsgTime, contentRev, runningPrefixHash, scope, domain, mode, prev, chunkHasPrev, occurredAt, nowMs, chunkSourceRewritten, llmErr, res)
+			if ferr != nil {
+				return anyChanged, ferr
+			}
+			if fChanged {
+				anyChanged = true
+			}
+			if status == "retry_pending" {
+				allSettled = false
+				break
+			}
+			// Quarantined: isolate ONLY this chunk and continue compiling subsequent chunks!
+			curPriorRaw = tailMessages(ch.Raw, 2)
+			continue
+		}
+
+		var parsed extractOutput
+		if perr := json.Unmarshal(resp.RawJSON, &parsed); perr != nil {
+			status, fChanged, ferr := recordEpisodeFailure(ctx, w, paths, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, epLastMsgTime, contentRev, runningPrefixHash, scope, domain, mode, prev, chunkHasPrev, occurredAt, nowMs, chunkSourceRewritten, fmt.Errorf("parse extract_episode json: %w", perr), res)
+			if ferr != nil {
+				return anyChanged, ferr
+			}
+			if fChanged {
+				anyChanged = true
+			}
+			if status == "retry_pending" {
+				allSettled = false
+				break
+			}
+			curPriorRaw = tailMessages(ch.Raw, 2)
+			continue
+		}
+
+		// Single-writer validated transaction commit.
+		tx, err := w.DB().BeginTx(ctx, nil)
+		if err != nil {
+			return anyChanged, err
+		}
+
+		if chunkSourceRewritten {
+			prefixes := store.SessionAnchorPrefixes(cand.Ref.NodeID, cand.Ref.NodeName, cand.Ref.SessionKey)
+			if err := store.RetractUnreferencedSessionNotes(ctx, tx, prefixes, "source_rewritten"); err != nil {
+				_ = tx.Rollback()
+				return anyChanged, err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM episodes WHERE source_id = ? AND node_id = ? AND session_key = ?;`,
+				reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey); err != nil {
+				_ = tx.Rollback()
+				return anyChanged, err
+			}
+		}
+
+		notesAdded, rulesAdded, marksAdded, applyErr := applyExtractedEpisode(
+			ctx, tx, paths, cfg, cand, scope, domain, mode, resp.ModelID,
+			priorCleaned, ch.Cleaned, gateRes, parsed, nowMs,
+		)
+		if applyErr != nil {
+			_ = tx.Rollback()
+			status, fChanged, ferr := recordEpisodeFailure(ctx, w, paths, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, epLastMsgTime, contentRev, runningPrefixHash, scope, domain, mode, prev, chunkHasPrev, occurredAt, nowMs, chunkSourceRewritten, applyErr, res)
+			if ferr != nil {
+				return anyChanged, ferr
+			}
+			if fChanged {
+				anyChanged = true
+			}
+			if status == "retry_pending" {
+				allSettled = false
+				break
+			}
+			curPriorRaw = tailMessages(ch.Raw, 2)
+			continue
+		}
+
+		hasRedirInt := 0
+		if gateRes.HasHumanRedirect {
+			hasRedirInt = 1
+		}
+		if err := upsertEpisodeRow(ctx, tx, reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey,
+			firstSeq, lastSeq, firstMsgID, lastMsgID, epLastMsgTime, contentRev, runningPrefixHash,
+			scope, domain, mode, "compiled", 0, gateRes.ToolCallCount, hasRedirInt, occurredAt, nowMs); err != nil {
+			_ = tx.Rollback()
+			status, fChanged, ferr := recordEpisodeFailure(ctx, w, paths, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, epLastMsgTime, contentRev, runningPrefixHash, scope, domain, mode, prev, chunkHasPrev, occurredAt, nowMs, chunkSourceRewritten, err, res)
+			if ferr != nil {
+				return anyChanged, ferr
+			}
+			if fChanged {
+				anyChanged = true
+			}
+			if status == "retry_pending" {
+				allSettled = false
+				break
+			}
+			curPriorRaw = tailMessages(ch.Raw, 2)
+			continue
+		}
+
+		if notesAdded > 0 || rulesAdded > 0 || marksAdded > 0 || chunkSourceRewritten {
+			if _, err := store.BumpRev(ctx, tx); err != nil {
+				_ = tx.Rollback()
+				return anyChanged, err
+			}
+			anyChanged = true
+		}
+		if err := tx.Commit(); err != nil {
+			return anyChanged, err
+		}
+
 		res.EpisodesCompiled++
-		return false, nil
-	}
+		res.NotesInserted += notesAdded
+		res.RulesUpdated += rulesAdded
+		res.MarksUpserted += marksAdded
+		curPriorRaw = tailMessages(ch.Raw, 2)
 
-	if gen == nil {
-		return false, fmt.Errorf("stage 1 extract_episode requires configured llm.Generator")
-	}
-
-	// Prepare directories for prompt anti-drift injection.
-	activeRules, _ := loadActiveRuleSummaries(ctx, w.DB())
-	activeMarks, _ := loadActiveMarkSummaries(ctx, w.DB())
-	recentNotes, _ := loadRecentScopeNotes(ctx, w.DB(), scope)
-
-	req := buildExtractEpisodeRequest(
-		cfg, cand, scope, domain, mode, gateRes.MarksOnly,
-		priorCleaned, envRes.Messages, gateRes,
-		activeRules, activeMarks, recentNotes,
-	)
-
-	resp, llmErr := gen.GenerateJSON(ctx, req)
-	if llmErr != nil {
-		return recordEpisodeFailure(ctx, w, paths, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, lastMsgTime, contentRev, newPrefixHash, scope, domain, mode, prev, hasPrev, occurredAt, nowMs, llmErr, res)
-	}
-
-	var parsed extractOutput
-	if perr := json.Unmarshal(resp.RawJSON, &parsed); perr != nil {
-		return recordEpisodeFailure(ctx, w, paths, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, lastMsgTime, contentRev, newPrefixHash, scope, domain, mode, prev, hasPrev, occurredAt, nowMs, fmt.Errorf("parse extract_episode json: %w", perr), res)
-	}
-
-	// Single-writer validated transaction commit.
-	tx, err := w.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-
-	if sourceRewritten {
-		prefixes := sessionAnchorPrefixes(cand.Ref.NodeID, cand.Ref.NodeName, cand.Ref.SessionKey)
-		if err := retractUnreferencedSessionNotes(ctx, tx, prefixes, "source_rewritten"); err != nil {
-			return false, err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM episodes WHERE source_id = ? AND node_id = ? AND session_key = ?;`,
-			reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey); err != nil {
-			return false, err
+		// Inter-unit Stage 0 yield: only runs when new inbox/ files or outbox.jsonl changes are detected.
+		if yChanged, yerr := yieldStage0IfInputsChanged(ctx, w, paths, cfg, reader, nowMs, lastStage0FP, res); yerr != nil {
+			return anyChanged, yerr
+		} else if yChanged {
+			anyChanged = true
 		}
 	}
 
-	notesAdded, rulesAdded, marksAdded, applyErr := applyExtractedEpisode(
-		ctx, tx, paths, cfg, cand, scope, domain, mode, resp.ModelID,
-		priorCleaned, envRes.Messages, gateRes, parsed, nowMs,
-	)
-	if applyErr != nil {
-		_ = tx.Rollback()
-		return recordEpisodeFailure(ctx, w, paths, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, lastMsgTime, contentRev, newPrefixHash, scope, domain, mode, prev, hasPrev, occurredAt, nowMs, applyErr, res)
+	if !dryRun && allSettled {
+		watermarks.Set(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey, cand.UpdatedAtMs, cand.MessageCount)
 	}
-
-	hasRedirInt := 0
-	if gateRes.HasHumanRedirect {
-		hasRedirInt = 1
-	}
-	if err := upsertEpisodeRow(ctx, tx, reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey,
-		firstSeq, lastSeq, firstMsgID, lastMsgID, lastMsgTime, contentRev, newPrefixHash,
-		scope, domain, mode, "compiled", 0, gateRes.ToolCallCount, hasRedirInt, occurredAt, nowMs); err != nil {
-		_ = tx.Rollback()
-		return recordEpisodeFailure(ctx, w, paths, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, lastMsgTime, contentRev, newPrefixHash, scope, domain, mode, prev, hasPrev, occurredAt, nowMs, err, res)
-	}
-
-	if notesAdded > 0 || rulesAdded > 0 || marksAdded > 0 || sourceRewritten {
-		if _, err := store.BumpRev(ctx, tx); err != nil {
-			return false, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-
-	res.EpisodesCompiled++
-	res.NotesInserted += notesAdded
-	res.RulesUpdated += rulesAdded
-	res.MarksUpserted += marksAdded
-	return true, nil
+	return anyChanged, nil
 }
 
 // applyExtractedEpisode enforces all Go single-writer constitutional guards on LLM output:
@@ -916,9 +1259,10 @@ func recordEpisodeFailure(
 	prev prevEpisodeState,
 	hasPrev bool,
 	occurredAt, nowMs int64,
+	sourceRewritten bool,
 	cause error,
 	res *Result,
-) (bool, error) {
+) (string, bool, error) {
 	retryCount := 1
 	if hasPrev && prev.FirstSeq == firstSeq && prev.Status == "retry_pending" {
 		retryCount = prev.RetryCount + 1
@@ -930,17 +1274,33 @@ func recordEpisodeFailure(
 
 	tx, err := w.DB().BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return status, false, err
 	}
 	defer tx.Rollback()
+
+	if sourceRewritten {
+		prefixes := store.SessionAnchorPrefixes(ref.NodeID, ref.NodeName, ref.SessionKey)
+		if err := store.RetractUnreferencedSessionNotes(ctx, tx, prefixes, "source_rewritten"); err != nil {
+			return status, false, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM episodes WHERE source_id = ? AND node_id = ? AND session_key = ?;`,
+			sourceID, ref.NodeID, ref.SessionKey); err != nil {
+			return status, false, err
+		}
+	}
 
 	if err := upsertEpisodeRow(ctx, tx, sourceID, ref.NodeID, ref.SessionKey,
 		firstSeq, lastSeq, firstMsgID, lastMsgID, lastMsgTime, contentRev, prefixHash,
 		scope, domain, mode, status, retryCount, 0, 0, occurredAt, nowMs); err != nil {
-		return false, err
+		return status, false, err
+	}
+	if sourceRewritten {
+		if _, err := store.BumpRev(ctx, tx); err != nil {
+			return status, false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return false, err
+		return status, false, err
 	}
 
 	sanitizedErr, _ := guard.RedactSecrets(cause.Error())
@@ -959,7 +1319,48 @@ func recordEpisodeFailure(
 		"retry_count": retryCount,
 		"error":       sanitizedErr,
 	})
-	return false, nil
+	return status, sourceRewritten, nil
+}
+
+func upsertSkippedRange(
+	ctx context.Context,
+	w *store.Writer,
+	sourceID string,
+	cand source.SessionCandidate,
+	msgs []source.RawMessage,
+	basePrefixHash string,
+	contentRev int64,
+	scope, domain, mode string,
+	nowMs int64,
+	sourceRewritten bool,
+) (bool, error) {
+	firstSeq := msgs[0].Seq
+	lastSeq := msgs[len(msgs)-1].Seq
+	firstMsgID := msgs[0].ID
+	lastMsgID := msgs[len(msgs)-1].ID
+	if firstMsgID < 1 {
+		firstMsgID = 1
+	}
+	if lastMsgID < firstMsgID {
+		lastMsgID = firstMsgID
+	}
+	maxTime := maxMessageTime(msgs)
+	occurredAt := maxTime
+	if occurredAt <= 0 {
+		occurredAt = cand.UpdatedAtMs
+	}
+	if occurredAt <= 0 {
+		occurredAt = nowMs
+	}
+	epLastMsgTime := maxTime
+	if cand.UpdatedAtMs > epLastMsgTime {
+		epLastMsgTime = cand.UpdatedAtMs
+	}
+	if epLastMsgTime <= 0 {
+		epLastMsgTime = occurredAt
+	}
+	prefixHash := chainPrefixHash(basePrefixHash, msgs)
+	return upsertSkippedEpisode(ctx, w, sourceID, cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, epLastMsgTime, contentRev, prefixHash, scope, domain, mode, occurredAt, nowMs, sourceRewritten)
 }
 
 func upsertSkippedEpisode(
@@ -979,8 +1380,8 @@ func upsertSkippedEpisode(
 	defer tx.Rollback()
 
 	if sourceRewritten {
-		prefixes := sessionAnchorPrefixes(ref.NodeID, ref.NodeName, ref.SessionKey)
-		if err := retractUnreferencedSessionNotes(ctx, tx, prefixes, "source_rewritten"); err != nil {
+		prefixes := store.SessionAnchorPrefixes(ref.NodeID, ref.NodeName, ref.SessionKey)
+		if err := store.RetractUnreferencedSessionNotes(ctx, tx, prefixes, "source_rewritten"); err != nil {
 			return false, err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM episodes WHERE source_id = ? AND node_id = ? AND session_key = ?;`,
@@ -1002,6 +1403,120 @@ func upsertSkippedEpisode(
 		return false, err
 	}
 	return sourceRewritten, nil
+}
+
+func advanceEpisodeLastMsgTime(ctx context.Context, w *store.Writer, sourceID, nodeID, sessionKey string, firstSeq, newLastMsgTime, nowMs int64) error {
+	_, err := w.DB().ExecContext(ctx, `
+UPDATE episodes
+SET last_msg_time = CASE WHEN ? > last_msg_time THEN ? ELSE last_msg_time END,
+    updated_at = ?
+WHERE source_id = ? AND node_id = ? AND session_key = ? AND first_seq = ?;`,
+		newLastMsgTime, newLastMsgTime, nowMs, sourceID, nodeID, sessionKey, firstSeq)
+	return err
+}
+
+func findSinceCutoff(msgs []source.RawMessage, sinceMs int64) (cutIdx int, hasAnyTimestamp bool) {
+	cutIdx = -1
+	for i, m := range msgs {
+		if m.Time > 0 {
+			hasAnyTimestamp = true
+			if m.Time >= sinceMs {
+				cutIdx = i
+				break
+			}
+		}
+	}
+	return cutIdx, hasAnyTimestamp
+}
+
+func splitEpisodeChunks(raw []source.RawMessage, cleaned []envelope.CleanedMessage, maxMsgs, maxRunes int) []episodeChunk {
+	if len(raw) == 0 {
+		return nil
+	}
+	if maxMsgs <= 0 {
+		maxMsgs = maxEpisodeChunkMessages
+	}
+	if maxRunes <= 0 {
+		maxRunes = maxEpisodeChunkRunes
+	}
+	var chunks []episodeChunk
+	start := 0
+	curRunes := 0
+	for i := 0; i < len(raw); i++ {
+		msgRunes := 0
+		if i < len(cleaned) {
+			msgRunes = utf8.RuneCountInString(cleaned[i].CleanText)
+		}
+		if i > start && (i-start >= maxMsgs || curRunes+msgRunes > maxRunes) {
+			chunks = append(chunks, episodeChunk{
+				Raw:     raw[start:i],
+				Cleaned: cleaned[start:i],
+			})
+			start = i
+			curRunes = 0
+		}
+		curRunes += msgRunes
+	}
+	if start < len(raw) {
+		chunks = append(chunks, episodeChunk{
+			Raw:     raw[start:],
+			Cleaned: cleaned[start:],
+		})
+	}
+	return chunks
+}
+
+func maxMessageTime(msgs []source.RawMessage) int64 {
+	var mx int64
+	for _, m := range msgs {
+		if m.Time > mx {
+			mx = m.Time
+		}
+	}
+	return mx
+}
+
+func firstExtractedScope(cleaned []envelope.CleanedMessage) string {
+	for _, cm := range cleaned {
+		if cm.ExtractedScope != "" {
+			return cm.ExtractedScope
+		}
+	}
+	return ""
+}
+
+func inheritedSkipAttribution(
+	cfg *config.Config,
+	cand source.SessionCandidate,
+	binding sessionBindingRow,
+	hasBinding bool,
+	firstEp firstEpisodeState,
+	hasFirst bool,
+) (scope, domain, mode string) {
+	if hasBinding {
+		scope = binding.Scope
+		domain = binding.Domain
+		if !cfg.HasDomain(domain) {
+			domain, _ = cfg.ResolveDomain(scope, "")
+		}
+		if binding.PersonaMode == "off" {
+			return scope, domain, "off"
+		}
+	} else if hasFirst {
+		scope = firstEp.Scope
+		domain = firstEp.Domain
+		if !cfg.HasDomain(domain) {
+			domain, _ = cfg.ResolveDomain(scope, "")
+		}
+	} else {
+		scopeInfo := spine.ResolveScope(cfg, cand.ProjectPath, "", "", "")
+		scope = scopeInfo.Scope
+		domain, _ = cfg.ResolveDomain(scope, "")
+	}
+	if hasFirst && (firstEp.Mode == "automated" || firstEp.Mode == "off") {
+		return scope, domain, firstEp.Mode
+	}
+	return scope, domain, "automated"
 }
 
 func upsertEpisodeRow(
@@ -1042,17 +1557,18 @@ ON CONFLICT(source_id, node_id, session_key, first_seq) DO UPDATE SET
 	return err
 }
 
-func yieldStage0IfInboxPresent(
+func yieldStage0IfInputsChanged(
 	ctx context.Context,
 	w *store.Writer,
 	paths config.Paths,
 	cfg *config.Config,
 	reader source.Reader,
 	nowMs int64,
+	lastFP *stage0InputFingerprint,
 	res *Result,
 ) (bool, error) {
-	items, err := outbox.ReadInbox(paths.InboxDir())
-	if err != nil || len(items) == 0 {
+	curFP := captureStage0InputFingerprint(paths)
+	if lastFP != nil && !curFP.hasNewInputSince(*lastFP) {
 		return false, nil
 	}
 	st, err := runStage0(ctx, w, paths, cfg, reader, nowMs, false)
@@ -1070,6 +1586,9 @@ func yieldStage0IfInboxPresent(
 			res.SnapshotExported = true
 			_ = pruneLocalOutboxFromInstalledSnapshot(ctx, paths)
 		}
+	}
+	if lastFP != nil {
+		*lastFP = captureStage0InputFingerprint(paths)
 	}
 	return st.StateDirty, nil
 }
@@ -1137,6 +1656,13 @@ func resolveEpisodeAttribution(
 		if !cfg.HasDomain(domain) {
 			domain, _ = cfg.ResolveDomain(scope, "")
 		}
+		if envRes.SkipQuiet {
+			if envRes.SkipReason == "persona_mode_off" {
+				mode = "off"
+			} else {
+				mode = "automated"
+			}
+		}
 		return scope, domain, mode
 	}
 
@@ -1147,6 +1673,15 @@ func resolveEpisodeAttribution(
 		scope = rawHint
 	}
 	domain, _ = cfg.ResolveDomain(scope, "")
+
+	// Step 1 session-level skips explicitly stamp mode = "off" or "automated" so subsequent
+	// incremental segments inherit skipped_quiet cleanly (B1).
+	if envRes.SkipQuiet {
+		if envRes.SkipReason == "persona_mode_off" {
+			return scope, domain, "off"
+		}
+		return scope, domain, "automated"
+	}
 
 	if cand.Spawned {
 		mode = "worker"
@@ -1165,7 +1700,9 @@ func resolveEpisodeAttribution(
 		case firstAuthor == envelope.AuthorSchedule && humanCount == 0:
 			mode = "scheduled"
 		case firstAuthor == envelope.AuthorAgent && humanCount == 0:
-			mode = "automated"
+			// Agent-dispatched session that passed Step 1 uses "worker" so a later human takeover
+			// in Segment 2 is not blocked by Step 1 automated skip inheritance.
+			mode = "worker"
 		default:
 			mode = "interactive"
 		}
@@ -1174,7 +1711,7 @@ func resolveEpisodeAttribution(
 }
 
 func isSessionTombstoned(ctx context.Context, db *sql.DB, nodeID, nodeName, sessionKey string) bool {
-	prefixes := sessionAnchorPrefixes(nodeID, nodeName, sessionKey)
+	prefixes := store.SessionAnchorPrefixes(nodeID, nodeName, sessionKey)
 	for _, p := range prefixes {
 		var one int
 		if err := db.QueryRowContext(ctx, `SELECT 1 FROM tombstones WHERE source_anchor = ?`, p).Scan(&one); err == nil {
@@ -1182,6 +1719,23 @@ func isSessionTombstoned(ctx context.Context, db *sql.DB, nodeID, nodeName, sess
 		}
 	}
 	return false
+}
+
+func loadFirstEpisode(ctx context.Context, db *sql.DB, sourceID, nodeID, sessionKey string) (firstEpisodeState, bool, error) {
+	var st firstEpisodeState
+	err := db.QueryRowContext(ctx, `
+SELECT first_seq, mode, status, scope, domain
+FROM episodes
+WHERE source_id = ? AND node_id = ? AND session_key = ?
+ORDER BY first_seq ASC
+LIMIT 1;`, sourceID, nodeID, sessionKey).Scan(&st.FirstSeq, &st.Mode, &st.Status, &st.Scope, &st.Domain)
+	if errors.Is(err, sql.ErrNoRows) {
+		return firstEpisodeState{}, false, nil
+	}
+	if err != nil {
+		return firstEpisodeState{}, false, err
+	}
+	return st, true, nil
 }
 
 func loadLatestEpisode(ctx context.Context, db *sql.DB, sourceID, nodeID, sessionKey string) (prevEpisodeState, bool, error) {

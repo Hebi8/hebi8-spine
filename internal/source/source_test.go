@@ -352,3 +352,85 @@ func TestJSONLReaderScanAndLoadMessages(t *testing.T) {
 		t.Fatalf("expected 0 candidates after future since, got %d", len(older))
 	}
 }
+
+func TestJSONLReaderPartialLineCorruptIsolationAndEscapedLocator(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "my notes")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. File with spaces/brackets/commas in path + corrupt middle line + unterminated trailing half-line!
+	spacedPath := filepath.Join(sub, "chat [1], draft.jsonl")
+	spacedContent := `{"role":"user","text":"定下来用方案 B","time":1796382000000}` + "\n" +
+		`{corrupt json line` + "\n" +
+		`{"role":"assistant","text":"收到","time":1796382060000}` + "\n" +
+		`{"role":"user","text":"half written line without newline` // no trailing \n!
+	if err := os.WriteFile(spacedPath, []byte(spacedContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Completely corrupted JSONL file must NOT fail ScanCandidates or block other files!
+	if err := os.WriteFile(filepath.Join(dir, "broken.jsonl"), []byte("not-json-at-all\n{also-broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Normal healthy file alongside broken files
+	goodContent := `{"role":"user","text":"正常会话文件","time":1796382100000}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "good.jsonl"), []byte(goodContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reader := source.NewJSONLReader(dir)
+	ctx := context.Background()
+
+	cands, err := reader.ScanCandidates(ctx, 0)
+	if err != nil {
+		t.Fatalf("ScanCandidates must isolate corrupt files and return nil err, got: %v", err)
+	}
+	if len(cands) != 2 {
+		t.Fatalf("expected 2 healthy candidates (broken.jsonl skipped), got %d: %+v", len(cands), cands)
+	}
+
+	warns := reader.DrainWarnings()
+	if len(warns) == 0 {
+		t.Fatalf("expected non-fatal warnings recorded for corrupt lines")
+	}
+
+	// Find the spaced filename candidate and verify LoadMessages + URL-escaped anchor validity
+	var spacedCand source.SessionCandidate
+	for _, c := range cands {
+		if c.Ref.Locator == "my notes/chat [1], draft.jsonl" {
+			spacedCand = c
+			break
+		}
+	}
+	if spacedCand.Ref.Locator == "" {
+		t.Fatalf("missing spaced candidate in %+v", cands)
+	}
+	if spacedCand.MessageCount != 2 {
+		t.Fatalf("expected 2 valid messages (corrupt line & unterminated half-line skipped), got %d", spacedCand.MessageCount)
+	}
+
+	batch, err := reader.LoadMessages(ctx, spacedCand.Ref, 0, 0)
+	if err != nil {
+		t.Fatalf("LoadMessages spaced file: %v", err)
+	}
+	if len(batch.Messages) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(batch.Messages))
+	}
+	wantAnchor := "jsonl://my%20notes/chat%20%5B1%5D%2C%20draft.jsonl#L1"
+	if batch.Messages[0].Anchor != wantAnchor {
+		t.Fatalf("expected escaped anchor %q, got %q", wantAnchor, batch.Messages[0].Anchor)
+	}
+	if err := guard.ValidateAuthorityAnchor(batch.Messages[0].Anchor, false); err != nil {
+		t.Fatalf("escaped jsonl anchor failed guard validation: %v", err)
+	}
+	// Also verify LoadMessages resolves URL-escaped locator cleanly if passed via SessionKey
+	batchByEscaped, err := reader.LoadMessages(ctx, source.SessionRef{
+		SessionKey: "jsonl:my%20notes/chat%20%5B1%5D%2C%20draft.jsonl",
+	}, 0, 0)
+	if err != nil || len(batchByEscaped.Messages) != 2 {
+		t.Fatalf("LoadMessages via escaped SessionKey failed: batch=%+v err=%v", batchByEscaped, err)
+	}
+}

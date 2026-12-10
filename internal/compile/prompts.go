@@ -245,7 +245,7 @@ func buildExtractEpisodeRequest(
 		System:      systemPrompt,
 		Prompt:      b.String(),
 		JSONSchema:  extractEpisodeSchema,
-		MaxTokens:   2048,
+		MaxTokens:   4096,
 		Temperature: &temp,
 	}
 }

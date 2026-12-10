@@ -376,3 +376,125 @@ func TestStdioSyncAndEdgeFiveStepVerificationGuards(t *testing.T) {
 		t.Fatalf("edge snapshot.db corrupted after rejected attacks: meta=%+v err=%v", verified, err)
 	}
 }
+
+func TestLocalSyncAppliesLateSessionBindCorrectionAndGuardsStaleBoundAt(t *testing.T) {
+	ctx := context.Background()
+	paths := makePaths(t, "local-rebind")
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.Topology = config.TopologyLocal
+	cfg.Sync.Transport = config.SyncTransportLocal
+	cfg.Timezone = "UTC"
+
+	nowMs := int64(1796430000000)
+
+	// 1. Seed spine.db with a fallback worker episode, note, and open_work (no session_bindings yet).
+	w, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Init(ctx, cfg, "", nowMs-10000); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := w.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO episodes (source_id, node_id, session_key, first_seq, last_seq, first_msg_id, last_msg_id, last_msg_time, content_rev, prefix_hash, scope, domain, mode, status, retry_count, tool_calls, has_human_redirect, occurred_at, updated_at)
+VALUES ('h8c', 'nloc', 'claude-code:local-rebind', 0, 1, 1, 2, ?, 1, 'ph1', 'workspace:general', 'life', 'worker', 'compiled', 0, 0, 0, ?, ?);`,
+		nowMs-5000, nowMs-5000, nowMs-5000); err != nil {
+		t.Fatal(err)
+	}
+	noteID, err := store.InsertEventNote(ctx, tx, cfg, store.EventNoteInput{
+		OccurredAt: nowMs - 5000, Scope: "workspace:general", Domain: "life", Kind: "decision",
+		StatusTag: "decided", ActorKind: "human", Title: "本地兜底便签", Decision: "将在本地同步晚到绑定后撤回",
+		Anchors: []string{"h8c://desk/claude-code:local-rebind#id1"}, AuthorityAnchor: "h8c://desk/claude-code:local-rebind#id1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.UpsertOpenWork(ctx, tx, cfg, store.OpenWorkInput{
+		WorkKey: "wk:local-rebind", Scope: "workspace:general", Domain: "life", NodeID: "desk",
+		Actor: "human", Summary: "交接项", Anchor: "h8c://desk/claude-code:local-rebind#id2", UpdatedAt: nowMs - 4000, Status: "open",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ExportSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+
+	// 2. Append authoritative session_bind (upgrade fallback worker -> interactive + repo/work) at bound_at=nowMs-1000,
+	//    FOLLOWED by a stale out-of-order session_bind (persona_mode="off", bound_at=nowMs-9000) which MUST NOT redact!
+	authPayload, _ := outbox.MarshalPayload(outbox.SessionBindPayload{
+		NodeID: "nloc", NodeName: "desk", SessionKey: "claude-code:local-rebind",
+		Host: "claude", Scope: "repo:acme/sync-bus", Domain: "work", PersonaMode: "interactive", BoundAt: nowMs - 1000,
+	})
+	staleOffPayload, _ := outbox.MarshalPayload(outbox.SessionBindPayload{
+		NodeID: "nloc", NodeName: "desk", SessionKey: "claude-code:local-rebind",
+		Host: "claude", Scope: "workspace:general", Domain: "life", PersonaMode: "off", BoundAt: nowMs - 9000,
+	})
+	if err := outbox.Append(paths.OutboxLock(), paths.OutboxFile(), outbox.Op{
+		V: 1, OpID: "op_local_rebind_1", Kind: outbox.KindSessionBind, Origin: outbox.OriginHook,
+		NodeID: "nloc", SessionKey: "claude-code:local-rebind", CreatedAt: nowMs - 1000, Payload: authPayload,
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := outbox.Append(paths.OutboxLock(), paths.OutboxFile(), outbox.Op{
+		V: 1, OpID: "op_local_rebind_stale_off", Kind: outbox.KindSessionBind, Origin: outbox.OriginHook,
+		NodeID: "nloc", SessionKey: "claude-code:local-rebind", CreatedAt: nowMs - 500, Payload: staleOffPayload,
+	}, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Run local sync: must apply late correction for auth bind AND ignore stale off bind!
+	res, err := syncer.RunWithOptions(ctx, paths, cfg, syncer.RunOptions{NowMs: nowMs})
+	if err != nil {
+		t.Fatalf("local sync: %v", err)
+	}
+	if res.Applied != 2 || res.Pruned != 2 {
+		t.Fatalf("unexpected local sync result: %+v", res)
+	}
+
+	w2, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w2.Close()
+
+	// Note should be retracted (session_rebound), NOT redacted by the stale off bind!
+	var retracted, redacted int
+	var reason, title string
+	if err := w2.DB().QueryRowContext(ctx, `SELECT retracted, redacted, retracted_reason, title FROM event_notes WHERE id = ?`, noteID).Scan(&retracted, &redacted, &reason, &title); err != nil {
+		t.Fatal(err)
+	}
+	if retracted != 1 || redacted != 0 || reason != "session_rebound" || title != "本地兜底便签" {
+		t.Fatalf("expected retracted=1 redacted=0 reason=session_rebound (stale off ignored), got retracted=%d redacted=%d reason=%q title=%q", retracted, redacted, reason, title)
+	}
+
+	// Episode must be cleared for re-extraction and open_work rebound to repo:acme/sync-bus / work!
+	var epCnt int
+	_ = w2.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM episodes WHERE session_key = 'claude-code:local-rebind'`).Scan(&epCnt)
+	if epCnt != 0 {
+		t.Fatalf("expected fallback episode deleted by local sync late rebind, got %d", epCnt)
+	}
+	var owScope, owDom string
+	if err := w2.DB().QueryRowContext(ctx, `SELECT scope, domain FROM open_works WHERE work_key = 'wk:local-rebind'`).Scan(&owScope, &owDom); err != nil {
+		t.Fatal(err)
+	}
+	if owScope != "repo:acme/sync-bus" || owDom != "work" {
+		t.Fatalf("expected open_work rebound to repo:acme/sync-bus/work, got %s/%s", owScope, owDom)
+	}
+
+	// Verify session_bindings kept authoritative interactive mode (not overwritten by stale off)
+	var pm string
+	if err := w2.DB().QueryRowContext(ctx, `SELECT persona_mode FROM session_bindings WHERE node_id = 'nloc' AND session_key = 'claude-code:local-rebind'`).Scan(&pm); err != nil {
+		t.Fatal(err)
+	}
+	if pm != "interactive" {
+		t.Fatalf("expected persona_mode=interactive preserved against stale off bind, got %q", pm)
+	}
+}
