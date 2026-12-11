@@ -262,7 +262,7 @@
 
 | 命令 | 耗时与网络 | 用途 |
 |---|---|---|
-| `h8s init [--type companion\|craft\|custom] [--root ...]` | 交互或参数式 | 初始化 XDG 目录、`config.json`、空 `spine.db`（14 张表、7 宪法触发器；`root` 非空时写入 `root.md` 不可变行与 `meta['root_sha256']`，`craft` 未设定时不插入该行以保留日后升级写入权）及初始 10 表 `snapshot.db` |
+| `h8s init [--type companion\|craft\|custom] [--preset <slug>] [--list-presets] [--root TEXT] [--root-file PATH]` | 零副作用列举或参数式初始化 | `--list-presets` 打印内置去个人化中性示例起点（`explorer` / `sparring` / `craftsman`）并零副作用退出；否则初始化 XDG 目录、`config.json`、空 `spine.db`（14 张表、7 宪法触发器）及初始 10 表 `snapshot.db`。`--preset` 与 `--root`/`--root-file` 互斥，未显式传 `--type` 时自动采用该 preset 推荐 `profile`；仅在显式提供非空 `root`/`preset` 时写入不可变 `root.md` 行与 `meta['root_sha256']`，均未传时默认不插入 `root.md` 行以保留日后一次性写入权 |
 | `h8s open [--scope S] [--mode M] [--format xml\|json]` | `< 20ms`，**0 网络** | 从本地 `snapshot.db (mode=ro&immutable=1)` + `outbox.jsonl` 确定性拼装开场 |
 | `h8s hook <claude\|codex\|antigravity> [--subagent]` | `< 25ms`，**0 网络** | 从 **stdin JSON** 解析原生会话 ID 与工作区，算出 `{node_id, node_name, session_key, host, host_session_id, scope, domain, parent_ref, persona_mode}`；先对 `outbox.jsonl` 与 `snapshot.db(processed_ops)` 无锁判重（已绑定则 0 拿锁 0 写盘），首次绑定时拿 `outbox.lock` 免硬件 `fsync` 追加 `session_bind`（`persona_mode=off` 写完绑定后静默退出不输出开场）；当有效同步传输非 `"none"` 时，首次绑定立即（常规则距上次同步 `> 5m` 且不在 `2m` 退避期时）以 Go 原生 **`syscall.SysProcAttr{Setsid: true}`** 后台派生 `h8s sync --quiet` |
 | `h8s recall [query] [--scope S] [--domain <slug>\|all] [--include-superseded] [--include-retracted] [--json]` | `< 15ms`，**0 网络** | 纯只读检索：按当前 `scope` 的 `scope_visibility` 默认过滤可见 `domains`（如 `repo:*` 默认 `work`）；经可见域 `slot_rules(lexicon)` 展开简称，过滤 `retracted=0 & redacted=0` 及已被有效 `decided` 新卡取代的旧卡，有关键词执行参数化多词大小写不敏感 `LIKE / instr` 子串过滤 |

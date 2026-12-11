@@ -89,7 +89,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `h8s - hebi8/spine universal subject and continuity structure layer
 
 Usage:
-  h8s init     [--type companion|craft|custom] [--root TEXT] [--root-file PATH] [--default-domain D] [--timezone TZ]
+  h8s init     [--type companion|craft|custom] [--preset explorer|sparring|craftsman] [--list-presets] [--root TEXT] [--root-file PATH] [--default-domain D] [--timezone TZ]
   h8s open     [--scope S] [--mode interactive|worker] [--format xml|json] [--cwd DIR]
   h8s hook     <claude|codex|antigravity> [--subagent] [--cwd DIR] [--scope S]
   h8s recall   [query] [--scope S] [--domain <slug>|all] [--include-superseded] [--include-retracted] [--json] [--cwd DIR]
@@ -115,10 +115,20 @@ func loadConfigOrDefault(paths config.Paths) (*config.Config, error) {
 	return cfg, nil
 }
 
+func printRootPresets(w io.Writer) {
+	fmt.Fprintln(w, "Built-in neutral root.md presets:")
+	for _, p := range config.ListRootPresets() {
+		fmt.Fprintf(w, "\n- %s (recommended --type %s)\n  定位: %s\n  root.md:\n    %s\n",
+			p.Slug, p.RecommendedProfile, p.Summary, p.RootContent)
+	}
+}
+
 func runInit(ctx context.Context, paths config.Paths, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	profile := fs.String("type", config.ProfileCompanion, "profile: companion|craft|custom")
+	presetFlag := fs.String("preset", "", "built-in neutral root.md preset: explorer|sparring|craftsman")
+	listPresets := fs.Bool("list-presets", false, "list built-in neutral root.md presets and exit")
 	rootText := fs.String("root", "", "immutable root.md text")
 	rootFile := fs.String("root-file", "", "path to file containing immutable root.md text")
 	defaultDomain := fs.String("default-domain", "", "default domain slug")
@@ -136,20 +146,42 @@ func runInit(ctx context.Context, paths config.Paths, args []string, stdout io.W
 		setFlags[f.Name] = true
 	})
 
-	rootContent := strings.TrimSpace(*rootText)
-	if *rootFile != "" {
-		if rootContent != "" {
-			return fmt.Errorf("specify either --root or --root-file, not both")
-		}
-		b, err := os.ReadFile(*rootFile)
-		if err != nil {
-			return fmt.Errorf("read --root-file: %w", err)
-		}
-		rootContent = strings.TrimSpace(string(b))
+	if *listPresets {
+		printRootPresets(stdout)
+		return nil
 	}
 
-	if err := paths.EnsureDirs(); err != nil {
-		return err
+	var rootContent string
+	var selectedPreset *config.RootPreset
+	if setFlags["preset"] {
+		if setFlags["root"] || setFlags["root-file"] {
+			return fmt.Errorf("specify only one of --preset, --root, or --root-file")
+		}
+		rp, ok := config.LookupRootPreset(*presetFlag)
+		if !ok {
+			return fmt.Errorf("unknown --preset %q (available: %s)", *presetFlag, strings.Join(config.RootPresetSlugs(), ", "))
+		}
+		rootContent = rp.RootContent
+		selectedPreset = &rp
+	} else {
+		rootContent = strings.TrimSpace(*rootText)
+		if *rootFile != "" {
+			if rootContent != "" {
+				return fmt.Errorf("specify either --root or --root-file, not both")
+			}
+			b, err := os.ReadFile(*rootFile)
+			if err != nil {
+				return fmt.Errorf("read --root-file: %w", err)
+			}
+			rootContent = strings.TrimSpace(string(b))
+		}
+	}
+
+	effectiveProfile := *profile
+	applyProfileSwitches := setFlags["type"]
+	if selectedPreset != nil && !setFlags["type"] {
+		effectiveProfile = selectedPreset.RecommendedProfile
+		applyProfileSwitches = true
 	}
 
 	var cfg *config.Config
@@ -160,8 +192,8 @@ func runInit(ctx context.Context, paths config.Paths, args []string, stdout io.W
 			return err
 		}
 		cfg = loaded
-		if setFlags["type"] {
-			preset := config.DefaultConfig(*profile)
+		if applyProfileSwitches {
+			preset := config.DefaultConfig(effectiveProfile)
 			cfg.Profile = preset.Profile
 			cfg.PersonaCore = preset.PersonaCore
 			cfg.EnableTrunk = preset.EnableTrunk
@@ -169,6 +201,8 @@ func runInit(ctx context.Context, paths config.Paths, args []string, stdout io.W
 			cfg.EnableSelfIteration = preset.EnableSelfIteration
 			if preset.Profile == config.ProfileCompanion && cfg.CounterpartHeading == "" {
 				cfg.CounterpartHeading = config.DefaultCounterpartHeading
+			} else if preset.Profile == config.ProfileCraft {
+				cfg.CounterpartHeading = ""
 			}
 		}
 		if setFlags["topology"] {
@@ -193,7 +227,7 @@ func runInit(ctx context.Context, paths config.Paths, args []string, stdout io.W
 			cfg.Sync.Transport = *syncTransport
 		}
 	} else if errors.Is(statErr, os.ErrNotExist) {
-		cfg = config.DefaultConfig(*profile)
+		cfg = config.DefaultConfig(effectiveProfile)
 		cfg.Topology = *topology
 		cfg.Timezone = *timezone
 		if *defaultDomain != "" {
@@ -218,6 +252,10 @@ func runInit(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	}
 
 	if err := cfg.Validate(); err != nil {
+		return err
+	}
+
+	if err := paths.EnsureDirs(); err != nil {
 		return err
 	}
 

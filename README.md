@@ -4,6 +4,22 @@ Universal Subject & Continuity Structure Layer between immutable session streams
 
 Single pure-Go (`CGO_ENABLED=0`) binary `h8s` + read-only embeddable Go packages. Zero-copy provenance anchors, bounded anti-entropy folding, mechanism-keyed intuition marks, collision-driven three-ring self-iteration (zero idle wake), `< 20ms` offline local snapshot opening, zero-port SSH `stdio-sync`, and configurable profiles (`companion`, `craft`, `custom`).
 
+## Quick Start
+
+```bash
+# Inspect built-in depersonalized neutral root.md presets (zero side effects)
+h8s init --list-presets
+
+# Initialize with a built-in neutral preset (auto-selects its recommended --type unless --type is passed)
+h8s init --preset explorer    # companion profile
+h8s init --preset sparring    # companion profile
+h8s init --preset craftsman   # craft profile
+
+# Or start with root.md left blank (uninitialized, keeping one-time future write ability)
+h8s init                      # companion profile, blank root.md
+h8s init --type craft         # craft profile, blank root.md
+```
+
 ## Design Specification (v2 Final)
 
 All architecture, content anatomy, lifecycle rules, and CLI/MCP contracts live in [`docs/design/`](docs/design/README.md):

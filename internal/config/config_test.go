@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestResolvePathsPrecedence(t *testing.T) {
@@ -179,5 +180,59 @@ func TestConfigProfilesDomainRoutesAndVisibility(t *testing.T) {
 	}
 	if reloaded.Profile != ProfileCraft || len(reloaded.DomainRoutes) != 2 {
 		t.Fatalf("reloaded mismatch: %+v", reloaded)
+	}
+}
+
+func TestRootPresetsCatalogAndLookup(t *testing.T) {
+	presets := ListRootPresets()
+	if len(presets) != 3 {
+		t.Fatalf("ListRootPresets() len = %d, want 3", len(presets))
+	}
+
+	wantSlugs := []string{"explorer", "sparring", "craftsman"}
+	if got := RootPresetSlugs(); !slices.Equal(got, wantSlugs) {
+		t.Fatalf("RootPresetSlugs() = %v, want %v", got, wantSlugs)
+	}
+
+	wantProfiles := map[string]string{
+		"explorer":  ProfileCompanion,
+		"sparring":  ProfileCompanion,
+		"craftsman": ProfileCraft,
+	}
+	maxRunes := DefaultQuotas().RootMaxRunes
+	for i, p := range presets {
+		if p.Slug != wantSlugs[i] {
+			t.Fatalf("preset[%d].Slug = %q, want %q", i, p.Slug, wantSlugs[i])
+		}
+		if p.RecommendedProfile != wantProfiles[p.Slug] {
+			t.Fatalf("preset %q RecommendedProfile = %q, want %q", p.Slug, p.RecommendedProfile, wantProfiles[p.Slug])
+		}
+		if p.Summary == "" {
+			t.Fatalf("preset %q Summary must not be empty", p.Slug)
+		}
+		n := utf8.RuneCountInString(p.RootContent)
+		if n == 0 || n > maxRunes {
+			t.Fatalf("preset %q RootContent runes = %d, want 1..%d", p.Slug, n, maxRunes)
+		}
+		got, ok := LookupRootPreset(p.Slug)
+		if !ok || got != p {
+			t.Fatalf("LookupRootPreset(%q) = (%+v, %v), want (%+v, true)", p.Slug, got, ok, p)
+		}
+	}
+
+	if got, ok := LookupRootPreset(" Explorer "); !ok || got.Slug != "explorer" {
+		t.Fatalf("LookupRootPreset trimmed/case-insensitive failed: (%+v, %v)", got, ok)
+	}
+	if _, ok := LookupRootPreset(""); ok {
+		t.Fatalf("LookupRootPreset empty string should return false")
+	}
+	if _, ok := LookupRootPreset("unknown"); ok {
+		t.Fatalf("LookupRootPreset unknown should return false")
+	}
+
+	// Mutating returned slice must not alter built-in presets.
+	presets[0].Slug = "mutated"
+	if fresh, ok := LookupRootPreset("explorer"); !ok || fresh.Slug != "explorer" {
+		t.Fatalf("ListRootPresets returned shared slice backing array")
 	}
 }
