@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Hebi8/hebi8-spine/internal/compile"
 	"github.com/Hebi8/hebi8-spine/internal/config"
@@ -275,6 +276,170 @@ func TestStage2ThreeLoopsAndApproval(t *testing.T) {
 		}
 		checkRow(t, db, `SELECT statement,premise,authority_anchor FROM slot_rules WHERE slot_key='pref:review'`, "Review changes", "for collaboration", "cli://desk@t2")
 		checkRow(t, db, `SELECT status FROM proposals WHERE target_key='pref:review'`, "approved")
+	})
+}
+
+func TestStage2ColdBootstrapWindow(t *testing.T) {
+	paths, cfg := setupTestEnv(t)
+	cfg.EnableTrunk = false
+	var anchors []string
+	for i := range 32 {
+		anchors = append(anchors, fmt.Sprintf("h8c://desk/codex:sample#id%d", i+1))
+	}
+	seedCompile(t, paths, cfg, "", func(tx *sql.Tx) {
+		// The newest 13 notes are explorations. The selection boundary ties on
+		// sealed_at, and the selected notes span today and part of yesterday.
+		for i := range 413 {
+			occurred := compileNow - int64((412-i)/37)*86400000
+			day := time.UnixMilli(occurred).UTC().Format("20060102")
+			note := store.EventNoteInput{
+				ID: fmt.Sprintf("n_%s_%03d", day, i), OccurredAt: occurred, SealedAt: compileNow - int64((414-i)/2),
+				Scope: "repo:example/demo", Domain: "work", ActorKind: "human", Kind: "decision", StatusTag: "decided",
+				Title: "review", Decision: strings.Repeat("evidence ", 18), AuthorityAnchor: anchors[0], Anchors: anchors,
+			}
+			if i >= 399 {
+				note.Kind, note.StatusTag, note.AuthorityAnchor = "exploration", "implemented_unverified", ""
+				if i == 399 {
+					note.Kind = "pitfall"
+				}
+			}
+			if _, err := store.InsertEventNote(t.Context(), tx, cfg, note); err != nil {
+				t.Fatal(err)
+			}
+		}
+		raw, err := json.Marshal(anchors)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range 64 {
+			execSeed(t, tx, `INSERT INTO marks(trigger_key,match_tokens,valence,hit_count,lesson,is_self_friction,last_hit_at,anchors_json)
+VALUES (?, 'retry', -0.5, 3, 'check retries', ?, ?, ?)`, fmt.Sprintf("mech:test-%02d", i), i == 0, compileNow-64+int64(i), string(raw))
+		}
+	})
+	gen := iterationGenerator(t, emptyIteration)
+	res := runIteration(t, paths, cfg, gen, compileNow)
+	if !res.Stage2Triggered || len(gen.calls) != 1 || len(res.Warnings) != 0 {
+		t.Fatalf("result %+v calls=%d", res, len(gen.calls))
+	}
+	prompt := gen.calls[0].Prompt
+	t.Logf("iteration prompt: %d bytes", len(prompt))
+	if len(prompt) >= 100*1024 {
+		t.Errorf("prompt exceeds budget: %d bytes", len(prompt))
+	}
+	type entry struct {
+		Anchor     string
+		Anchors    []string
+		Day        string `json:"day_local"`
+		TriggerKey string `json:"trigger_key"`
+	}
+	section := func(name string) []entry {
+		t.Helper()
+		_, body, ok := strings.Cut(prompt, "## "+name+"\n")
+		if !ok {
+			t.Fatalf("missing %s", name)
+		}
+		line, _, _ := strings.Cut(body, "\n")
+		var items []entry
+		if err := json.Unmarshal([]byte(line), &items); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return items
+	}
+	notes := section("NEW EVENT_NOTES")
+	prior := section("PRIOR-DAY EVENT_NOTES (reference only)")
+	marks := section("MARKS")
+	if len(notes) != 32 || len(prior) != 30 || len(marks) != 32 {
+		t.Fatalf("new=%d prior=%d marks=%d", len(notes), len(prior), len(marks))
+	}
+	selected := make(map[string]bool)
+	for i, n := range notes {
+		if !strings.HasSuffix(n.Anchor, fmt.Sprintf("_%03d", 368+i)) || !slices.Equal(n.Anchors, anchors[:2]) {
+			t.Fatalf("new note %d: %+v", i, n)
+		}
+		selected[n.Anchor] = true
+	}
+	today := time.UnixMilli(compileNow).UTC().Format(time.DateOnly)
+	days := make(map[string]bool)
+	for _, n := range prior {
+		if n.Day == "" || n.Day >= today || selected[n.Anchor] || !strings.HasPrefix(n.Anchor, "note://") {
+			t.Fatalf("invalid prior note: %+v", n)
+		}
+		days[n.Day] = true
+	}
+	if len(days) < 2 {
+		t.Fatal("prior evidence crowded into a single day")
+	}
+	for i, m := range marks {
+		want := 64 - i
+		if i == 0 {
+			want = 0 // The oldest mark is the only qualifying self-friction.
+		}
+		if m.TriggerKey != fmt.Sprintf("mech:test-%02d", want) || !slices.Equal(m.Anchors, anchors[:2]) {
+			t.Fatalf("mark %d: %+v", i, m)
+		}
+	}
+	withWriter(t, paths, func(w *store.Writer) {
+		checkRow(t, w.DB(), `SELECT v FROM meta WHERE k='last_iteration_at'`, fmt.Sprint(compileNow))
+		checkRow(t, w.DB(), `SELECT min(json_array_length(anchors_json)) FROM event_notes`, "32")
+		checkRow(t, w.DB(), `SELECT min(json_array_length(anchors_json)) FROM marks`, "32")
+	})
+}
+
+func TestStage2WatermarkBetweenExtractionAndGeneration(t *testing.T) {
+	paths, cfg := setupTestEnv(t)
+	cfg.EnableTrunk = false
+	seedCompile(t, paths, cfg, "", func(tx *sql.Tx) { seedNotes(t, tx, cfg, 4) })
+	fs := newFakeSource()
+	addCandidate(fs, "codex:example", 2)
+	var extracted, generating int64
+	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
+		switch req.TaskName {
+		case "extract_episode":
+			time.Sleep(10 * time.Millisecond)
+			extracted = time.Now().UnixMilli()
+			return llm.Response{RawJSON: []byte(`{"notes":[],"rule_updates":[],"marks":[]}`)}, nil
+		case "iterate_subject":
+			generating = time.Now().UnixMilli()
+			time.Sleep(10 * time.Millisecond)
+			return llm.Response{RawJSON: []byte(emptyIteration)}, nil
+		default:
+			t.Fatalf("unexpected task %s", req.TaskName)
+			return llm.Response{}, nil
+		}
+	}}
+	res, err := compile.Run(t.Context(), paths, cfg, compile.Options{Reader: fs, Generator: gen, IgnoreQuietWindow: true})
+	if err != nil || res.EpisodesCompiled != 1 || !res.Stage2Triggered || extracted == 0 {
+		t.Fatalf("result %+v err=%v", res, err)
+	}
+	withWriter(t, paths, func(w *store.Writer) {
+		var last int64
+		if err := w.DB().QueryRow(`SELECT v FROM meta WHERE k='last_iteration_at'`).Scan(&last); err != nil {
+			t.Fatal(err)
+		}
+		if last < extracted || last > generating {
+			t.Fatalf("watermark %d outside [%d, %d]", last, extracted, generating)
+		}
+	})
+}
+
+func TestStage2BackoffStartsAtFailure(t *testing.T) {
+	paths, cfg := setupTestEnv(t)
+	cfg.EnableTrunk = false
+	seedCompile(t, paths, cfg, "", func(tx *sql.Tx) { seedNotes(t, tx, cfg, 4) })
+	var failedAt int64
+	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
+		time.Sleep(10 * time.Millisecond)
+		failedAt = time.Now().UnixMilli()
+		return llm.Response{}, errors.New("generation timed out")
+	}}
+	res := runIteration(t, paths, cfg, gen, 0)
+	start := res.Stage2BackoffUntil - (5 * time.Minute).Milliseconds()
+	if res.Stage2FailStreak != 1 || failedAt == 0 || start < failedAt || start > time.Now().UnixMilli() {
+		t.Fatalf("backoff started at %d, failure at %d, result %+v", start, failedAt, res)
+	}
+	withWriter(t, paths, func(w *store.Writer) {
+		checkRow(t, w.DB(), `SELECT v FROM meta WHERE k='stage2_backoff_until'`, fmt.Sprint(res.Stage2BackoffUntil))
+		checkRow(t, w.DB(), `SELECT v FROM meta WHERE k='last_iteration_at'`, "0")
 	})
 }
 

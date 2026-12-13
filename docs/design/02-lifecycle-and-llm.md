@@ -203,7 +203,7 @@ WHERE slot_key = ?
   AND ? >= decided_at;
 ```
 - 效果保障：① `A -> B` 时 `previous_statement` 记为 `A`；② 同句重放 `B` 时 `previous_statement` 仍保 `A`；③ 同毫秒内 `retract` 置 `active = 0` 后，同时间戳旧写入重放被 `AND slot_rules.active = 1` 拦截，严格保证**等时退役优先**；④ 写入严格更晚 `decided_at > slot_rules.decided_at` 的新规 `C` 时 `active` 正常复活为 `1` 并刷新 `domain / category / scope_filter`。
-- **防键名漂移**：`extract_episode` 与 `iterate_subject` 的 Prompt 注入当前全量活跃 `slot_rules`（`<= 80`）与 `marks` 键目录；后台 `extract_episode` 只允许更新已有 `redline / intentional`，禁止静默新建。
+- **防键名漂移**。`extract_episode` 与 `iterate_subject` 都接收当前全量活跃 `slot_rules`（`<= 80`）。前者接收 `marks` 键目录，后者按下文的优先级选取至多 32 条印记。后台 `extract_episode` 只允许更新已有 `redline / intentional`，禁止静默新建。
 
 ### 3. MCP 实时操作（`@t<unix_ms>`）的入箱 6 小时延迟权威回绑
 - 终端人工直敲 `h8s record` / `h8s core edit`（`origin = "cli"`）携带 `cli://<node>@t<unix_ms>`，天然具备人类权威，Stage 0 立即落库；
@@ -277,13 +277,14 @@ WHERE slot_key = ?
   ```
 - **显式能力标志注入与单子项剥离事务提交**：
   - 调用 `iterate_subject` 前，Go 层按冷却锁与当前配额算出并显式向 Prompt 注入三个布尔/整数标志：**`self_edit_allowed`**、**`counterpart_edit_allowed`**、**`remaining_proposal_slots`**。`persona_core = false` 或 `craft` 模式下两项心核权限均关闭。`root.md` 始终只读，即使没有初始化也不能由 Stage 2 创建。
-  - 提示中同时提供本批有效便签和至多 30 条上次水位前、来自往日的有效定论或踩坑便签。优先覆盖不同日期，逐条提供可核验的 `note://` 引用。规则目录含前提，提案目录含待决项与驳回冷却中的目标键。
+  - 在上次水位之后封存的有效便签中，优先选定论或踩坑，再按封存时间和 ID 降序取至多 32 条，按封存时间和 ID 升序展示。从其余有效便签中补充至多 30 条本地日期早于今天的定论或踩坑，优先覆盖不同日期。首次迭代和大量补录时也能引用往日证据。每条便签均提供可核验的 `note://` 引用。
+  - 印记优先选累计命中至少 3 次的自身摩擦，再按最近命中时间降序、键名升序取至多 32 条。新便签和印记的 `anchors` 数组仅展示前两个锚点，证据校验仍查主库完整记录。规则目录含前提，提案目录含待决项与驳回冷却中的目标键。
   - 单次调用闭环三层自迭代：
     1. **环 ① · 认知假设自迭代（`threads`，活跃 `open <= 5`，标注 `domain`）**：先拿本批新便签逐条核验全部 `open` `threads.falsify_if`，命中反例当场标 `falsified` 认错结案，命中预期标 `confirmed`；在配额内可立新 `thread`；
     2. **环 ② · 双轴心核新陈代谢（`core_files` 的 `self.md` / `counterpart.md`）**：受 Go 唯一配额层硬字数（`350 / 450`）、单次改动 `<= 2` 行、冷却锁（`72h / 24h`）、`>= 2` 跨日 `note://` 锚点及 `core_files` 反腐化 + 凭据正则硬闸约束，同步写 `core_diffs`。每个文件每轮至多改一次，逐条新增或改写的非空、非标题行和 `evidence_anchors` 各自都要引用至少两天的便签。所有引用均须指向未撤回、未脱敏的实体便签。
     3. **环 ③ · 痛觉泛化与调整提案（`marks` + `proposals`，活跃 `pending <= 2`，标注 `domain`、`kind`、`reason`）**：原位细化已有机制印记，保留 `hit_count` 和 `last_hit_at`。在前提证伪（`premise_falsified`）、稳定模式浮现（`stable_pattern`）或自身摩擦达标（`self_friction`）时产出带结构化 `payload_json` 的提案（同 `target_key` 被驳回后 `7` 天内禁止重复提案）；
   - **提交**。五组输出均为必填数组。提案的 `payload` 采用固定七个字符串字段，未用字段填空串。Go 层按动作提取对应字段，预检目标规则、配额与红线预算。每个子项使用独立 `SAVEPOINT`，违规项回滚并记 `stage2_item_stripped`。合规变更与 `last_iteration_at` 的推进、失败次数和退避时间的清零在同一事务内提交。仅有业务变更时才将 `rev` 增加一次。
-  - **故障退避**。生成失败或整批输出无法解析时记录 `stage2_error`，保留迭代水位，单独递增 `stage2_fail_streak`，将 `stage2_backoff_until` 依次设为 5、15、30、60 分钟后，后续以 60 分钟为上限。此前已提交的变更照常导出。
+  - **水位与故障退避**。Stage 1 结束后、检查碰撞前取时，成功时以此时间推进迭代水位。生成失败或整批输出无法解析时记录 `stage2_error`，保留原水位，单独递增 `stage2_fail_streak`。从实际失败时刻起计算 `stage2_backoff_until`，依次退避 5、15、30、60 分钟，后续以 60 分钟为上限。此前已提交的变更照常导出。
 
 Stage 1 / Stage 2 有变更完成后，按 §IV.4 导出物理 10 表只读快照（`VACUUM INTO` + `DROP` 4 张内部表 + `VACUUM` + `journal_mode=DELETE` + `fsync + PRAGMA quick_check`），压缩更新 `snapshots/latest.db.zst` 与 `snapshots/latest.meta.json`，并同步刷新 Hub 本机 `snapshot.db`。
 

@@ -73,10 +73,13 @@ func (a *llmAbort) Error() string { return a.task + ": " + a.cause.Error() }
 
 // Run holds compile.lock across ledger application, extraction, iteration and snapshot publication.
 func Run(ctx context.Context, paths config.Paths, cfg *config.Config, opts Options) (Result, error) {
-	nowMs := opts.NowMs
-	if nowMs <= 0 {
-		nowMs = time.Now().UnixMilli()
+	nowFn := func() int64 {
+		if opts.NowMs > 0 {
+			return opts.NowMs
+		}
+		return time.Now().UnixMilli()
 	}
+	nowMs := nowFn()
 	res := Result{
 		DryRun:     opts.DryRun,
 		Stage0Only: opts.Stage0Only,
@@ -149,7 +152,9 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, opts Optio
 			case err != nil:
 				stageErr = err
 			case cfg.EnableSelfIteration:
-				changed, stageErr = runStage2(ctx, w, cfg, gen, nowMs, &res)
+				// Stage 1 may have run for a long time. Freeze the watermark before reading evidence.
+				stage2NowMs := max(nowMs, nowFn())
+				changed, stageErr = runStage2(ctx, w, cfg, gen, stage2NowMs, nowFn, &res)
 				stateChanged = stateChanged || changed
 			}
 		}

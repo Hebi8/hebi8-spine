@@ -20,8 +20,13 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/store"
 )
 
+const (
+	maxIterationNewNotes = 32
+	maxIterationMarks    = 32
+)
+
 // runStage2 is called under compile.lock. No transaction is held across generation.
-func runStage2(ctx context.Context, w *store.Writer, cfg *config.Config, gen llm.Generator, nowMs int64, res *Result) (bool, error) {
+func runStage2(ctx context.Context, w *store.Writer, cfg *config.Config, gen llm.Generator, nowMs int64, nowFn func() int64, res *Result) (bool, error) {
 	db := w.DB()
 	var last int64
 	err := db.QueryRowContext(ctx, `SELECT
@@ -58,7 +63,7 @@ func runStage2(ctx context.Context, w *store.Writer, cfg *config.Config, gen llm
 		}
 	}
 	if err != nil {
-		return false, recordIterationFailure(ctx, w, nowMs, err, res)
+		return false, recordIterationFailure(ctx, w, max(nowMs, nowFn()), err, res)
 	}
 	model := resp.ModelID
 	if model == "" {
@@ -129,25 +134,30 @@ func loadIterationInput(ctx context.Context, db *sql.DB, cfg *config.Config, las
 		return in, err
 	}
 
-	// Serialize directories in a deterministic order. Rank prior evidence within
-	// each day first so a single busy day cannot crowd out cross-day citations.
-	err = db.QueryRowContext(ctx, `SELECT json_group_array(json_object(
-  'anchor','note://'||id,'day_local',day_local,'scope',scope,'domain',domain,
-  'kind',kind,'status_tag',status_tag,'title',title,'decision',decision,'premise',premise,
-  'tech_why',tech_why,'pain_summary',pain_summary,'authority_anchor',authority_anchor,'anchors',json(anchors_json)))
-FROM (SELECT * FROM event_notes WHERE retracted=0 AND redacted=0 AND sealed_at>?
-      ORDER BY sealed_at,id)`, last).Scan(&in.newNotes)
-	if err != nil {
-		return in, err
-	}
+	// On a backfill, unselected new notes can still supply prior-day evidence.
+	// Rank within each day so one busy day cannot crowd out other dates.
 	today := time.UnixMilli(nowMs).In(cfg.Location()).Format("2006-01-02")
-	err = db.QueryRowContext(ctx, `SELECT json_group_array(json_object(
-  'anchor','note://'||id,'day_local',day_local,'domain',domain,'kind',kind,
-  'status_tag',status_tag,'title',title,'decision',decision))
-FROM (SELECT *, row_number() OVER (PARTITION BY day_local ORDER BY occurred_at DESC,id) AS day_rank
-      FROM event_notes WHERE retracted=0 AND redacted=0 AND sealed_at<=? AND day_local<?
-        AND (status_tag='decided' OR kind='pitfall')
-      ORDER BY day_rank,day_local DESC,id LIMIT 30)`, last, today).Scan(&in.priorNotes)
+	err = db.QueryRowContext(ctx, `WITH selected AS (
+  SELECT * FROM event_notes WHERE retracted=0 AND redacted=0 AND sealed_at>?
+  ORDER BY (status_tag='decided' OR kind='pitfall') DESC,sealed_at DESC,id DESC LIMIT ?
+), prior AS (
+  SELECT id,day_local,domain,kind,status_tag,title,decision,
+         row_number() OVER (PARTITION BY day_local ORDER BY occurred_at DESC,id) AS day_rank
+  FROM event_notes WHERE retracted=0 AND redacted=0 AND day_local<?
+    AND (status_tag='decided' OR kind='pitfall') AND id NOT IN (SELECT id FROM selected)
+  ORDER BY day_rank,day_local DESC,id LIMIT 30
+)
+SELECT
+  (SELECT json_group_array(json_object(
+    'anchor','note://'||id,'day_local',day_local,'scope',scope,'domain',domain,
+    'kind',kind,'status_tag',status_tag,'title',title,'decision',decision,'premise',premise,
+    'tech_why',tech_why,'pain_summary',pain_summary,'authority_anchor',authority_anchor,
+    'anchors',(SELECT json_group_array(value) FROM (SELECT value FROM json_each(anchors_json) LIMIT 2))))
+   FROM (SELECT * FROM selected ORDER BY sealed_at,id)),
+  (SELECT json_group_array(json_object(
+    'anchor','note://'||id,'day_local',day_local,'domain',domain,'kind',kind,
+    'status_tag',status_tag,'title',title,'decision',decision))
+   FROM prior)`, last, maxIterationNewNotes, today).Scan(&in.newNotes, &in.priorNotes)
 	if err != nil {
 		return in, err
 	}
@@ -168,8 +178,9 @@ FROM (SELECT * FROM slot_rules WHERE active=1 ORDER BY slot_key LIMIT 80)`).Scan
 	err = db.QueryRowContext(ctx, `SELECT json_group_array(json_object(
   'trigger_key',trigger_key,'match_tokens',match_tokens,'lesson',lesson,'hit_count',hit_count,
   'half_life_days',half_life_days,'is_self_friction',is_self_friction,'last_hit_at',last_hit_at,
-  'anchors',json(anchors_json)))
-FROM (SELECT * FROM marks ORDER BY last_hit_at DESC,trigger_key)`).Scan(&in.marks)
+  'anchors',(SELECT json_group_array(value) FROM (SELECT value FROM json_each(anchors_json) LIMIT 2))))
+FROM (SELECT * FROM marks ORDER BY (is_self_friction=1 AND hit_count>=3) DESC,last_hit_at DESC,trigger_key
+      LIMIT ?)`, maxIterationMarks).Scan(&in.marks)
 	if err != nil {
 		return in, err
 	}
