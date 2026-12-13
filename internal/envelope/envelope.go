@@ -309,19 +309,28 @@ func (r compiledRules) cleanSingleMessage(m source.RawMessage) CleanedMessage {
 		return cm
 	}
 
-	// Split before removing footers so a footer in the history cannot erase
-	// the current turn. Only an outer agent envelope carries across the split.
+	// A system summary may quote a turn boundary and a human reply.
 	body := r.stripBlocks(unwrapUserRequest(noSpine))
+	outer := trimEnvelopeSpace(body)
+	if r.isSystem(outer) {
+		cm.AuthorKind = AuthorSystem
+		return cm
+	}
+
+	// Split before removing footers so a footer in the history cannot erase
+	// the current turn. Preserve the outer agent or scheduled sender.
 	history, active, split := splitActiveTurn(body, r.splits)
 	if split {
-		if ref, ok := r.agentParent(trimEnvelopeSpace(body)); ok {
+		if ref, ok := r.agentParent(outer); ok {
 			cm.AuthorKind, cm.ParentRef = AuthorAgent, ref
+		} else if r.scheduled != nil && matchAtHeadEnvelope(r.scheduled, outer) {
+			cm.AuthorKind = AuthorSchedule
 		}
 		cm.QuotedContext = strings.TrimSpace(history)
 		active = r.stripBlocks(active)
 	}
 	active = trimEnvelopeSpace(active)
-	if cm.AuthorKind != AuthorAgent {
+	if cm.AuthorKind == "" {
 		if r.isSystem(active) {
 			cm.AuthorKind = AuthorSystem
 			return cm

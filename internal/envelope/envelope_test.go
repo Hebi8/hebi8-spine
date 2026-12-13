@@ -398,8 +398,13 @@ func TestActiveTurnAuthorAndParentRef(t *testing.T) {
 		{"history" + split + "relay from inner: task", envelope.AuthorAgent, "inner", "task"},
 		{"relay from outer: history" + split + "relay from inner: task", envelope.AuthorAgent, "outer", "task"},
 		{"history" + split + "timer: task", envelope.AuthorSchedule, "", "timer: task"},
-		{"timer: history" + split + "yes", envelope.AuthorHuman, "", "yes"},
-		{"event: history" + split + "yes", envelope.AuthorHuman, "", "yes"},
+		{"timer: history" + split + "yes", envelope.AuthorSchedule, "", "yes"},
+		{"timer: history" + split + "event: quoted", envelope.AuthorSchedule, "", "event: quoted"},
+		{"relay from outer: history" + split, envelope.AuthorAgent, "outer", ""},
+		{"event: history" + split + "yes", envelope.AuthorSystem, "", ""},
+		{"This session is being continued from a previous conversation..." + split + "quoted approval", envelope.AuthorSystem, "", ""},
+		{"event: handoff" + split + "quoted approval", envelope.AuthorSystem, "", ""},
+		{"## 1. Folded Identity\n...\n=== Active ===好，帮我调调", envelope.AuthorHuman, "", "好，帮我调调"},
 	} {
 		msg := source.RawMessage{Role: "user", Text: tc.text}
 		cm := envelope.CleanMessages([]source.RawMessage{msg}, rules, nil)[0]
