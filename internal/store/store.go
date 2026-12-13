@@ -159,6 +159,9 @@ func (w *Writer) Init(ctx context.Context, cfg *config.Config, rootContent strin
 	if err := setMetaIfMissing(ctx, tx, "stage2_fail_streak", "0"); err != nil {
 		return err
 	}
+	if err := setMetaIfMissing(ctx, tx, "stage2_backoff_until", "0"); err != nil {
+		return err
+	}
 
 	if strings.TrimSpace(rootContent) != "" {
 		if err := guard.ValidateCoreFile("root.md", rootContent, cfg.Quotas); err != nil {
@@ -171,7 +174,7 @@ func (w *Writer) Init(ctx context.Context, cfg *config.Config, rootContent strin
 		); err != nil {
 			return fmt.Errorf("insert core_files root.md: %w", err)
 		}
-		if err := setMeta(ctx, tx, "root_sha256", sum); err != nil {
+		if err := SetMeta(ctx, tx, "root_sha256", sum); err != nil {
 			return err
 		}
 		if hadRev {
@@ -189,7 +192,8 @@ func setMetaIfMissing(ctx context.Context, tx *sql.Tx, k, v string) error {
 	return err
 }
 
-func setMeta(ctx context.Context, tx *sql.Tx, k, v string) error {
+// SetMeta stores a compiler metadata value in the caller's transaction.
+func SetMeta(ctx context.Context, tx *sql.Tx, k, v string) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`, k, v)
 	return err
 }
@@ -230,7 +234,7 @@ func BumpRev(ctx context.Context, tx *sql.Tx) (int64, error) {
 	}
 	cur, _ := strconv.ParseInt(curStr, 10, 64)
 	next := cur + 1
-	if err := setMeta(ctx, tx, "rev", strconv.FormatInt(next, 10)); err != nil {
+	if err := SetMeta(ctx, tx, "rev", strconv.FormatInt(next, 10)); err != nil {
 		return 0, err
 	}
 	return next, nil
@@ -248,48 +252,41 @@ type SlotRuleInput struct {
 	DecidedAt       int64
 }
 
-// UpsertSlotRule validates quotas/anchors/anti-staleness/secrets/redline-budget and executes
-// the exact doc 02 §IV.2 monotonic decided_at > 0 upsert with same-ms retire precedence.
-// Returns applied=false when skipped due to stale decided_at or same-ms retired rule.
-func UpsertSlotRule(ctx context.Context, tx *sql.Tx, cfg *config.Config, in SlotRuleInput) (applied bool, err error) {
+// ValidateSlotRuleContent checks the same candidate for a proposed or authorized
+// write. Only an actual upsert requires a human authority anchor and timestamp.
+func ValidateSlotRuleContent(ctx context.Context, tx *sql.Tx, cfg *config.Config, in SlotRuleInput) error {
 	in.SlotKey = strings.TrimSpace(in.SlotKey)
 	if in.SlotKey == "" {
-		return false, fmt.Errorf("slot_rules.slot_key must not be empty")
+		return fmt.Errorf("slot_rules.slot_key must not be empty")
 	}
 	if !cfg.HasDomain(in.Domain) {
-		return false, fmt.Errorf("slot_rules.domain %q is not in configured domains %v", in.Domain, cfg.Domains)
+		return fmt.Errorf("slot_rules.domain %q is not in configured domains %v", in.Domain, cfg.Domains)
 	}
 	switch in.Category {
 	case "redline", "intentional", "lexicon", "preference":
 	default:
-		return false, fmt.Errorf("invalid slot_rules.category %q", in.Category)
+		return fmt.Errorf("invalid slot_rules.category %q", in.Category)
 	}
 	if strings.TrimSpace(in.ScopeFilter) == "" {
 		in.ScopeFilter = "*"
 	}
-	if in.DecidedAt <= 0 {
-		return false, fmt.Errorf("slot_rules.decided_at must be > 0 (got %d)", in.DecidedAt)
-	}
-	if err := guard.ValidateAuthorityAnchor(in.AuthorityAnchor, false); err != nil {
-		return false, err
-	}
 	if err := guard.ValidateRuneCount("slot_rules.statement", in.Statement, cfg.Quotas.SlotStatementMaxRunes); err != nil {
-		return false, err
+		return err
 	}
 	if err := guard.ValidateRuneCount("slot_rules.premise", in.Premise, cfg.Quotas.SlotPremiseMaxRunes); err != nil {
-		return false, err
+		return err
 	}
 	if err := guard.ValidateSlotRuleAntiStaleness(in.Category, in.Statement, in.Premise); err != nil {
-		return false, err
+		return err
 	}
 
 	// Enforce active count quota (<= 80) and redline+intentional <= 250 tokens effective budget.
 	existing, activeCount, alreadyActive, err := loadActiveSlotRulesForBudget(ctx, tx, in.SlotKey)
 	if err != nil {
-		return false, err
+		return err
 	}
 	if !alreadyActive && cfg.Quotas.SlotActiveMaxCount > 0 && activeCount+1 > cfg.Quotas.SlotActiveMaxCount {
-		return false, fmt.Errorf("slot_rules active count quota exceeded: %d > max %d", activeCount+1, cfg.Quotas.SlotActiveMaxCount)
+		return fmt.Errorf("slot_rules active count quota exceeded: %d > max %d", activeCount+1, cfg.Quotas.SlotActiveMaxCount)
 	}
 	if _, err := guard.ValidateRedlineBudget(cfg, existing, guard.RedlineRule{
 		SlotKey:     in.SlotKey,
@@ -299,9 +296,29 @@ func UpsertSlotRule(ctx context.Context, tx *sql.Tx, cfg *config.Config, in Slot
 		Statement:   in.Statement,
 		Active:      true,
 	}); err != nil {
-		return false, err
+		return err
 	}
 
+	return nil
+}
+
+// UpsertSlotRule validates quotas/anchors/anti-staleness/secrets/redline-budget and executes
+// the exact doc 02 §IV.2 monotonic decided_at > 0 upsert with same-ms retire precedence.
+// Returns applied=false when skipped due to stale decided_at or same-ms retired rule.
+func UpsertSlotRule(ctx context.Context, tx *sql.Tx, cfg *config.Config, in SlotRuleInput) (applied bool, err error) {
+	in.SlotKey = strings.TrimSpace(in.SlotKey)
+	if strings.TrimSpace(in.ScopeFilter) == "" {
+		in.ScopeFilter = "*"
+	}
+	if in.DecidedAt <= 0 {
+		return false, fmt.Errorf("slot_rules.decided_at must be > 0 (got %d)", in.DecidedAt)
+	}
+	if err := guard.ValidateAuthorityAnchor(in.AuthorityAnchor, false); err != nil {
+		return false, err
+	}
+	if err := ValidateSlotRuleContent(ctx, tx, cfg, in); err != nil {
+		return false, err
+	}
 	res, err := tx.ExecContext(ctx, `
 INSERT INTO slot_rules (
   slot_key, domain, category, scope_filter, statement, premise,
@@ -880,6 +897,56 @@ INSERT INTO marks (
 	return targetKey, nil
 }
 
+func mergedAnchorJSON(existing string, anchors []string) (string, error) {
+	if len(anchors) == 0 {
+		return "", errors.New("at least one provenance anchor is required")
+	}
+	for _, a := range anchors {
+		if err := guard.ValidateAnchor(a, false); err != nil {
+			return "", err
+		}
+	}
+	var previous []string
+	if err := json.Unmarshal([]byte(existing), &previous); err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(mergeUniqueStrings(previous, anchors))
+	return string(raw), err
+}
+
+// UpgradeMark refines an existing mechanism without recording an additional hit.
+func UpgradeMark(ctx context.Context, tx *sql.Tx, cfg *config.Config, in MarkInput) error {
+	key := guard.NormalizeTriggerKey(in.TriggerKey)
+	if key == "" || strings.TrimSpace(in.Lesson) == "" || in.HalfLifeDays <= 0 {
+		return errors.New("mark upgrade requires a key, lesson and positive half_life_days")
+	}
+	if err := guard.ValidateRuneCount("marks.lesson", in.Lesson, cfg.Quotas.MarkLessonMaxRunes); err != nil {
+		return err
+	}
+	if err := guard.ValidateNoSecrets("marks.lesson", in.Lesson); err != nil {
+		return err
+	}
+	if err := guard.ValidateNoSecrets("marks.match_tokens", in.MatchTokens); err != nil {
+		return err
+	}
+	tokens := guard.ParseMatchTokens(in.MatchTokens)
+	if len(tokens) == 0 {
+		return errors.New("marks.match_tokens must not be empty")
+	}
+	var existing string
+	if err := tx.QueryRowContext(ctx, `SELECT anchors_json FROM marks WHERE trigger_key=?`, key).Scan(&existing); err != nil {
+		return fmt.Errorf("load mark for upgrade: %w", err)
+	}
+	merged, err := mergedAnchorJSON(existing, in.Anchors)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE marks SET match_tokens=?, lesson=?, half_life_days=?,
+  is_self_friction=?, anchors_json=? WHERE trigger_key=?`,
+		strings.Join(tokens, ","), in.Lesson, in.HalfLifeDays, in.IsSelfFriction, merged, key)
+	return err
+}
+
 // UpsertCoreFile updates self.md or counterpart.md (and writes a core_diffs audit row),
 // or performs one-time initialization of root.md if not yet initialized.
 func UpsertCoreFile(ctx context.Context, tx *sql.Tx, cfg *config.Config, name, content string, evidenceAnchors []string, authorModel string, nowMs int64) (bool, error) {
@@ -910,7 +977,7 @@ func UpsertCoreFile(ctx context.Context, tx *sql.Tx, cfg *config.Config, name, c
 		); err != nil {
 			return false, fmt.Errorf("insert root.md: %w", err)
 		}
-		if err := setMeta(ctx, tx, "root_sha256", sum); err != nil {
+		if err := SetMeta(ctx, tx, "root_sha256", sum); err != nil {
 			return false, err
 		}
 		return true, nil
@@ -981,8 +1048,11 @@ func InsertThread(ctx context.Context, tx *sql.Tx, cfg *config.Config, in Thread
 	if !cfg.HasDomain(in.Domain) {
 		return "", fmt.Errorf("threads.domain %q is not in configured domains %v", in.Domain, cfg.Domains)
 	}
-	if strings.TrimSpace(in.FalsifyIf) == "" {
-		return "", fmt.Errorf("threads.falsify_if must not be empty")
+	if strings.TrimSpace(in.Curiosity) == "" || strings.TrimSpace(in.Expectation) == "" || strings.TrimSpace(in.FalsifyIf) == "" {
+		return "", errors.New("threads.curiosity, expectation and falsify_if must not be empty")
+	}
+	if in.Heat < 0 || in.Heat > 1 {
+		return "", errors.New("threads.heat must be in [0,1]")
 	}
 	if err := guard.ValidateRuneCount("threads.curiosity", in.Curiosity, cfg.Quotas.ThreadFieldMaxRunes); err != nil {
 		return "", err
@@ -1023,9 +1093,6 @@ func InsertThread(ctx context.Context, tx *sql.Tx, cfg *config.Config, in Thread
 	if in.UpdatedAt <= 0 {
 		in.UpdatedAt = in.OpenedAt
 	}
-	if in.Heat <= 0 {
-		in.Heat = 0.6
-	}
 	if strings.TrimSpace(in.ID) == "" {
 		in.ID = "th_" + randomHex(6)
 	}
@@ -1043,6 +1110,53 @@ INSERT INTO threads (
 		return "", fmt.Errorf("insert thread %q: %w", in.ID, err)
 	}
 	return in.ID, nil
+}
+
+// ThreadUpdateInput carries new evidence for an open thread.
+type ThreadUpdateInput struct {
+	ID             string
+	Status         string
+	Heat           float64
+	ResolutionNote string
+	Anchors        []string
+	UpdatedAt      int64
+}
+
+// UpdateThread merges evidence and resolves, suspends or reweights an open thread.
+func UpdateThread(ctx context.Context, tx *sql.Tx, cfg *config.Config, in ThreadUpdateInput) error {
+	switch in.Status {
+	case "open", "confirmed", "falsified", "dormant":
+	default:
+		return errors.New("invalid thread status")
+	}
+	if in.Heat < 0 || in.Heat > 1 {
+		return errors.New("threads.heat must be in [0,1]")
+	}
+	if err := guard.ValidateRuneCount("threads.resolution_note", in.ResolutionNote, cfg.Quotas.ThreadResolutionMaxRunes); err != nil {
+		return err
+	}
+	if err := guard.ValidateNoSecrets("threads.resolution_note", in.ResolutionNote); err != nil {
+		return err
+	}
+	var existing string
+	if err := tx.QueryRowContext(ctx, `SELECT anchors_json FROM threads WHERE id=? AND status='open'`, in.ID).Scan(&existing); err != nil {
+		return fmt.Errorf("load open thread: %w", err)
+	}
+	merged, err := mergedAnchorJSON(existing, in.Anchors)
+	if err != nil {
+		return err
+	}
+	if in.UpdatedAt <= 0 {
+		in.UpdatedAt = time.Now().UnixMilli()
+	}
+	var resolvedAt *int64
+	if in.Status == "confirmed" || in.Status == "falsified" {
+		resolvedAt = &in.UpdatedAt
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE threads SET status=?, heat=?, resolution_note=?, anchors_json=?,
+  updated_at=?, resolved_at=? WHERE id=? AND status='open'`,
+		in.Status, in.Heat, in.ResolutionNote, merged, in.UpdatedAt, resolvedAt, in.ID)
+	return err
 }
 
 // ProposalInput holds fields for InsertProposal.
@@ -1126,6 +1240,42 @@ INSERT INTO proposals (
 	return in.ID, nil
 }
 
+// RulePayload is the canonical payload of a rule_add or rule_update proposal.
+type RulePayload struct {
+	Category    string `json:"category"`
+	ScopeFilter string `json:"scope_filter"`
+	Statement   string `json:"statement"`
+	Premise     string `json:"premise"`
+}
+
+// ValidateProposalTarget checks a rule's identity both at proposal creation and
+// on approval, before applying the human verdict to a possibly changed slot.
+func ValidateProposalTarget(ctx context.Context, tx *sql.Tx, kind, target, domain string, createdAt int64) error {
+	if kind == "manual_tune" {
+		return nil
+	}
+	var active bool
+	var decidedAt int64
+	var currentDomain string
+	err := tx.QueryRowContext(ctx, `SELECT active, decided_at, domain FROM slot_rules WHERE slot_key=?`, target).Scan(&active, &decidedAt, &currentDomain)
+	if errors.Is(err, sql.ErrNoRows) {
+		if kind == "rule_add" {
+			return nil
+		}
+		return errors.New("proposal target does not exist")
+	}
+	if err != nil {
+		return err
+	}
+	if kind == "rule_add" {
+		return errors.New("proposal target already exists")
+	}
+	if !active || decidedAt > createdAt || currentDomain != domain {
+		return errors.New("proposal target is inactive, changed or in a different domain")
+	}
+	return nil
+}
+
 // ResolveProposal approves or rejects a pending proposal atomically inside tx, checking expected_created_at.
 func ResolveProposal(ctx context.Context, tx *sql.Tx, cfg *config.Config, targetID, verdict string, expectedCreatedAt int64, note, resolutionAnchor string, resolvedAt int64) error {
 	if verdict != "approve" && verdict != "reject" {
@@ -1165,14 +1315,12 @@ FROM proposals WHERE id = ?`, targetID).Scan(&domain, &kind, &targetKey, &payloa
 	newStatus := "rejected"
 	if verdict == "approve" {
 		newStatus = "approved"
+		if err := ValidateProposalTarget(ctx, tx, kind, targetKey, domain, createdAt); err != nil {
+			return err
+		}
 		switch kind {
 		case "rule_add", "rule_update":
-			var p struct {
-				Category    string `json:"category"`
-				ScopeFilter string `json:"scope_filter"`
-				Statement   string `json:"statement"`
-				Premise     string `json:"premise"`
-			}
+			var p RulePayload
 			if err := json.Unmarshal([]byte(payloadStr), &p); err != nil {
 				return fmt.Errorf("decode proposal payload for %q: %w", targetID, err)
 			}
@@ -1193,8 +1341,12 @@ FROM proposals WHERE id = ?`, targetID).Scan(&domain, &kind, &targetKey, &payloa
 				return fmt.Errorf("proposal %q rule upsert skipped due to newer/retired slot_rule", targetID)
 			}
 		case "rule_retire":
-			if _, err := RetractSlotRule(ctx, tx, targetKey, resolutionAnchor, resolvedAt); err != nil {
+			applied, err := RetractSlotRule(ctx, tx, "slot:"+targetKey, resolutionAnchor, resolvedAt)
+			if err != nil {
 				return err
+			}
+			if !applied {
+				return errors.New("proposal target could not be retired")
 			}
 		case "manual_tune":
 			// Approved and recorded; does not automatically mutate config.json.

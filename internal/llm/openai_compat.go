@@ -149,7 +149,7 @@ func (g *OpenAICompatGenerator) GenerateJSON(ctx context.Context, req Request) (
 		if len(snippet) > 1024 {
 			snippet = snippet[:1024] + "...(truncated)"
 		}
-		return Response{}, fmt.Errorf("openai_compat returned HTTP %d: %s", resp.StatusCode, snippet)
+		return Response{}, &httpStatusError{code: resp.StatusCode, detail: snippet}
 	}
 
 	var parsed chatCompletionResponse

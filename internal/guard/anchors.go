@@ -27,6 +27,7 @@ var (
 	reGitAnchor      = regexp.MustCompile(`^git://[^@\s]+@[0-9a-f]{7,40}$`)
 	reNoteAnchor     = regexp.MustCompile(`^note://n_[0-9]{8}_[a-z0-9]+$`)
 	reLegacyOrJSONL  = regexp.MustCompile(`^(legacy|jsonl)://[^#\s]+#L[1-9][0-9]*$`)
+	reNoteCitation   = regexp.MustCompile(`note://[^\s\[\],，。；）)]*`)
 	reNoteDateInLine = regexp.MustCompile(`note://n_([0-9]{8})_[a-z0-9]+`)
 )
 
@@ -128,6 +129,12 @@ func ValidateTrunkAnchor(anchor string) error {
 	default:
 		return fmt.Errorf("trunk anchor %q (kind %s) must be a leaf provenance anchor", anchor, kind)
 	}
+}
+
+// NoteCitations includes malformed references so they cannot silently pass
+// the existence check by sharing a prefix with a valid note ID.
+func NoteCitations(text string) []string {
+	return reNoteCitation.FindAllString(text, -1)
 }
 
 // ExtractNoteAnchorDates returns unique YYYYMMDD date prefixes from note:// citations in text.

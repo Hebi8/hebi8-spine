@@ -290,6 +290,14 @@ esac
 		t.Fatalf("unexpected compile result: %+v", compRes)
 	}
 
+	if compRes["stage2_triggered"] != false || compRes["stage2_items_stripped"] != float64(0) {
+		t.Fatalf("missing stage 2 diagnostics: %+v", compRes)
+	}
+	summary, err := execCLI("", "compile", "--stage0-only")
+	if err != nil || !strings.Contains(summary, "stage2(triggered=false") {
+		t.Fatalf("compile summary: %s (%v)", summary, err)
+	}
+
 	// 2. Run `h8s stdio-sync` over stdin/stdout
 	syncOut, err := execCLI(`{"client_epoch":"","client_rev":0,"ops":[]}`, "stdio-sync")
 	if err != nil {

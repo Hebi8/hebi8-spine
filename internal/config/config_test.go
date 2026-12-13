@@ -4,17 +4,18 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"unicode/utf8"
 )
 
 func TestResolvePathsPrecedence(t *testing.T) {
-	home := "/home/alice"
+	home := "/test-home"
 	// 1. Default literal XDG fallback
 	p := ResolvePathsWithEnv(func(string) string { return "" }, home)
-	if p.ConfigDir != "/home/alice/.config/hebi8-spine" ||
-		p.DataDir != "/home/alice/.local/share/hebi8-spine" ||
-		p.CacheDir != "/home/alice/.cache/hebi8-spine" {
+	if p.ConfigDir != "/test-home/.config/hebi8-spine" ||
+		p.DataDir != "/test-home/.local/share/hebi8-spine" ||
+		p.CacheDir != "/test-home/.cache/hebi8-spine" {
 		t.Fatalf("unexpected fallback paths: %+v", p)
 	}
 
@@ -234,5 +235,23 @@ func TestRootPresetsCatalogAndLookup(t *testing.T) {
 	presets[0].Slug = "mutated"
 	if fresh, ok := LookupRootPreset("explorer"); !ok || fresh.Slug != "explorer" {
 		t.Fatalf("ListRootPresets returned shared slice backing array")
+	}
+}
+
+func TestParseRejectsMalformedRegexes(t *testing.T) {
+	for _, field := range []string{"ignore_first_message_regex", "scheduled_first_message_regex", "agent_message_regexes", "system_message_regexes", "strip_block_regexes", "strip_prefix_regexes", "redirect_patterns", "decision_patterns", "scope_extract_regexes"} {
+		t.Run(field, func(t *testing.T) {
+			value := "[\"valid\",\"(\"]"
+			if strings.HasSuffix(field, "_regex") {
+				value = "\"(\""
+			}
+			data := "{\"envelope_rules\":{\"" + field + "\":" + value + "}}"
+			if field == "scope_extract_regexes" {
+				data = "{\"scope_extract_regexes\":[{\"pattern\":\"(\"}]}"
+			}
+			if _, err := Parse([]byte(data)); err == nil || !strings.Contains(err.Error(), field) {
+				t.Fatalf("expected error naming %s, got %v", field, err)
+			}
+		})
 	}
 }

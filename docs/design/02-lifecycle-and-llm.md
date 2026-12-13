@@ -50,7 +50,7 @@ type Reader interface {
   - `session_bindings` 主键为 **`(node_id, session_key)`**（`node_id` 为 16 位 hex ID，`node_name` 存可读名，`domain` 存确定性路由域，`persona_mode IN ('interactive', 'worker', 'off')`）；
   - 若某会话的 `session_bind` 晚于原片到达且权威 `scope / domain / persona_mode` 与兜底推导值不同，Stage 0 / Stage 1 自动更新 `session_bindings`、`episodes` 与 `open_works` 归属：若权威 `persona_mode == 'off'`，直接复用 `ScanForgotten` 原地脱敏与主干级联擦除；否则对尚未被外部引用的旧兜底 `event_notes` 标 `retracted = 1 (retracted_reason='session_rebound')`、将覆盖它的旧 `L0` 标脏重折，并按权威归属重提（以 `supersedes_id` 接替）。
 - **毒会话隔离与跨轮次重试**：
-  - 单个工作单元在提取或校验环节发生异常时，回滚该单元全部业务表写入，并**以独立小事务**写入/更新 **`episodes(status = 'retry_pending', retry_count = retry_count + 1)`**；
+  - 单个工作单元遇到非法请求、模型输出解析失败或业务校验失败时，回滚该单元全部业务表写入，并**以独立小事务**写入/更新 **`episodes(status = 'retry_pending', retry_count = retry_count + 1)`**；
   - 跨编译轮次累计失败满 **`3` 次**时，转为 **`status = 'quarantined'`** 并将脱敏诊断写入 `logs/compile-YYYY-MM.jsonl`，随即继续编译其他会话，**绝不阻塞全局编译流水线**。
 
 ---
@@ -65,28 +65,31 @@ type Reader interface {
 - 会话系统提示或首条消息命中内置不可关闭的编译器哨兵 **`<!-- h8s:compiler-internal -->`**（彻底掐断 `llm.driver = "exec"` 调起本机 CLI 后把编译任务本身又录进 `h8c` 造成自编译死循环！）；
 - 无可读有效消息（注：源端 30 天常规清理标记 `deleted = 1` / `gone = 1` 且无新消息可读时仅静默跳过，**绝不**触发历史脱敏；显式遗忘 `purged = 1` / `pending_forget = 1` 由 `ScanForgotten()` 处理）；
 - `session.app` 命中 `config.json` 中的 `ignore_apps`；
-- 首条消息在**头部固定信封区**命中 `ignore_first_message_regex`（如自动化批处理前缀 `^TASK:\s*`）。
+- 首条用户消息解包并去除系统块和配置的文本块后，在**头部固定信封区**命中 `ignore_first_message_regex`（如自动化批处理前缀 `^TASK:\s*`）。
 
 ### Step 2：全轮次（`seq >= 0`）独立 `author_kind` 判定与头尾边界加固
 对**每一条 `seq >= 0` 的 `role == "user"` 消息**逐条独立判定 `author_kind ∈ {'human', 'agent', 'schedule', 'system'}`：
 1. **不可关闭的内置防回音剥离**：先无条件剔除 `<spine_context>...</spine_context>` 块（不可在配置中关闭），彻底掐断 `spine` 开场注入被下轮再次编译的回音自激。
-2. **系统消息识别（`system`）**：`kind == "meta"`、`sidechain != ""`，或匹配 `<SYSTEM_MESSAGE>`、上下文压缩交接封条（Handoff / Rollover Seal）、子任务回执信封的消息，判为 `author_kind = "system"`。
+2. **系统消息识别（`system`）**。`kind == "meta"` 和非空 `sidechain` 直接判为系统消息。其余消息先解包可选的 `<USER_REQUEST>`，统一剔除系统引导行、`<SYSTEM_MESSAGE>`、`<ADDITIONAL_METADATA>`、`<USER_SETTINGS_CHANGE>` 和 `strip_block_regexes` 匹配的文本块。若正文为空，或去掉开头空白后在首字符命中内置交接、回执等信封或 `system_message_regexes`，则将净文置空并判为系统消息。
 3. **固定边界代理派发拦截与真人接管恢复（`agent` / `human`）**：
    - `agent_message_regexes`（在 `config.json` 配置的外层代理转发头或子代理派发头正则）与 `scheduled_first_message_regex` **严格锚定在消息头部固定信封区匹配**（如去掉可选包裹标签后的起始位置），防止真人在消息正文中粘贴、引用或讨论转发头文本时把整条真人消息误判为 `agent`；
-   - 仅将命中头部转发信封的单条消息判为 `author_kind = "agent"`（并提取 `parent_ref`）；
+   - 仅将命中头部转发信封的单条消息判为 `author_kind = "agent"`（可用正则命名捕获组 `(?P<parent_ref>...)` 提取来源）；
    - **子线程真人接管恢复**：即使某会话首条由代理或定时任务派出，只要后续轮次未命中头部代理/定时信封且含真实用户输入，该后续轮次照常判为 `author_kind = "human"`，绝不误杀真人在子会话里的当场拍板。
 
 ### Step 3：净荷提取（`clean_human_text`）、尾注整段截除与引用剥离
 对判定为 `human`（及需读取任务上下文的 `agent`）的消息按严格顺序执行清洗：
 1. **先执行自定义 `scope` 提取再剥后缀**：若 `session_bindings` 缺失且 `config.json` 配置了通用 `scope_extract_regexes`（每项含 `pattern` 与 `scope_template`，如 `$1` 捕获组替换），先在原始消息文本上提取自定义 `scope` 字符串作兜底归属，绝不在剥离尾注后丢失场域线索。
-2. **解包与去前缀**：若命中包裹标签（如 `<USER_REQUEST>...</USER_REQUEST>`）则取内部文本；按 `strip_prefix_regexes` 剥除客户端固定前置门控文本。
+2. **去前缀**。在已解包并判定作者的正文上，按 `strip_prefix_regexes` 剥除客户端固定前缀。
 3. **尾注标记整段截除（Tail-Marker Truncation）**：执行 `strip_suffix_markers` 时，在消息尾部区域**从末尾查找任一已知尾注起始标记的最后一次出现位置，命中后将该标记至消息末尾整段截除**（并按需重复直至无匹配尾注标记）——既防止正文中提及某标记字符串时正文被正向 `Index` 腰斩，也防止宿主在已知尾注后新增段落时漏剥残留。
-4. **拆分引用与代码噪声入 `quoted_context`**：将以下片段全部拆出存入独立的 `quoted_context` 字段，**不计入 `clean_human_text` 字数，也严禁作为 `human_quote` 候选池**：
+4. **分离折叠历史**。取所有非空 `context_split_markers` 中最后出现的分界线。把此前的历史置于 `quoted_context` 最前面，对此后的当前轮再次去除文本块和前缀。原判真人的当前轮若为空或命中系统头，改判为 `system`，净文置空。
+5. **拆分引用与代码噪声入 `quoted_context`**：将以下片段全部拆出存入独立的 `quoted_context` 字段，**不计入 `clean_human_text` 字数，也严禁作为 `human_quote` 候选池**：
    - Markdown 代码围栏（`` ```...``` ``）；
    - `<pasted_content>...</pasted_content>` 与 `<message-quote>...</message-quote>`；
    - Markdown 引用块（行首 `> `）；
    - CLI Slash 命令展开模板文本；
    - 超长日志行（如单行 `> 300` 字符的堆栈、JSON dump 或时间戳日志段）。
+
+宿主扩展只从 `config.json` 读取。所有 `envelope_rules` 和 `scope_extract_regexes` 正则在加载时校验。可选的[社区适配示例](../../examples/adapters/lody.envelope.json)只含 `envelope_rules`，按需合并到配置即可。
 
 ### Step 4：单便签级权威确认硬锁、极短拍板双锚点与取代链权威门禁
 同一父会话及其派出的 `worker` 子会话可关联为一个工作单元（Episode $E$），但**定论确认权精确到单张便签**：
@@ -107,6 +110,8 @@ type Reader interface {
 ## 三、双通道门控、极短拍板闭环与状态幂等分域日折
 
 为彻底消灭“安静重大拍板得 0 分沉底”与“编译报错刷屏挤占主干”的反转，采用相互解耦的双通道门控与基于 DB 状态的分域日折：
+
+提取分片以 40 条消息、24,000 个净文字符和 60 KiB 实际渲染字节为界，整条消息不拆开。Antigravity 的 `call_mcp_tool` 按内部工具名参与门控，预览显示 `mcp:<server>/<tool>` 或 `mcp:<tool>` 和紧凑的 `Arguments`。门控检查所有调用，每条消息最多展示 24 项，优先保留错误、工作区变更、首尾调用及不同工具，按原顺序输出并注明省略数量。跨分片的两条只读上下文保留原文和锚点，省去已处理的工具预览。
 
 ### 通道 A：提取门控（Recall-First —— 宁可多抽短卡，绝不漏掉安静拍板与极短确认）
 
@@ -249,7 +254,7 @@ WHERE slot_key = ?
 ### Stage 2：碰撞驱动的三环自迭代（`iterate_subject`，仅 `enable_self_iteration = true`）
 
 - **纯状态 SQL 碰撞触发门控（0 Token 检查，无真碰撞绝不调用模型）**：
-  读取 `last_iter = CAST(COALESCE((SELECT v FROM meta WHERE k = 'last_iteration_at'), '0') AS INTEGER)`，**仅当以下 3 条纯状态 SQL 中任一条达标**时，才发起 **1 次** `iterate_subject` 调用（若三天没人说话或无新碰撞：满足数为 0，**0 Token 直接跳过，零空闲空醒**）：
+  若 `meta['stage2_backoff_until']` 晚于当前时间则跳过。试运行仅报告触发状态。读取 `last_iter = CAST(COALESCE((SELECT v FROM meta WHERE k = 'last_iteration_at'), '0') AS INTEGER)`，**仅当以下 3 条纯状态 SQL 中任一条达标**时，才发起 **1 次** `iterate_subject` 调用（若三天没人说话或无新碰撞：满足数为 0，**0 Token 直接跳过，零空闲空醒**）：
   ```sql
   -- 条件 ①：新增有效决断或踩坑便签 >= 4 条
   SELECT COUNT(*) FROM event_notes
@@ -271,13 +276,14 @@ WHERE slot_key = ?
     AND hit_count >= 3;
   ```
 - **显式能力标志注入与单子项剥离事务提交**：
-  - 调用 `iterate_subject` 前，Go 层按冷却锁与当前配额算出并显式向 Prompt 注入三个布尔/整数标志：**`self_edit_allowed`**、**`counterpart_edit_allowed`**、**`remaining_proposal_slots`**（当 `persona_core = false` 时两者均为 `false` 并完全跳过心核微改）；
+  - 调用 `iterate_subject` 前，Go 层按冷却锁与当前配额算出并显式向 Prompt 注入三个布尔/整数标志：**`self_edit_allowed`**、**`counterpart_edit_allowed`**、**`remaining_proposal_slots`**。`persona_core = false` 或 `craft` 模式下两项心核权限均关闭。`root.md` 始终只读，即使没有初始化也不能由 Stage 2 创建。
+  - 提示中同时提供本批有效便签和至多 30 条上次水位前、来自往日的有效定论或踩坑便签。优先覆盖不同日期，逐条提供可核验的 `note://` 引用。规则目录含前提，提案目录含待决项与驳回冷却中的目标键。
   - 单次调用闭环三层自迭代：
     1. **环 ① · 认知假设自迭代（`threads`，活跃 `open <= 5`，标注 `domain`）**：先拿本批新便签逐条核验全部 `open` `threads.falsify_if`，命中反例当场标 `falsified` 认错结案，命中预期标 `confirmed`；在配额内可立新 `thread`；
-    2. **环 ② · 双轴心核新陈代谢（`core_files` 的 `self.md` / `counterpart.md`）**：受 Go 唯一配额层硬字数（`350 / 450`）、单次改动 `<= 2` 行、冷却锁（`72h / 24h`）、`>= 2` 跨日 `note://` 锚点及 `core_files` 反腐化 + 凭据正则硬闸约束，同步写 `core_diffs`；
-    3. **环 ③ · 痛觉泛化与调整提案（`marks` + `proposals`，活跃 `pending <= 2`，标注 `domain`、`kind`、`reason`）**：泛化并键跨仓机制印记，并在前提证伪（`premise_falsified`）、稳定模式浮现（`stable_pattern`）或自身摩擦达标（`self_friction`）时产出带结构化 `payload_json` 的提案（同 `target_key` 被驳回后 `7` 天内禁止重复提案）；
-  - **单子项剥离（不整批回滚）与同事务水位推进**：Go 校验层对个别超限、冷却违规或缺少跨日锚点的子项执行**单子项剥离并写入审计日志**，其余全部合规子项连同 **`meta['rev'] + 1`**、**`meta['last_iteration_at'] = now`** 与 **`meta['stage2_fail_streak'] = 0`** 在**同一 SQLite 事务**内原子提交；
-  - **故障退避**：仅当发生网络/传输或 JSON 解析级异常时递增 `meta['stage2_fail_streak']`（连续失败上限 `<= 2` 次即退避至下一编译周期，不阻塞 Stage 0/1 与快照导出）。
+    2. **环 ② · 双轴心核新陈代谢（`core_files` 的 `self.md` / `counterpart.md`）**：受 Go 唯一配额层硬字数（`350 / 450`）、单次改动 `<= 2` 行、冷却锁（`72h / 24h`）、`>= 2` 跨日 `note://` 锚点及 `core_files` 反腐化 + 凭据正则硬闸约束，同步写 `core_diffs`。每个文件每轮至多改一次，逐条新增或改写的非空、非标题行和 `evidence_anchors` 各自都要引用至少两天的便签。所有引用均须指向未撤回、未脱敏的实体便签。
+    3. **环 ③ · 痛觉泛化与调整提案（`marks` + `proposals`，活跃 `pending <= 2`，标注 `domain`、`kind`、`reason`）**：原位细化已有机制印记，保留 `hit_count` 和 `last_hit_at`。在前提证伪（`premise_falsified`）、稳定模式浮现（`stable_pattern`）或自身摩擦达标（`self_friction`）时产出带结构化 `payload_json` 的提案（同 `target_key` 被驳回后 `7` 天内禁止重复提案）；
+  - **提交**。五组输出均为必填数组。提案的 `payload` 采用固定七个字符串字段，未用字段填空串。Go 层按动作提取对应字段，预检目标规则、配额与红线预算。每个子项使用独立 `SAVEPOINT`，违规项回滚并记 `stage2_item_stripped`。合规变更与 `last_iteration_at` 的推进、失败次数和退避时间的清零在同一事务内提交。仅有业务变更时才将 `rev` 增加一次。
+  - **故障退避**。生成失败或整批输出无法解析时记录 `stage2_error`，保留迭代水位，单独递增 `stage2_fail_streak`，将 `stage2_backoff_until` 依次设为 5、15、30、60 分钟后，后续以 60 分钟为上限。此前已提交的变更照常导出。
 
 Stage 1 / Stage 2 有变更完成后，按 §IV.4 导出物理 10 表只读快照（`VACUUM INTO` + `DROP` 4 张内部表 + `VACUUM` + `journal_mode=DELETE` + `fsync + PRAGMA quick_check`），压缩更新 `snapshots/latest.db.zst` 与 `snapshots/latest.meta.json`，并同步刷新 Hub 本机 `snapshot.db`。
 
@@ -362,6 +368,6 @@ type Response struct {
 |---|---|---|---|---|
 | **`extract_episode`** | Stage 1：非静默会话命中通道 A 提取门控 | 清洗后的消息序列（标明 `author_kind` 与 `h8c://<node>/<session_key>#id<N>` 锚点；`first_seq > 0` 时附前段末 2 条只读 `prior_context`）+ 文件改动/提交与去重报错摘要 + **当前全量活跃 `slot_rules`（`<=80`）与 `marks` 键目录** + 同 `scope` 近期有效便签摘要 | `{ notes: [{ ..., domain }], rule_updates: [...], marks: [...] }` | 校验锚点来自候选池；**`domain` 由 Go 按会话绑定确定性路由覆盖/钳制于当前场域允许的 `config.domains` 子集内**（不盲信模型猜测）；零人类轮次纯自动/worker 禁止产 `event_notes`；每张 `decided` 与规则更新强检人类 `authority_anchor`（`< 12` 字置空 `human_quote` 并强制双锚点；非空 `human_quote` NFKC 去空白不匹配仅清空记告警不降级）；纯 worker 提交强降 `implemented_unverified`；禁止新建 `redline/intentional`；`marks` 归一化+Jaccard `>=0.5` 并键；凭据命中原地打码 `[REDACTED_SECRET]` |
 | **`fold_trunk`** | Stage 1：DB 查出存在未被活跃 `L0` 覆盖的有效 `event_notes` 的 `(day_local, domain)`（或到期 `L1/L2`） | **该日该域全部有效 `event_notes` 摘要整批输入**（或待折下层同域 `trunk_nodes`） | `{ nodes: [{ summary_text, anchors, covered_ids }] }`（每日每域 `1~3` 条无主语纪实 `L0`） | 校验条数 `1~3`、Go 配额字符上限（`140/260/350`）、`anchors` 为合法原片锚点（`L1/L2` 继承代表性叶子锚点）、凭据打码；同事务插入新 `L0` 并批量 `superseded_by` 旧活跃 `L0` |
-| **`iterate_subject`** | Stage 2：纯状态 SQL 达标且 `enable_self_iteration = true` | 当前 `core_files` + 显式能力标志（`self_edit_allowed` / `counterpart_edit_allowed` / `remaining_proposal_slots`）+ 本批新增有效 `event_notes` + 当前活跃 `threads`（`<=5`）+ 活跃 `slot_rules` 与 `marks` + 当前 `pending` `proposals` | `{ thread_updates: [...], new_threads: [...], core_edits: [...], mark_upgrades: [...], proposals: [{ domain, kind, reason, target_key, summary, payload, anchors }] }` | Go 配额校验（`open threads <= 5`、`falsify_if` 非空、`core` `350/450` 字 + `<=2` 行 + 冷却 + `>=2` 跨日 `note://` + `core_files` 反腐化正则、`pending proposals <= 2` + 7 天驳回冷却）；**违规子项单子项剥离记日志**，合规子项连同 `meta['rev']` 与 `meta['last_iteration_at']` 同事务提交 |
+| **`iterate_subject`** | Stage 2：纯状态 SQL 达标且 `enable_self_iteration = true` | 当前 `core_files` + 显式能力标志（`self_edit_allowed` / `counterpart_edit_allowed` / `remaining_proposal_slots`）+ 本批新增有效 `event_notes` 与跨日证据目录 + 当前活跃 `threads`（`<=5`）+ 活跃 `slot_rules` 与 `marks` + 当前 `pending` `proposals` | `{ thread_updates: [...], new_threads: [...], core_edits: [...], mark_upgrades: [...], proposals: [{ domain, kind, reason, target_key, summary, payload, anchors }] }` | Go 配额校验（`open threads <= 5`、`falsify_if` 非空、`core` `350/450` 字 + `<=2` 行 + 冷却 + `>=2` 跨日 `note://` + `core_files` 反腐化正则、`pending proposals <= 2` + 7 天驳回冷却）；**违规子项单子项剥离记日志**，合规子项连同 `meta['rev']` 与 `meta['last_iteration_at']` 同事务提交 |
 
-**单单元故障隔离保证**：单个工作单元在 `extract_episode` 遇网络抖动、额度耗尽或结构解析失败时，仅回滚该单元业务写入，以独立小事务写入/递增 `episodes(status = 'retry_pending', retry_count + 1)`（跨轮次满 3 次标 `quarantined` 并记日志），绝不污染其他已成功落盘的单元，也绝不卡死全局编译进度。
+**临时故障与单元重试**。HTTP 429、502、503、504，临时网络错误、模型调用超时及明确的限流、过载、额度耗尽信号会终止本轮后续模型调用。提取和折叠分别只记一次 `llm_transient_abort` 或 `fold_trunk_transient_abort` 并返回警告。未完成部分不增加 `retry_count`，不进入隔离，也不推进会话水位。已提交的分片和 Stage 0 变更照常导出。非法输入、结构错误等单元级失败仍按三次重试规则隔离。

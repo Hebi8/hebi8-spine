@@ -49,11 +49,11 @@
 > **不重复注入全局基础守则**：通用的日常 CLI 守则直接留在各宿主原生的全局规则文件中，不在 `h8s open` 重复拼装烧 Token。
 
 ### 预算分桶与「红线不退让 + 其余整条退让」裁剪规则
-- 所有 Token 预算均使用 [01-content-structure.md](01-content-structure.md) 定义的**确定性 0-LLM Token 估算器**（汉字/假名/韩文 `1 token`，其余字节 `ceil(bytes / 4)`）。
+- 所有 Token 预算均使用 [01-content-structure.md](01-content-structure.md) 定义的**确定性 0-LLM Token 估算器**（汉字/假名/韩文 `1 token`，其余字节 `ceil(bytes / 4)`）。每个标题和正文行只计量一次。裁剪时按未取整的 `4 × 中日韩字符数 + 其他 UTF-8 字节数` 增减，并计入换行、折叠提示与数字位数，最后统一向上取整。
 - 默认总预算上限：`companion` 为 `2,000 tokens`、`craft` 为 `1,350 tokens`、`worker` 为 `550 tokens`（均可在 `config.json` 覆盖）。
 - **段 ① 弹性退让预期**：当 `core_files`（`root.md + self.md + counterpart.md`）接近满容时，段 ① `1.3` 主干节点按时间从旧到新整条退让缩减渲染行数是**预期设计行为**，保住心核完整同时严守 850 tokens 分桶红线。
 - **红线与刻意保留永不退让**：段 ② `2.1` 中的 `redline` 与 `intentional` 享有最高优先级，**绝不在 `h8s open` 时静默裁剪**；防膨胀由写入端（`h8s record` / `h8s_record` / 提案应用）按「单次开场实际生效集（`scope_filter = '*'` + 目标 `scope`）」硬卡 `<= 250 tokens` 实现，满额时通过 `retract(target_id="slot:<slot_key>")` 退役旧规则释放额度。
-- **其余段落严禁半句截断**：超出分桶预算时，按时间从旧到新整条退让为一行折叠提示（如 `… 另有 4 条本场域早期便签，需要时调 h8s_recall`），绝不在句子或锚点中间硬切。
+- **其余段落严禁半句截断**：超出分桶预算时，按时间从旧到新整条退让为一行折叠提示（如 `… 另有 4 条本场域早期便签，需要时调 h8s_recall`），绝不在句子或锚点中间硬切。只剩一条当前场域便签且仍有多条匹配印记时，先移除权重较低的印记。主干或便签被全部裁掉时，一并去掉该块标题与折叠提示。
 
 ---
 
@@ -102,7 +102,7 @@
 以下展示同一组中性通用场景在不同 `profile`、`scope` 与 `persona_mode` 下的实际开场输出：
 - 所有原片锚点严格采用 `h8c://<node>/<session_key>[@r<rev>]#id<msg_id>`（无 `@g<gen>`）；
 - `trunk_nodes` 统一采用无主语干练纪实句式，节点自身 ID 标注在头部元信息（`id=...`），行尾方括号仅放合法原片锚点（`L1/L2` 继承底层代表性叶子原片锚点）；
-- 所有 `decided` 封口便签同时展示人类 `h8c://` `authority_anchor` 与（如有）`git://` 落地锚点。
+- 主干、印记、挂念、便签与提案行尾最多展示两个不同锚点。便签优先显示 `authority_anchor`，有提交时再显示 `git://`。其他条目优先配对原片与提交，没有互补锚点时按原顺序取前两个不同锚点。数据库、快照、`h8s recall` 与 `h8s_recall` 保留完整锚点集。
 
 ### 样例 1：`companion` 选型 · 日常工作区主会话（`scope="workspace:notes"`，`persona_mode="interactive"`）
 

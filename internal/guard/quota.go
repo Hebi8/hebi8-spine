@@ -67,45 +67,37 @@ func ValidateCoreFile(name, content string, q config.QuotasConfig) error {
 	}
 }
 
-// ChangedLineCount computes a line-level edit count between prev and next.
+// ChangedLineCount counts replacements as one change and ignores blank lines.
 func ChangedLineCount(prev, next string) int {
-	oldLines := splitNonEmptyTrimmedLines(prev)
-	newLines := splitNonEmptyTrimmedLines(next)
-
-	oldSet := make(map[string]int, len(oldLines))
-	for _, l := range oldLines {
-		oldSet[l]++
-	}
-	newSet := make(map[string]int, len(newLines))
-	for _, l := range newLines {
-		newSet[l]++
-	}
-	added := 0
-	for l, cnt := range newSet {
-		if d := cnt - oldSet[l]; d > 0 {
-			added += d
-		}
-	}
-	removed := 0
-	for l, cnt := range oldSet {
-		if d := cnt - newSet[l]; d > 0 {
-			removed += d
-		}
-	}
-	if added >= removed {
-		return added
-	}
-	return removed
+	count, _ := LineChanges(prev, next)
+	return count
 }
 
-func splitNonEmptyTrimmedLines(s string) []string {
-	var out []string
-	for _, line := range strings.Split(s, "\n") {
-		if t := strings.TrimSpace(line); t != "" {
-			out = append(out, t)
+// LineChanges also returns the added side of the same multiset difference for
+// checking citations. An unchanged line consumes only one copy of its old text.
+func LineChanges(prev, next string) (int, []string) {
+	old := make(map[string]int)
+	removed := 0
+	for line := range strings.SplitSeq(prev, "\n") {
+		if s := strings.TrimSpace(line); s != "" {
+			old[s]++
+			removed++
 		}
 	}
-	return out
+	var added []string
+	for line := range strings.SplitSeq(next, "\n") {
+		s := strings.TrimSpace(line)
+		if s == "" {
+			continue
+		}
+		if old[s] > 0 {
+			old[s]--
+			removed--
+		} else {
+			added = append(added, s)
+		}
+	}
+	return max(removed, len(added)), added
 }
 
 // BuildSimpleUnifiedDiff builds a concise unified diff for core_diffs audit storage.

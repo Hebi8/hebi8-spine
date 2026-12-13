@@ -24,17 +24,16 @@ const (
 )
 
 var (
-	reSpineContext        = regexp.MustCompile(`(?is)<spine_context\b[^>]*>.*?</spine_context>`)
-	reUserRequest         = regexp.MustCompile(`(?is)<USER_REQUEST\b[^>]*>(.*?)</USER_REQUEST>`)
-	reSystemBlock         = regexp.MustCompile(`(?is)<(?:SYSTEM_MESSAGE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b[^>]*>.*?</(?:SYSTEM_MESSAGE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>`)
-	reSystemIntroLine     = regexp.MustCompile(`(?im)^\s*The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*\n?`)
-	reSystemEnvelopeHead  = regexp.MustCompile(`(?is)^(?:<system-reminder\b|<task-notification\b|<local-command-stdout\b|<context_handoff\b|<subagent_notification\b|<!--\s*handoff\b|This session is being continued from a previous conversation|Context rollover|Conversation compacted)`)
-	rePastedOrQuoteTag    = regexp.MustCompile(`(?is)<(?:pasted_content|message-quote)\b[^>]*>.*?</(?:pasted_content|message-quote)>`)
-	reSlashCmdTag         = regexp.MustCompile(`(?is)<(?:command-message|command-name|command-args|local-command-caveat)\b[^>]*>.*?</(?:command-message|command-name|command-args|local-command-caveat)>`)
-	reSourceSessionParent = regexp.MustCompile(`(?m)^Source Session:\s*.*?\(([A-Za-z0-9_:-]{6,})\)`)
-	reTimestampCue        = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}`)
-	reStackFrameCue       = regexp.MustCompile(`(?:goroutine\s+\d+|panic:|Traceback \(most recent|Exception:|(?:\.go|\.py|\.ts|\.js|\.rs):\d+|^\s*at\s+\S+\s*\(|\b(?:ERROR|FATAL|WARN|INFO|DEBUG)\b\s*[:\[])`)
-	reMultiBlankLines     = regexp.MustCompile(`\n{3,}`)
+	reSpineContext       = regexp.MustCompile(`(?is)<spine_context\b[^>]*>.*?</spine_context>`)
+	reUserRequest        = regexp.MustCompile(`(?is)<USER_REQUEST\b[^>]*>(.*?)</USER_REQUEST>`)
+	reSystemBlock        = regexp.MustCompile(`(?is)<(?:SYSTEM_MESSAGE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b[^>]*>.*?</(?:SYSTEM_MESSAGE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>`)
+	reSystemIntroLine    = regexp.MustCompile(`(?im)^\s*The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*\n?`)
+	reSystemEnvelopeHead = regexp.MustCompile(`(?is)^(?:<system-reminder\b|<task-notification\b|<local-command-stdout\b|<context_handoff\b|<subagent_notification\b|<!--\s*handoff\b|This session is being continued from a previous conversation|Context rollover|Conversation compacted)`)
+	rePastedOrQuoteTag   = regexp.MustCompile(`(?is)<(?:pasted_content|message-quote)\b[^>]*>.*?</(?:pasted_content|message-quote)>`)
+	reSlashCmdTag        = regexp.MustCompile(`(?is)<(?:command-message|command-name|command-args|local-command-caveat)\b[^>]*>.*?</(?:command-message|command-name|command-args|local-command-caveat)>`)
+	reTimestampCue       = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}`)
+	reStackFrameCue      = regexp.MustCompile(`(?:goroutine\s+\d+|panic:|Traceback \(most recent|Exception:|(?:\.go|\.py|\.ts|\.js|\.rs):\d+|^\s*at\s+\S+\s*\(|\b(?:ERROR|FATAL|WARN|INFO|DEBUG)\b\s*[:\[])`)
+	reMultiBlankLines    = regexp.MustCompile(`\n{3,}`)
 )
 
 // CleanedMessage represents one transcript message after 0-LLM envelope stripping.
@@ -81,6 +80,8 @@ func ProcessSession(messages []source.RawMessage, cfg *config.Config, opts Sessi
 		scopeRegexes = cfg.ScopeExtractRegexes
 	}
 
+	compiled := compileRules(rules, scopeRegexes)
+
 	// Session-level Step 1 checks (compiler sentinel, ignore_apps, ignore_first_message_regex)
 	// apply strictly at the session head (!opts.IsContinuation), regardless of whether the source's first seq is 0 or >= 1.
 	isSessionHead := !opts.IsContinuation
@@ -89,16 +90,16 @@ func ProcessSession(messages []source.RawMessage, cfg *config.Config, opts Sessi
 		// after stripping <spine_context>, unwrapping <USER_REQUEST>, and trimming leading whitespace.
 		checkedFirstUser := false
 		for i, m := range messages {
-			if i == 0 && hasLeadingCompilerSentinel(m.Text) {
+			if i == 0 && compiled.hasLeadingCompilerSentinel(m.Text) {
 				return SessionResult{SkipQuiet: true, SkipReason: "compiler_internal"}
 			}
-			if strings.EqualFold(m.Role, "system") && hasLeadingCompilerSentinel(m.Text) {
+			if strings.EqualFold(m.Role, "system") && compiled.hasLeadingCompilerSentinel(m.Text) {
 				return SessionResult{SkipQuiet: true, SkipReason: "compiler_internal"}
 			}
 			if !checkedFirstUser && strings.EqualFold(m.Role, "user") &&
 				!strings.EqualFold(strings.TrimSpace(m.Kind), "meta") && strings.TrimSpace(m.Sidechain) == "" {
 				checkedFirstUser = true
-				if hasLeadingCompilerSentinel(m.Text) {
+				if compiled.hasLeadingCompilerSentinel(m.Text) {
 					return SessionResult{SkipQuiet: true, SkipReason: "compiler_internal"}
 				}
 				break
@@ -116,7 +117,7 @@ func ProcessSession(messages []source.RawMessage, cfg *config.Config, opts Sessi
 
 		if pat := strings.TrimSpace(rules.IgnoreFirstMessageRegex); pat != "" {
 			if re, err := regexp.Compile(pat); err == nil {
-				firstText := firstUserUnwrappedText(messages)
+				firstText := compiled.firstUserUnwrappedText(messages)
 				if matchAtHeadEnvelope(re, firstText) {
 					return SessionResult{SkipQuiet: true, SkipReason: "ignore_first_message"}
 				}
@@ -125,7 +126,7 @@ func ProcessSession(messages []source.RawMessage, cfg *config.Config, opts Sessi
 	}
 
 	// Step 2 & 3: Per-turn independent classification and payload extraction.
-	cleaned := CleanMessages(messages, rules, scopeRegexes)
+	cleaned := compiled.cleanMessages(messages)
 	extractedScope := ""
 	for _, cm := range cleaned {
 		if cm.ExtractedScope != "" {
@@ -143,17 +144,36 @@ func ProcessSession(messages []source.RawMessage, cfg *config.Config, opts Sessi
 // CleanMessages executes Step 2 (per-turn author_kind) and Step 3 (clean text + quoted_context)
 // independently on every message in messages.
 func CleanMessages(messages []source.RawMessage, rules config.EnvelopeRulesConfig, scopeRegexes []config.ScopeExtractRegex) []CleanedMessage {
-	agentRes := compileRegexList(rules.AgentMessageRegexes)
-	prefixRes := compileRegexList(rules.StripPrefixRegexes)
-	var schedRe *regexp.Regexp
-	if pat := strings.TrimSpace(rules.ScheduledFirstMessageRegex); pat != "" {
-		schedRe, _ = regexp.Compile(pat)
-	}
-	compiledScopeRes := compileScopeRegexes(scopeRegexes)
+	return compileRules(rules, scopeRegexes).cleanMessages(messages)
+}
 
+type compiledRules struct {
+	agents, systems, prefixes, blocks []*regexp.Regexp
+	scheduled                         *regexp.Regexp
+	suffixes, splits                  []string
+	scopes                            []compiledScopeRegex
+}
+
+func compileRules(rules config.EnvelopeRulesConfig, scopes []config.ScopeExtractRegex) compiledRules {
+	r := compiledRules{
+		agents:   compileRegexList(rules.AgentMessageRegexes),
+		systems:  compileRegexList(rules.SystemMessageRegexes),
+		prefixes: compileRegexList(rules.StripPrefixRegexes),
+		blocks:   compileRegexList(rules.StripBlockRegexes),
+		suffixes: rules.StripSuffixMarkers,
+		splits:   rules.ContextSplitMarkers,
+		scopes:   compileScopeRegexes(scopes),
+	}
+	if pat := strings.TrimSpace(rules.ScheduledFirstMessageRegex); pat != "" {
+		r.scheduled, _ = regexp.Compile(pat)
+	}
+	return r
+}
+
+func (r compiledRules) cleanMessages(messages []source.RawMessage) []CleanedMessage {
 	out := make([]CleanedMessage, 0, len(messages))
 	for _, m := range messages {
-		out = append(out, cleanSingleMessage(m, agentRes, schedRe, prefixRes, rules.StripSuffixMarkers, compiledScopeRes))
+		out = append(out, r.cleanSingleMessage(m))
 	}
 	return out
 }
@@ -190,44 +210,53 @@ func compileRegexList(patterns []string) []*regexp.Regexp {
 	return out
 }
 
-func hasLeadingCompilerSentinel(raw string) bool {
-	t := stripSpineContext(raw)
-	if inner, ok := unwrapUserRequest(t); ok {
-		t = inner
-	}
-	trimmed := strings.TrimLeft(t, " \t\r\n\ufeff")
-	return strings.HasPrefix(trimmed, CompilerInternalSentinel)
+func (r compiledRules) hasLeadingCompilerSentinel(raw string) bool {
+	t := strings.TrimLeft(unwrapUserRequest(stripSpineContext(raw)), " \t\r\n\ufeff")
+	return strings.HasPrefix(t, CompilerInternalSentinel) || strings.HasPrefix(r.stripBlocks(t), CompilerInternalSentinel)
 }
 
-func firstUserUnwrappedText(messages []source.RawMessage) string {
+func (r compiledRules) firstUserUnwrappedText(messages []source.RawMessage) string {
+	first := messages[0]
 	for _, m := range messages {
 		if strings.EqualFold(m.Role, "user") &&
 			!strings.EqualFold(strings.TrimSpace(m.Kind), "meta") && strings.TrimSpace(m.Sidechain) == "" {
-			t := stripSpineContext(m.Text)
-			if inner, ok := unwrapUserRequest(t); ok {
-				return strings.TrimSpace(inner)
-			}
-			return strings.TrimSpace(t)
+			first = m
+			break
 		}
 	}
-	if len(messages) > 0 {
-		t := stripSpineContext(messages[0].Text)
-		if inner, ok := unwrapUserRequest(t); ok {
-			return strings.TrimSpace(inner)
-		}
-		return strings.TrimSpace(t)
+	return r.stripBlocks(unwrapUserRequest(stripSpineContext(first.Text)))
+}
+
+func (r compiledRules) stripBlocks(text string) string {
+	// The intro itself mentions the opening tag. Remove it before matching paired tags.
+	text = reSystemIntroLine.ReplaceAllString(text, "")
+	text = reSystemBlock.ReplaceAllString(text, "")
+	for _, re := range r.blocks {
+		text = re.ReplaceAllString(strings.TrimLeft(text, " \t\r\n\ufeff"), "")
 	}
-	return ""
+	return strings.TrimLeft(strings.TrimSpace(text), "\ufeff \t\r\n")
+}
+
+func (r compiledRules) isSystem(text string) bool {
+	if text == "" || matchAtHeadEnvelope(reSystemEnvelopeHead, text) {
+		return true
+	}
+	for _, re := range r.systems {
+		if matchAtHeadEnvelope(re, text) {
+			return true
+		}
+	}
+	return false
 }
 
 func stripSpineContext(s string) string {
 	return reSpineContext.ReplaceAllString(s, "")
 }
 
-func unwrapUserRequest(s string) (string, bool) {
+func unwrapUserRequest(s string) string {
 	matches := reUserRequest.FindAllStringSubmatch(s, -1)
 	if len(matches) == 0 {
-		return s, false
+		return s
 	}
 	parts := make([]string, 0, len(matches))
 	for _, m := range matches {
@@ -235,17 +264,10 @@ func unwrapUserRequest(s string) (string, bool) {
 			parts = append(parts, m[1])
 		}
 	}
-	return strings.Join(parts, "\n"), true
+	return strings.Join(parts, "\n")
 }
 
-func cleanSingleMessage(
-	m source.RawMessage,
-	agentRes []*regexp.Regexp,
-	schedRe *regexp.Regexp,
-	prefixRes []*regexp.Regexp,
-	suffixMarkers []string,
-	scopeRes []compiledScopeRegex,
-) CleanedMessage {
+func (r compiledRules) cleanSingleMessage(m source.RawMessage) CleanedMessage {
 	cm := CleanedMessage{Raw: m}
 	role := strings.ToLower(strings.TrimSpace(m.Role))
 
@@ -269,7 +291,7 @@ func cleanSingleMessage(
 	noSpine := stripSpineContext(m.Text)
 
 	// Step 3.1 (early): Extract custom fallback scope from raw text BEFORE stripping suffixes.
-	cm.ExtractedScope = extractScopeFromText(noSpine, scopeRes)
+	cm.ExtractedScope = extractScopeFromText(noSpine, r.scopes)
 	if cm.ExtractedScope == "" && m.ScopeHint != "" {
 		cm.ExtractedScope = strings.TrimSpace(m.ScopeHint)
 	}
@@ -281,35 +303,17 @@ func cleanSingleMessage(
 		return cm
 	}
 
-	// Step 2.3: Real host format compatibility — unwrap <USER_REQUEST>...</USER_REQUEST> BEFORE
-	// checking for <SYSTEM_MESSAGE>/<ADDITIONAL_METADATA> so a real user/agent turn with trailing
-	// host-injected metadata/system blocks is NEVER misclassified as system.
-	body, hadUserReq := unwrapUserRequest(noSpine)
-	if !hadUserReq {
-		strippedSys := reSystemBlock.ReplaceAllString(body, "")
-		strippedSys = reSystemIntroLine.ReplaceAllString(strippedSys, "")
-		if strings.TrimSpace(strippedSys) == "" {
-			cm.AuthorKind = AuthorSystem
-			return cm
-		}
-		trimmedBody := strings.TrimSpace(strippedSys)
-		if reSystemEnvelopeHead.MatchString(trimmedBody) {
-			cm.AuthorKind = AuthorSystem
-			return cm
-		}
-		body = trimmedBody
-	} else {
-		body = strings.TrimSpace(body)
-		if body == "" {
-			cm.AuthorKind = AuthorSystem
-			return cm
-		}
+	// Unwrap first so metadata outside an explicit request never enters its payload.
+	body := r.stripBlocks(unwrapUserRequest(noSpine))
+	if r.isSystem(body) {
+		cm.AuthorKind = AuthorSystem
+		return cm
 	}
 
 	// Step 2.4: Head fixed envelope zone classification (agent / schedule / human).
 	cm.AuthorKind = AuthorHuman
 	matchedAgent := false
-	for _, re := range agentRes {
+	for _, re := range r.agents {
 		if matchAtHeadEnvelope(re, body) {
 			cm.AuthorKind = AuthorAgent
 			matchedAgent = true
@@ -324,29 +328,45 @@ func cleanSingleMessage(
 					cm.ParentRef = strings.TrimSpace(sub[1])
 				}
 			}
-			if cm.ParentRef == "" {
-				if sm := reSourceSessionParent.FindStringSubmatch(body); len(sm) >= 2 {
-					cm.ParentRef = strings.TrimSpace(sm[1])
-				}
-			}
 			break
 		}
 	}
-	if !matchedAgent && schedRe != nil && matchAtHeadEnvelope(schedRe, body) {
+	if !matchedAgent && r.scheduled != nil && matchAtHeadEnvelope(r.scheduled, body) {
 		cm.AuthorKind = AuthorSchedule
 	}
 
-	// Step 3.2: Strip configured prefix regexes iteratively from the head.
-	cleaned := stripPrefixes(body, prefixRes)
+	cleaned := truncateTailMarkers(stripPrefixes(body, r.prefixes), r.suffixes)
+	// A folded transcript may itself contain older boundaries. Only the final turn
+	// participates in human authority, even when the boundary precedes a system wake.
+	last, end := -1, 0
+	for _, marker := range r.splits {
+		if marker == "" {
+			continue
+		}
+		if i := strings.LastIndex(cleaned, marker); i > last {
+			last, end = i, i+len(marker)
+		}
+	}
+	if last >= 0 {
+		cm.QuotedContext = strings.TrimSpace(cleaned[:last])
+		body = r.stripBlocks(cleaned[end:])
+		if cm.AuthorKind == AuthorHuman && r.isSystem(body) {
+			cm.AuthorKind = AuthorSystem
+			return cm
+		}
+		cleaned = stripPrefixes(body, r.prefixes)
+	}
+	// A channel prefix can itself hide a system-only payload.
+	if cm.AuthorKind == AuthorHuman && cleaned != body && r.isSystem(cleaned) {
+		cm.AuthorKind = AuthorSystem
+		return cm
+	}
 
-	// Step 3.3: Tail-Marker Truncation using LastIndex from the tail.
-	cleaned = truncateTailMarkers(cleaned, suffixMarkers)
-
-	// Step 3.4: Split fenced code blocks, pasted/quoted tags, markdown quote lines, and
-	// overlong log/stack lines into quoted_context (never counted in clean_human_text).
 	cleanText, quoted := splitQuotedContext(cleaned)
 	cm.CleanText = cleanText
-	cm.QuotedContext = quoted
+	if quoted != "" {
+		cm.QuotedContext = strings.TrimSpace(cm.QuotedContext + "\n\n" + quoted)
+	}
 	return cm
 }
 

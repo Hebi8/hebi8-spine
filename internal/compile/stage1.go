@@ -27,6 +27,7 @@ const (
 	maxEpisodeRetries       = 3
 	maxEpisodeChunkMessages = 40
 	maxEpisodeChunkRunes    = 24000
+	maxEpisodeChunkBytes    = 60 * 1024
 )
 
 type prevEpisodeState struct {
@@ -153,49 +154,29 @@ func runStage1(
 			// Never compare list-level cand.MessageCount (e.g., Wake step_count) against prev.LastSeq+1 or prev.LastMsgID!
 			// Also allow quarantined sessions to resume compiling newly arrived messages (seq > quarantined.LastSeq).
 			if hasPrev && prev.Status != "retry_pending" {
+				// Only a settled list watermark covers the whole session. A committed prefix
+				// can share its last timestamp with a suffix deferred by rate limiting.
 				wm, hasWM := watermarks.Get(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey)
-				var hasNew bool
-				if hasWM {
-					highTime := prev.LastMsgTime
-					if wm.UpdatedAtMs > highTime {
-						highTime = wm.UpdatedAtMs
-					}
-					hasNew = cand.UpdatedAtMs > highTime || cand.MessageCount != wm.MessageCount
-				} else {
-					hasNew = cand.UpdatedAtMs > prev.LastMsgTime
-					if !hasNew && cand.UpdatedAtMs == 0 && prev.LastMsgTime == 0 {
-						hasNew = cand.MessageCount > prev.LastSeq+1
-					}
-				}
-				if !hasNew {
+				if hasWM && cand.UpdatedAtMs <= wm.UpdatedAtMs && cand.MessageCount == wm.MessageCount {
 					continue
 				}
 			}
 
 			changed, err := processCandidateSession(ctx, w, paths, cfg, reader, gen, watermarks, cand, prev, hasPrev, sinceMs, opts.DryRun, nowMs, lastStage0FP, res)
 			drainReaderWarnings(reader, paths, nowMs, res)
+			stateChanged = stateChanged || changed
 			if err != nil {
 				return stateChanged, err
-			}
-			if changed {
-				stateChanged = true
 			}
 		}
 	}
 
 	// 3. State-idempotent per-(day_local, domain) fold_trunk (L0 + aged L1/L2).
 	fStats, err := runFoldTrunk(ctx, w, paths, cfg, gen, nowMs, opts.DryRun)
-	if err != nil {
-		return stateChanged, err
-	}
 	res.TrunkL0Folded += fStats.L0Folded
 	res.TrunkL1Folded += fStats.L1Folded
 	res.TrunkL2Folded += fStats.L2Folded
-	if fStats.StateDirty {
-		stateChanged = true
-	}
-
-	return stateChanged, nil
+	return stateChanged || fStats.StateDirty, err
 }
 
 func processForgotten(
@@ -584,7 +565,7 @@ func processCandidateSession(
 					// B2: Confirmed zero new messages despite list metadata change -> advance observed watermark.
 					if !dryRun {
 						if cand.UpdatedAtMs > prev.LastMsgTime {
-							if err := advanceEpisodeLastMsgTime(ctx, w, reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey, prev.FirstSeq, cand.UpdatedAtMs, nowMs); err != nil {
+							if err := advanceEpisodeLastMsgTime(ctx, w, reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey, prev.FirstSeq, cand.UpdatedAtMs); err != nil {
 								return false, err
 							}
 						}
@@ -755,6 +736,20 @@ func processCandidateSession(
 
 		chunkHasPrev := hasPrev && idx == 0
 		resp, llmErr := gen.GenerateJSON(ctx, req)
+		if ctx.Err() != nil {
+			return anyChanged, ctx.Err()
+		}
+		if llm.IsTransientOrQuotaError(llmErr) {
+			return anyChanged, &llmAbort{task: req.TaskName, cause: llmErr}
+		}
+		var parsed extractOutput
+		if llmErr == nil {
+			if err := json.Unmarshal(resp.RawJSON, &parsed); err != nil {
+				llmErr = fmt.Errorf("parse extract_episode json: %w", err)
+			} else if parsed.Notes == nil || parsed.RuleUpdates == nil || parsed.Marks == nil {
+				llmErr = errors.New("extract_episode response requires notes, rule_updates and marks arrays")
+			}
+		}
 		if llmErr != nil {
 			status, fChanged, ferr := recordEpisodeFailure(ctx, w, paths, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, epLastMsgTime, contentRev, runningPrefixHash, scope, domain, mode, prev, chunkHasPrev, occurredAt, nowMs, chunkSourceRewritten, llmErr, res)
 			if ferr != nil {
@@ -768,23 +763,6 @@ func processCandidateSession(
 				break
 			}
 			// Quarantined: isolate ONLY this chunk and continue compiling subsequent chunks!
-			curPriorRaw = tailMessages(ch.Raw, 2)
-			continue
-		}
-
-		var parsed extractOutput
-		if perr := json.Unmarshal(resp.RawJSON, &parsed); perr != nil {
-			status, fChanged, ferr := recordEpisodeFailure(ctx, w, paths, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, epLastMsgTime, contentRev, runningPrefixHash, scope, domain, mode, prev, chunkHasPrev, occurredAt, nowMs, chunkSourceRewritten, fmt.Errorf("parse extract_episode json: %w", perr), res)
-			if ferr != nil {
-				return anyChanged, ferr
-			}
-			if fChanged {
-				anyChanged = true
-			}
-			if status == "retry_pending" {
-				allSettled = false
-				break
-			}
 			curPriorRaw = tailMessages(ch.Raw, 2)
 			continue
 		}
@@ -947,7 +925,7 @@ func applyExtractedEpisode(
 		}
 		if cm.AuthorKind == envelope.AuthorAssistant && cm.Raw.Anchor != "" {
 			lastAssistantAnchor = cm.Raw.Anchor
-		} else if cm.AuthorKind == envelope.AuthorHuman && cm.Raw.Anchor != "" {
+		} else if cm.AuthorKind == envelope.AuthorHuman && cm.Raw.Anchor != "" && cm.CleanText != "" {
 			humanAnchors[cm.Raw.Anchor] = cm
 			if lastAssistantAnchor != "" {
 				prevAssistantByAnchor[cm.Raw.Anchor] = lastAssistantAnchor
@@ -1405,13 +1383,12 @@ func upsertSkippedEpisode(
 	return sourceRewritten, nil
 }
 
-func advanceEpisodeLastMsgTime(ctx context.Context, w *store.Writer, sourceID, nodeID, sessionKey string, firstSeq, newLastMsgTime, nowMs int64) error {
+func advanceEpisodeLastMsgTime(ctx context.Context, w *store.Writer, sourceID, nodeID, sessionKey string, firstSeq, newLastMsgTime int64) error {
 	_, err := w.DB().ExecContext(ctx, `
 UPDATE episodes
-SET last_msg_time = CASE WHEN ? > last_msg_time THEN ? ELSE last_msg_time END,
-    updated_at = ?
+SET last_msg_time = max(last_msg_time, ?)
 WHERE source_id = ? AND node_id = ? AND session_key = ? AND first_seq = ?;`,
-		newLastMsgTime, newLastMsgTime, nowMs, sourceID, nodeID, sessionKey, firstSeq)
+		newLastMsgTime, sourceID, nodeID, sessionKey, firstSeq)
 	return err
 }
 
@@ -1441,21 +1418,21 @@ func splitEpisodeChunks(raw []source.RawMessage, cleaned []envelope.CleanedMessa
 	}
 	var chunks []episodeChunk
 	start := 0
-	curRunes := 0
-	for i := 0; i < len(raw); i++ {
-		msgRunes := 0
-		if i < len(cleaned) {
-			msgRunes = utf8.RuneCountInString(cleaned[i].CleanText)
-		}
-		if i > start && (i-start >= maxMsgs || curRunes+msgRunes > maxRunes) {
+	curRunes, curBytes := 0, 0
+	for i, msg := range cleaned {
+		msgRunes := utf8.RuneCountInString(msg.CleanText)
+		var rendered strings.Builder
+		writeCleanedMsg(&rendered, msg)
+		if i > start && (i-start >= maxMsgs || curRunes+msgRunes > maxRunes || curBytes+rendered.Len() > maxEpisodeChunkBytes) {
 			chunks = append(chunks, episodeChunk{
 				Raw:     raw[start:i],
 				Cleaned: cleaned[start:i],
 			})
 			start = i
-			curRunes = 0
+			curRunes, curBytes = 0, 0
 		}
 		curRunes += msgRunes
+		curBytes += rendered.Len()
 	}
 	if start < len(raw) {
 		chunks = append(chunks, episodeChunk{

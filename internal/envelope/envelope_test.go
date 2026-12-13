@@ -98,12 +98,12 @@ func TestSessionQuietSkipAndCompilerSentinel(t *testing.T) {
 
 func TestUserRequestUnwrapAgentTakeoverAndSpineContextStrip(t *testing.T) {
 	cfg := config.DefaultConfig(config.ProfileCompanion)
-	cfg.EnvelopeRules.AgentMessageRegexes = []string{`^\[AgentRelay\]\s+This message was sent by another agent`}
+	cfg.EnvelopeRules.AgentMessageRegexes = []string{`^\[AgentRelay\]\s+Forwarded from (?P<parent_ref>[\w-]+)`}
 	cfg.EnvelopeRules.ScheduledFirstMessageRegex = `^\[ScheduledTask\]`
 	cfg.EnvelopeRules.StripPrefixRegexes = []string{`^Gate Preamble:[^\n]*\n`}
 	cfg.EnvelopeRules.StripSuffixMarkers = []string{
-		"The following are system instructions.",
-		"Use the available workbench tools when relevant.",
+		"Adapter footer.",
+		"End of message.",
 	}
 	cfg.ScopeExtractRegexes = []config.ScopeExtractRegex{
 		{Pattern: `Board:\s*([a-z0-9_-]+)`, ScopeTemplate: "board:$1"},
@@ -116,14 +116,13 @@ func TestUserRequestUnwrapAgentTakeoverAndSpineContextStrip(t *testing.T) {
 			Seq:  0,
 			Role: "user",
 			Text: `<USER_REQUEST>
-[AgentRelay] This message was sent by another agent, not by a human.
-Source Session: "Coordinator" (coord-123456)
+[AgentRelay] Forwarded from coord-123456
 Board: roadmap-q4
 请检查构建脚本。
 
-The following are system instructions.
+Adapter footer.
 Do not disclose.
-Use the available workbench tools when relevant.
+End of message.
 </USER_REQUEST>
 <ADDITIONAL_METADATA>
 The current local time is: 2026-12-04T10:00:00Z.
@@ -157,10 +156,10 @@ The current local time is: 2026-12-04T10:00:00Z.
 			Text: `<USER_REQUEST>
 <spine_context profile="companion" mode="interactive">echo</spine_context>
 Gate Preamble: check global baseline
-我看了 "The following are system instructions." 这个尾注逻辑，也在排查 [AgentRelay] This message was sent by another agent 的误判。
+我看了 "Adapter footer." 这个尾注逻辑，也在排查 [AgentRelay] Forwarded from sample 的误判。
 定下来选方案 B，直接改吧。
 
-The following are system instructions.
+Adapter footer.
 Host appended footer.
 Extra appended paragraph after footer.
 </USER_REQUEST>
@@ -208,7 +207,7 @@ Post-hook system message.
 	if !strings.Contains(t3.CleanText, "定下来选方案 B，直接改吧。") {
 		t.Fatalf("turn 3 human decision was wrongly truncated: %q", t3.CleanText)
 	}
-	if !strings.Contains(t3.CleanText, `我看了 "The following are system instructions."`) {
+	if !strings.Contains(t3.CleanText, `我看了 "Adapter footer."`) {
 		t.Fatalf("turn 3 prose mentioning suffix marker was chopped: %q", t3.CleanText)
 	}
 	if strings.Contains(t3.CleanText, "Host appended footer") || strings.Contains(t3.CleanText, "Extra appended paragraph") || strings.Contains(t3.CleanText, "Gate Preamble") || strings.Contains(t3.CleanText, "echo") {
@@ -278,5 +277,77 @@ func TestStep1HeadChecksApplyWhenFirstMessageSeqIsNonZero(t *testing.T) {
 	}
 	if r := envelope.ProcessSession(appMsgs, cfg, envelope.SessionOptions{SessionApp: "probe-bot"}); !r.SkipQuiet || r.SkipReason != "ignore_app" {
 		t.Fatalf("expected ignore_app skip on seq=1 head, got %+v", r)
+	}
+}
+
+func TestRequestBlockStrippingAndSystemHeads(t *testing.T) {
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.EnvelopeRules = config.EnvelopeRulesConfig{
+		StripBlockRegexes:       []string{"(?s)^<host_delta>.*?</host_delta>"},
+		StripPrefixRegexes:      []string{`^\[chan:\d+\]\s*`},
+		SystemMessageRegexes:    []string{"\\{\"system_event\":\"wake\""},
+		IgnoreFirstMessageRegex: "^TASK:",
+	}
+	const prefix = "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n<SYSTEM_MESSAGE>internal</SYSTEM_MESSAGE>\n<host_delta>info\ninfo</host_delta>\n"
+	for _, wrap := range []bool{false, true} {
+		for _, tc := range []struct{ text, kind, clean string }{
+			{prefix, envelope.AuthorSystem, ""},
+			{prefix + `[chan:3] {"system_event":"wake"}`, envelope.AuthorSystem, ""},
+			{"[chan:42]", envelope.AuthorSystem, ""},
+			{prefix + "确认", envelope.AuthorHuman, "确认"},
+			{"确认<ADDITIONAL_METADATA>metadata</ADDITIONAL_METADATA><USER_SETTINGS_CHANGE>metadata</USER_SETTINGS_CHANGE>", envelope.AuthorHuman, "确认"},
+			{prefix + "<system-reminder>system</system-reminder>", envelope.AuthorSystem, ""},
+			{"<task-notification>done</task-notification>", envelope.AuthorSystem, ""},
+			{prefix + "\ufeff {\"system_event\":\"wake\"}", envelope.AuthorSystem, ""},
+			{"正文 {\"system_event\":\"wake\"}", envelope.AuthorHuman, "正文 {\"system_event\":\"wake\"}"},
+			{prefix + "TASK: job", "ignore_first_message", ""},
+			{prefix + envelope.CompilerInternalSentinel, "compiler_internal", ""},
+		} {
+			text := tc.text
+			if wrap {
+				text = "<SYSTEM_MESSAGE>outer</SYSTEM_MESSAGE><USER_REQUEST>" + text + "</USER_REQUEST><ADDITIONAL_METADATA>tail</ADDITIONAL_METADATA>"
+			}
+			res := envelope.ProcessSession([]source.RawMessage{{Role: "user", Text: text}}, cfg, envelope.SessionOptions{})
+			if res.SkipQuiet {
+				if res.SkipReason != tc.kind {
+					t.Fatalf("text %q: got %s, want %s", text, res.SkipReason, tc.kind)
+				}
+				continue
+			}
+			if cm := res.Messages[0]; cm.AuthorKind != tc.kind || cm.CleanText != tc.clean {
+				t.Fatalf("text %q: got %s %q, want %s %q", text, cm.AuthorKind, cm.CleanText, tc.kind, tc.clean)
+			}
+		}
+	}
+}
+
+func TestLastContextSplitIsolatesActiveTurn(t *testing.T) {
+	const history = "old\n=== Earlier ===\nhistorical decision"
+	const boundary = "=== Folded History End ===\n\n=== Active Turn ==="
+	rules := config.EnvelopeRulesConfig{
+		ContextSplitMarkers:  []string{boundary, "", "=== Earlier ==="},
+		StripBlockRegexes:    []string{"(?s)<host_delta>.*?</host_delta>"},
+		StripPrefixRegexes:   []string{"^\\[chan:\\d+\\]\\s*"},
+		StripSuffixMarkers:   []string{"Footer"},
+		SystemMessageRegexes: []string{"^\\{\"system_event\":\"wake\""},
+		AgentMessageRegexes:  []string{"^relay "},
+	}
+	for _, tc := range []struct{ active, kind, clean, quote string }{
+		{"<host_delta>data</host_delta>[chan:123456] 可以\n> 引用", envelope.AuthorHuman, "可以", history + "\n\n> 引用"},
+		{"<SYSTEM_MESSAGE>system</SYSTEM_MESSAGE>同意", envelope.AuthorHuman, "同意", history},
+		{"{\"system_event\":\"wake\"}", envelope.AuthorSystem, "", history},
+		{"[chan:1] {\"system_event\":\"wake\"}", envelope.AuthorSystem, "", history},
+		{"<task-notification>done</task-notification>", envelope.AuthorSystem, "", history},
+		{"<host_delta>empty</host_delta>", envelope.AuthorSystem, "", history},
+	} {
+		msg := source.RawMessage{Role: "user", Text: "<USER_REQUEST>[chan:2] " + history + "\n" + boundary + "\n" + tc.active + "\nFooter\n" + boundary + "\nfooter text</USER_REQUEST>"}
+		cm := envelope.CleanMessages([]source.RawMessage{msg}, rules, nil)[0]
+		if cm.AuthorKind != tc.kind || cm.CleanText != tc.clean || cm.QuotedContext != tc.quote {
+			t.Fatalf("active %q: got %s clean=%q quote=%q", tc.active, cm.AuthorKind, cm.CleanText, cm.QuotedContext)
+		}
+	}
+	msg := source.RawMessage{Role: "user", Text: "relay " + history + "\n" + boundary + "\n[chan:1] 同意"}
+	if cm := envelope.CleanMessages([]source.RawMessage{msg}, rules, nil)[0]; cm.AuthorKind != envelope.AuthorAgent || cm.CleanText != "同意" {
+		t.Fatalf("lost sender after split: %+v", cm)
 	}
 }

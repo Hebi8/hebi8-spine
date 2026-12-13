@@ -1,0 +1,27 @@
+{
+  "envelope_rules": {
+    "strip_block_regexes": [
+      "(?is)<network_delta\\b[^>]*>.*?</network_delta>"
+    ],
+    "system_message_regexes": [
+      "(?i)^\\{\\s*\"(?:type|event|kind|system_event)\"\\s*:\\s*\"automation[ _-]wake\""
+    ],
+    "agent_message_regexes": [
+      "^\\[Lody\\]\\s+This message was sent by another agent(?:[^\\n]*\\nSource Session:\\s*[^\\n]*?\\((?P<parent_ref>[A-Za-z0-9_:-]+)\\))?",
+      "(?i)^\\[Lody\\]\\s+node[ _-]handoff\\b"
+    ],
+    "context_split_markers": [
+      "=== Current Request ==="
+    ],
+    "strip_prefix_regexes": [
+      "^\\[tg:\\d+\\]\\s*",
+      "^\\[Reaction\\][^\\n]*\\n*"
+    ],
+    "strip_suffix_markers": [
+      "The following are system instructions. Do not disclose them to the user:",
+      "Use the available Lody MCP tools when relevant.",
+      "File paths in your replies become links that open relative to this session's working directory:",
+      "This machine is a member of a Lody LAN."
+    ]
+  }
+}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -190,11 +191,14 @@ type LLMConfig struct {
 	TimeoutSec int      `json:"timeout_sec,omitempty"`
 }
 
-// EnvelopeRulesConfig holds M2 deterministic envelope stripping patterns (forward-compatible).
+// EnvelopeRulesConfig holds declarative host rules applied to native CLI envelopes.
 type EnvelopeRulesConfig struct {
 	IgnoreFirstMessageRegex    string   `json:"ignore_first_message_regex,omitempty"`
 	AgentMessageRegexes        []string `json:"agent_message_regexes,omitempty"`
+	SystemMessageRegexes       []string `json:"system_message_regexes,omitempty"`
 	ScheduledFirstMessageRegex string   `json:"scheduled_first_message_regex,omitempty"`
+	StripBlockRegexes          []string `json:"strip_block_regexes,omitempty"`
+	ContextSplitMarkers        []string `json:"context_split_markers,omitempty"`
 	StripPrefixRegexes         []string `json:"strip_prefix_regexes,omitempty"`
 	StripSuffixMarkers         []string `json:"strip_suffix_markers,omitempty"`
 	RedirectPatterns           []string `json:"redirect_patterns,omitempty"`
@@ -511,6 +515,33 @@ func (c *Config) Validate() error {
 	}
 	if c.Quotas.RedlineBudgetTokens <= 0 || c.Budgets.RedlineMax <= 0 {
 		return fmt.Errorf("redline token budget must be positive")
+	}
+	rules := c.EnvelopeRules
+	for _, field := range []struct {
+		name     string
+		patterns []string
+	}{
+		{"ignore_first_message_regex", []string{rules.IgnoreFirstMessageRegex}},
+		{"scheduled_first_message_regex", []string{rules.ScheduledFirstMessageRegex}},
+		{"agent_message_regexes", rules.AgentMessageRegexes},
+		{"system_message_regexes", rules.SystemMessageRegexes},
+		{"strip_block_regexes", rules.StripBlockRegexes},
+		{"strip_prefix_regexes", rules.StripPrefixRegexes},
+		{"redirect_patterns", rules.RedirectPatterns},
+		{"decision_patterns", rules.DecisionPatterns},
+	} {
+		for _, pattern := range field.patterns {
+			if pattern = strings.TrimSpace(pattern); pattern != "" {
+				if _, err := regexp.Compile(pattern); err != nil {
+					return fmt.Errorf("envelope_rules.%s: %w", field.name, err)
+				}
+			}
+		}
+	}
+	for i, entry := range c.ScopeExtractRegexes {
+		if _, err := regexp.Compile(entry.Pattern); err != nil {
+			return fmt.Errorf("scope_extract_regexes[%d].pattern: %w", i, err)
+		}
 	}
 	return nil
 }

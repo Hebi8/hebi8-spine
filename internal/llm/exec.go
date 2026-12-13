@@ -62,14 +62,13 @@ func (g *ExecGenerator) GenerateJSON(ctx context.Context, req Request) (Response
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
-		errText := strings.TrimSpace(stderr.String())
-		if len(errText) > 2048 {
-			errText = errText[:2048] + "...(truncated)"
+		if ctx.Err() != nil {
+			return Response{}, ctx.Err()
 		}
 		if execCtx.Err() != nil {
-			return Response{}, fmt.Errorf("llm exec timed out (%s): %w (stderr: %s)", g.timeout, execCtx.Err(), errText)
+			return Response{}, fmt.Errorf("llm exec timed out (%s): %w", g.timeout, execCtx.Err())
 		}
-		return Response{}, fmt.Errorf("llm exec command failed: %w (stderr: %s)", err, errText)
+		return Response{}, &execFailure{cause: err, stderr: strings.TrimSpace(stderr.String())}
 	}
 
 	return parseExecStdout(stdout.Bytes(), g.model)

@@ -3,7 +3,10 @@ package llm_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -99,8 +102,17 @@ printf '{"raw_json":{"nodes":[{"summary_text":"完成测试"}]},"model_id":"cust
 		t.Fatal(err)
 	}
 	failGen, _ := llm.NewExecGenerator(config.LLMConfig{Driver: "exec", Command: []string{failScript}})
-	if _, err := failGen.GenerateJSON(context.Background(), llm.Request{TaskName: "extract_episode"}); err == nil || !strings.Contains(err.Error(), "quota exceeded stderr") {
+	if _, err := failGen.GenerateJSON(context.Background(), llm.Request{TaskName: "extract_episode"}); !llm.IsTransientOrQuotaError(err) || !strings.Contains(err.Error(), "quota exceeded stderr") {
 		t.Fatalf("expected stderr in error, got: %v", err)
+	}
+
+	// A CLI may print its error only after a long diagnostic preamble.
+	longGen, err := llm.NewExecGenerator(config.LLMConfig{Command: []string{"sh", "-c", `printf '%4096s RESOURCE_EXHAUSTED' x >&2; exit 1`}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := longGen.GenerateJSON(t.Context(), llm.Request{}); !llm.IsTransientOrQuotaError(err) || len(err.Error()) > 2200 {
+		t.Fatalf("late quota signal: %v", err)
 	}
 
 	// 4. Timeout enforcement
@@ -109,7 +121,7 @@ printf '{"raw_json":{"nodes":[{"summary_text":"完成测试"}]},"model_id":"cust
 		t.Fatal(err)
 	}
 	slowGen, _ := llm.NewExecGenerator(config.LLMConfig{Driver: "exec", Command: []string{slowScript}, TimeoutSec: 1})
-	if _, err := slowGen.GenerateJSON(context.Background(), llm.Request{TaskName: "extract_episode"}); err == nil || !strings.Contains(err.Error(), "timed out") {
+	if _, err := slowGen.GenerateJSON(context.Background(), llm.Request{TaskName: "extract_episode"}); !llm.IsTransientOrQuotaError(err) || !strings.Contains(err.Error(), "timed out") {
 		t.Fatalf("expected timeout error, got: %v", err)
 	}
 }
@@ -207,5 +219,52 @@ func TestOpenAICompatGeneratorStrictSchemaAndKeyFallback(t *testing.T) {
 	}
 	if gotAuth != "Bearer env-priority-key-999" {
 		t.Fatalf("expected env api key precedence, got %q", gotAuth)
+	}
+}
+
+func TestTransientOrQuotaErrors(t *testing.T) {
+	for _, err := range []error{
+		context.DeadlineExceeded,
+		&net.DNSError{IsTimeout: true},
+		&net.DNSError{IsTemporary: true},
+		errors.New("HTTP 429"), errors.New("rpc error: RESOURCE_EXHAUSTED"),
+		errors.New("failed: rate limit"), errors.New("rate_limit_exceeded"),
+		errors.New("quota exceeded"), errors.New("Too Many Requests"),
+		errors.New("503 service unavailable"), errors.New("overloaded"), errors.New("llm exec timed out"),
+	} {
+		if !llm.IsTransientOrQuotaError(fmt.Errorf("wrapped: %w", err)) {
+			t.Errorf("missed %v", err)
+		}
+	}
+	for _, err := range []error{
+		nil, context.Canceled, fmt.Errorf("llm exec timed out: %w", context.Canceled),
+		errors.New("malformed JSON output"), errors.New("schema validation failed at 429"),
+		errors.New("400 Bad Request"), errors.New("exit status 2 (stderr: invalid request)"),
+		errors.New("not a valid JSON object"), errors.New("exit status 1429"),
+		errors.New("HTTP 400: invalid_request_error, limit 429"),
+	} {
+		if llm.IsTransientOrQuotaError(err) {
+			t.Errorf("false positive: %v", err)
+		}
+	}
+}
+
+func TestHTTPStatusControlsRetry(t *testing.T) {
+	for _, code := range []int{400, 429, 500, 502, 503, 504} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Error(w, "invalid JSON: rate limit 429", code)
+			}))
+			defer srv.Close()
+			gen, err := llm.NewOpenAICompatGenerator(config.LLMConfig{BaseURL: srv.URL, Model: "test"}, config.Paths{DataDir: t.TempDir()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = gen.GenerateJSON(t.Context(), llm.Request{})
+			want := code != 400 && code != 500
+			if err == nil || llm.IsTransientOrQuotaError(fmt.Errorf("wrapped: %w", err)) != want {
+				t.Fatalf("code %d, err %v, want transient %v", code, err, want)
+			}
+		})
 	}
 }

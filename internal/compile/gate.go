@@ -74,15 +74,16 @@ func EvaluateGate(cfg *config.Config, cand source.SessionCandidate, priorContext
 		// Inspect tool calls on any message
 		for _, call := range cm.Raw.Calls {
 			res.ToolCallCount++
+			call = unpackMCPTool(call)
 			toolLower := strings.ToLower(strings.TrimSpace(call.Tool))
 			if strings.HasSuffix(toolLower, "h8s_record") {
 				res.HasExplicitRecord = true
 			}
-			if callMutatesWorkspace(call) {
-				res.HasSubstantiveChange = true
-			}
 			if isRetrievalTool(toolLower) {
 				continue
+			}
+			if callMutatesWorkspace(call) {
+				res.HasSubstantiveChange = true
 			}
 			if !call.Error {
 				lastErrSig = ""
@@ -253,6 +254,9 @@ func callMutatesWorkspace(c source.ToolCall) bool {
 		}
 	}
 	toolLower := strings.ToLower(strings.TrimSpace(c.Tool))
+	if name, ok := strings.CutPrefix(toolLower, "mcp:"); ok {
+		toolLower = name[strings.LastIndexByte(name, '/')+1:]
+	}
 	switch toolLower {
 	case "write_file", "edit_file", "multi_replace_file_content", "replace_file_content",
 		"write", "edit", "multiedit", "apply_patch", "write_to_file":

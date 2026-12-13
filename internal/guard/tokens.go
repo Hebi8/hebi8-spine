@@ -5,21 +5,31 @@ import (
 	"unicode/utf8"
 )
 
-// EstimateTokens computes deterministic 0-LLM token counts per doc 01 §III.1:
-// - Han, Hiragana, Katakana, Hangul code points count as 1 token each.
-// - All remaining code points accumulate their UTF-8 byte length b and count as (b + 3) / 4.
-func EstimateTokens(s string) int {
-	cjkTokens := 0
-	otherBytes := 0
+// TokenUnits stores the additive numerator 4*CJK + other UTF-8 bytes.
+// Round only after combining all text, including its separators.
+type TokenUnits int
+
+func (u TokenUnits) Tokens() int { return int((u + 3) / 4) }
+
+// MeasureTokens counts unrounded units so fragments can be combined exactly.
+func MeasureTokens(s string) TokenUnits {
+	var units TokenUnits
 	for _, r := range s {
-		if isCJKTokenRune(r) {
-			cjkTokens++
-		} else {
-			otherBytes += utf8.RuneLen(r)
+		switch {
+		case r < utf8.RuneSelf:
+			units++
+		case isCJKTokenRune(r):
+			units += 4
+		default:
+			units += TokenUnits(utf8.RuneLen(r))
 		}
 	}
-	return cjkTokens + (otherBytes+3)/4
+	return units
 }
+
+// EstimateTokens counts each Han, Hiragana, Katakana and Hangul code point
+// as one token, plus ceil(other UTF-8 bytes / 4) (doc 01 §III.1).
+func EstimateTokens(s string) int { return MeasureTokens(s).Tokens() }
 
 func isCJKTokenRune(r rune) bool {
 	return unicode.Is(unicode.Han, r) ||

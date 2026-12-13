@@ -407,6 +407,8 @@ func TestStage1PriorContextShortConfirmDowngradeSecretsQuarantineAndFoldIdempote
 	ctx := context.Background()
 	paths, cfg := setupTestEnv(t)
 	cfg.Source.QuietWindowMin = 0 // immediate for deterministic test
+	cfg.EnvelopeRules.ContextSplitMarkers = []string{"=== Active Turn ==="}
+	cfg.EnvelopeRules.StripPrefixRegexes = []string{`^\[chan:\d+\]\s*`}
 	nowMs := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC).UnixMilli()
 	day1Ms := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC).UnixMilli()
 
@@ -586,7 +588,7 @@ func TestStage1PriorContextShortConfirmDowngradeSecretsQuarantineAndFoldIdempote
 	fs.messages["n01/claude-code:s-short"] = []source.RawMessage{
 		{ID: 10, Seq: 0, Role: "user", Time: day1Ms, Text: "对比一下单写者和多写者两个方案的利弊，给出具体选项。", Anchor: "h8c://desk/claude-code:s-short#id10"},
 		{ID: 11, Seq: 1, Role: "assistant", Time: day1Ms + 1000, Text: "方案 A：多写者并发锁；方案 B：严格单写者 + 10 表只读快照。选哪个？", Anchor: "h8c://desk/claude-code:s-short#id11"},
-		{ID: 12, Seq: 2, Role: "user", Time: day1Ms + 3600000, Text: "按照b吧", Anchor: "h8c://desk/claude-code:s-short#id12"},
+		{ID: 12, Seq: 2, Role: "user", Time: day1Ms + 3600000, Text: "<USER_REQUEST>earlier context\n=== Active Turn ===\n[chan:123456] 按照b吧</USER_REQUEST>", Anchor: "h8c://desk/claude-code:s-short#id12"},
 	}
 	fs.candidates[0].UpdatedAtMs = day1Ms + 3600000
 	fs.candidates[0].MessageCount = 3

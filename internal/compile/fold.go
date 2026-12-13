@@ -48,41 +48,20 @@ func runFoldTrunk(
 		return st, nil
 	}
 
-	// 1. L0 Daily Folding per (day_local, domain)
-	l0Stats, err := foldDailyL0(ctx, w, paths, cfg, gen, nowMs, dryRun)
+	st, err := foldDailyL0(ctx, w, paths, cfg, gen, nowMs, dryRun)
+	if err != nil || dryRun || gen == nil {
+		return st, err
+	}
+
+	st.L1Folded, err = foldWeeklyL1(ctx, w, paths, cfg, gen, nowMs)
+	st.StateDirty = st.StateDirty || st.L1Folded > 0
 	if err != nil {
 		return st, err
 	}
-	st.L0Folded = l0Stats.L0Folded
-	if l0Stats.StateDirty {
-		st.StateDirty = true
-	}
 
-	if dryRun || gen == nil {
-		return st, nil
-	}
-
-	// 2. L1 Weekly Folding (> 14 days unpinned L0s per domain)
-	l1Count, err := foldWeeklyL1(ctx, w, paths, cfg, gen, nowMs)
-	if err != nil {
-		return st, err
-	}
-	st.L1Folded = l1Count
-	if l1Count > 0 {
-		st.StateDirty = true
-	}
-
-	// 3. L2 Monthly Folding (> 90 days unpinned L1s per domain)
-	l2Count, err := foldMonthlyL2(ctx, w, paths, cfg, gen, nowMs)
-	if err != nil {
-		return st, err
-	}
-	st.L2Folded = l2Count
-	if l2Count > 0 {
-		st.StateDirty = true
-	}
-
-	return st, nil
+	st.L2Folded, err = foldMonthlyL2(ctx, w, paths, cfg, gen, nowMs)
+	st.StateDirty = st.StateDirty || st.L2Folded > 0
+	return st, err
 }
 
 type validNoteRow struct {
@@ -321,8 +300,15 @@ WHERE level = 0 AND superseded_by IS NULL AND redacted = 0;`)
 		req := buildFoldTrunkRequest(0, k.domain, k.day, cfg.Quotas.TrunkL0MaxRunes, inputs)
 		resp, err := gen.GenerateJSON(ctx, req)
 		if err != nil {
+			if ctx.Err() != nil {
+				return st, ctx.Err()
+			}
+			if llm.IsTransientOrQuotaError(err) {
+				return st, &llmAbort{task: req.TaskName, cause: err}
+			}
+			detail, _ := guard.RedactSecrets(err.Error())
 			appendCompileLog(paths, nowMs, "fold_trunk_error", map[string]any{
-				"level": 0, "day": k.day, "domain": k.domain, "error": err.Error(),
+				"level": 0, "day": k.day, "domain": k.domain, "error": detail,
 			})
 			continue
 		}
@@ -582,8 +568,15 @@ ORDER BY covers_from ASC, occurred_at ASC, id ASC;`, childLevel, cutoffDay)
 		req := buildFoldTrunkRequest(targetLevel, k.domain, k.period, maxRunes, inputs)
 		resp, err := gen.GenerateJSON(ctx, req)
 		if err != nil {
+			if ctx.Err() != nil {
+				return foldedCount, ctx.Err()
+			}
+			if llm.IsTransientOrQuotaError(err) {
+				return foldedCount, &llmAbort{task: req.TaskName, cause: err}
+			}
+			detail, _ := guard.RedactSecrets(err.Error())
 			appendCompileLog(paths, nowMs, "fold_trunk_error", map[string]any{
-				"level": targetLevel, "period": k.period, "domain": k.domain, "error": err.Error(),
+				"level": targetLevel, "period": k.period, "domain": k.domain, "error": detail,
 			})
 			continue
 		}

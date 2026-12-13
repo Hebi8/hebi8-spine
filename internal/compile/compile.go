@@ -3,15 +3,15 @@ package compile
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
 	"strconv"
 	"time"
 
-	_ "modernc.org/sqlite"
-
 	"github.com/Hebi8/hebi8-spine/internal/config"
+	"github.com/Hebi8/hebi8-spine/internal/guard"
 	"github.com/Hebi8/hebi8-spine/internal/llm"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/source"
@@ -25,37 +25,53 @@ type Options struct {
 	IgnoreQuietWindow bool
 	NowMs             int64         // Optional clock override for deterministic tests
 	Reader            source.Reader // Optional override; nil resolves from cfg.Source
-	Generator         llm.Generator // Optional override; nil resolves from cfg.LLM when Stage 1 needs LLM
+	Generator         llm.Generator // Optional override; nil resolves from cfg.LLM for model stages
 }
 
 // Result reports full compilation diagnostics for CLI / JSON output.
 type Result struct {
-	DryRun             bool     `json:"dry_run"`
-	Stage0Only         bool     `json:"stage0_only"`
-	Stage0Applied      int      `json:"stage0_applied"`
-	Stage0Rejected     int      `json:"stage0_rejected"`
-	Stage0Deferred     int      `json:"stage0_deferred"`
-	Stage0Rebound      int      `json:"stage0_rebound"`
-	Stage0Backbound    int      `json:"stage0_backbound"`
-	ForgottenRedacted  int      `json:"forgotten_redacted"`
-	EpisodesScanned    int      `json:"episodes_scanned"`
-	EpisodesCompiled   int      `json:"episodes_compiled"`
-	EpisodesSkipped    int      `json:"episodes_skipped"`
-	EpisodesRetry      int      `json:"episodes_retry"`
-	EpisodesQuarantine int      `json:"episodes_quarantined"`
-	NotesInserted      int      `json:"notes_inserted"`
-	RulesUpdated       int      `json:"rules_updated"`
-	MarksUpserted      int      `json:"marks_upserted"`
-	TrunkL0Folded      int      `json:"trunk_l0_folded"`
-	TrunkL1Folded      int      `json:"trunk_l1_folded"`
-	TrunkL2Folded      int      `json:"trunk_l2_folded"`
-	NewRev             int64    `json:"new_rev"`
-	SnapshotExported   bool     `json:"snapshot_exported"`
-	Warnings           []string `json:"warnings,omitempty"`
+	DryRun                 bool     `json:"dry_run"`
+	Stage0Only             bool     `json:"stage0_only"`
+	Stage0Applied          int      `json:"stage0_applied"`
+	Stage0Rejected         int      `json:"stage0_rejected"`
+	Stage0Deferred         int      `json:"stage0_deferred"`
+	Stage0Rebound          int      `json:"stage0_rebound"`
+	Stage0Backbound        int      `json:"stage0_backbound"`
+	ForgottenRedacted      int      `json:"forgotten_redacted"`
+	EpisodesScanned        int      `json:"episodes_scanned"`
+	EpisodesCompiled       int      `json:"episodes_compiled"`
+	EpisodesSkipped        int      `json:"episodes_skipped"`
+	EpisodesRetry          int      `json:"episodes_retry"`
+	EpisodesQuarantine     int      `json:"episodes_quarantined"`
+	NotesInserted          int      `json:"notes_inserted"`
+	RulesUpdated           int      `json:"rules_updated"`
+	MarksUpserted          int      `json:"marks_upserted"`
+	TrunkL0Folded          int      `json:"trunk_l0_folded"`
+	TrunkL1Folded          int      `json:"trunk_l1_folded"`
+	TrunkL2Folded          int      `json:"trunk_l2_folded"`
+	Stage2Triggered        bool     `json:"stage2_triggered"`
+	Stage2ThreadsUpdated   int      `json:"stage2_threads_updated"`
+	Stage2ThreadsOpened    int      `json:"stage2_threads_opened"`
+	Stage2CoreEdits        int      `json:"stage2_core_edits"`
+	Stage2MarksUpgraded    int      `json:"stage2_marks_upgraded"`
+	Stage2ProposalsCreated int      `json:"stage2_proposals_created"`
+	Stage2ItemsStripped    int      `json:"stage2_items_stripped"`
+	Stage2FailStreak       int      `json:"stage2_fail_streak"`
+	Stage2BackoffUntil     int64    `json:"stage2_backoff_until"`
+	NewRev                 int64    `json:"new_rev"`
+	SnapshotExported       bool     `json:"snapshot_exported"`
+	Warnings               []string `json:"warnings,omitempty"`
 }
 
-// Run acquires compile.lock exclusively and runs Stage 0 (+ Stage 1 unless Stage0Only is set).
-// Stage 2 (iterate_subject) is intentionally deferred to Phase 2 and not invoked here.
+// llmAbort unwinds only the model work. Earlier transactions still need publication.
+type llmAbort struct {
+	task  string
+	cause error
+}
+
+func (a *llmAbort) Error() string { return a.task + ": " + a.cause.Error() }
+
+// Run holds compile.lock across ledger application, extraction, iteration and snapshot publication.
 func Run(ctx context.Context, paths config.Paths, cfg *config.Config, opts Options) (Result, error) {
 	nowMs := opts.NowMs
 	if nowMs <= 0 {
@@ -109,55 +125,56 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, opts Optio
 	stateChanged := s0.StateDirty
 	lastStage0FP := captureStage0InputFingerprint(paths)
 
-	// Stage 1: Forgotten redaction, incremental episode extraction, and per-(day_local, domain) trunk folding.
-	var stage1Err error
+	// Only an uninterrupted Stage 1 can proceed to collision-driven iteration.
+	var stageErr error
 	if !opts.Stage0Only {
-		if readerInitErr != nil {
-			stage1Err = readerInitErr
-		} else {
-			gen := opts.Generator
-			if gen == nil && cfg.LLM.Driver != "" {
-				g, gerr := llm.NewGenerator(cfg.LLM, paths)
-				if gerr != nil {
-					stage1Err = gerr
-				} else {
-					gen = g
+		stageErr = readerInitErr
+		gen := opts.Generator
+		if stageErr == nil && gen == nil && cfg.LLM.Driver != "" && !opts.DryRun {
+			gen, stageErr = llm.NewGenerator(cfg.LLM, paths)
+		}
+		if stageErr == nil {
+			changed, err := runStage1(ctx, w, paths, cfg, reader, gen, opts, nowMs, &lastStage0FP, &res)
+			stateChanged = stateChanged || changed
+			var abort *llmAbort
+			switch {
+			case errors.As(err, &abort):
+				event := "llm_transient_abort"
+				if abort.task == "fold_trunk" {
+					event = "fold_trunk_transient_abort"
 				}
-			}
-			if stage1Err == nil {
-				s1Changed, err := runStage1(ctx, w, paths, cfg, reader, gen, opts, nowMs, &lastStage0FP, &res)
-				if s1Changed {
-					stateChanged = true
-				}
-				if err != nil {
-					stage1Err = err
-				}
+				detail, _ := guard.RedactSecrets(abort.Error())
+				appendCompileLog(paths, nowMs, event, map[string]any{"error": detail})
+				res.Warnings = append(res.Warnings, event+": "+truncateRunes(detail, 180))
+			case err != nil:
+				stageErr = err
+			case cfg.EnableSelfIteration:
+				changed, stageErr = runStage2(ctx, w, cfg, gen, nowMs, &res)
+				stateChanged = stateChanged || changed
 			}
 		}
 	}
 
-	// Stage 2 (iterate_subject): deferred to Phase 2 — safely skipped with 0 LLM calls.
-
 	if opts.DryRun {
 		revStr, _, _ := w.GetMeta(ctx, "rev")
 		res.NewRev, _ = strconv.ParseInt(revStr, 10, 64)
-		return res, stage1Err
+		return res, stageErr
 	}
 
 	// Export 10-table snapshot if state changed OR installed snapshot.db lags behind spine.db.
-	// Executed even when Stage 1 encountered an error (e.g., h8c control.sock offline) so
+	// Executed even when a later stage encountered an error (e.g., h8c control.sock offline) so
 	// Stage 0 explicit records/handoffs are never stranded without a published snapshot.
 	spineEpoch, _, err := w.GetMeta(ctx, "epoch")
 	if err != nil {
-		if stage1Err != nil {
-			return res, stage1Err
+		if stageErr != nil {
+			return res, stageErr
 		}
 		return res, err
 	}
 	spineRevStr, _, err := w.GetMeta(ctx, "rev")
 	if err != nil {
-		if stage1Err != nil {
-			return res, stage1Err
+		if stageErr != nil {
+			return res, stageErr
 		}
 		return res, err
 	}
@@ -175,9 +192,9 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, opts Optio
 	if needExport {
 		meta, exportErr := w.ExportSnapshot(ctx)
 		if exportErr != nil {
-			if stage1Err != nil {
-				res.Warnings = append(res.Warnings, "export snapshot after stage1 error: "+exportErr.Error())
-				return res, stage1Err
+			if stageErr != nil {
+				res.Warnings = append(res.Warnings, "export snapshot after compile error: "+exportErr.Error())
+				return res, stageErr
 			}
 			return res, exportErr
 		}
@@ -190,7 +207,7 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, opts Optio
 		res.Warnings = append(res.Warnings, "prune local outbox: "+err.Error())
 	}
 
-	return res, stage1Err
+	return res, stageErr
 }
 
 func pruneLocalOutboxFromInstalledSnapshot(ctx context.Context, paths config.Paths) error {

@@ -874,11 +874,13 @@ func runCompile(ctx context.Context, paths config.Paths, args []string, stdout i
 		enc.SetIndent("", "  ")
 		return enc.Encode(res)
 	}
-	fmt.Fprintf(stdout, "compile stage0(applied=%d rejected=%d deferred=%d rebound=%d backbound=%d) stage1(forgotten=%d scanned=%d compiled=%d skipped=%d retry=%d quarantined=%d notes=%d rules=%d marks=%d trunk=L0:%d/L1:%d/L2:%d) rev=%d exported=%v dry_run=%v\n",
+	fmt.Fprintf(stdout, "compile stage0(applied=%d rejected=%d deferred=%d rebound=%d backbound=%d) stage1(forgotten=%d scanned=%d compiled=%d skipped=%d retry=%d quarantined=%d notes=%d rules=%d marks=%d trunk=L0:%d/L1:%d/L2:%d) stage2(triggered=%v updated=%d opened=%d core_edits=%d marks=%d proposals=%d stripped=%d fail_streak=%d backoff_until=%d) rev=%d exported=%v dry_run=%v\n",
 		res.Stage0Applied, res.Stage0Rejected, res.Stage0Deferred, res.Stage0Rebound, res.Stage0Backbound,
 		res.ForgottenRedacted, res.EpisodesScanned, res.EpisodesCompiled, res.EpisodesSkipped, res.EpisodesRetry, res.EpisodesQuarantine,
 		res.NotesInserted, res.RulesUpdated, res.MarksUpserted,
 		res.TrunkL0Folded, res.TrunkL1Folded, res.TrunkL2Folded,
+		res.Stage2Triggered, res.Stage2ThreadsUpdated, res.Stage2ThreadsOpened, res.Stage2CoreEdits, res.Stage2MarksUpgraded,
+		res.Stage2ProposalsCreated, res.Stage2ItemsStripped, res.Stage2FailStreak, res.Stage2BackoffUntil,
 		res.NewRev, res.SnapshotExported, res.DryRun)
 	return nil
 }
