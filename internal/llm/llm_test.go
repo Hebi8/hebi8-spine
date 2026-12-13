@@ -229,6 +229,7 @@ func TestTransientOrQuotaErrors(t *testing.T) {
 		&net.DNSError{IsTemporary: true},
 		errors.New("HTTP 429"), errors.New("rpc error: RESOURCE_EXHAUSTED"),
 		errors.New("failed: rate limit"), errors.New("rate_limit_exceeded"),
+		errors.New(`{"type":"rate_limit_error"}`), errors.New(`{"code":"insufficient_quota"}`),
 		errors.New("quota exceeded"), errors.New("Too Many Requests"),
 		errors.New("503 service unavailable"), errors.New("overloaded"), errors.New("llm exec timed out"),
 	} {
@@ -242,6 +243,7 @@ func TestTransientOrQuotaErrors(t *testing.T) {
 		errors.New("400 Bad Request"), errors.New("exit status 2 (stderr: invalid request)"),
 		errors.New("not a valid JSON object"), errors.New("exit status 1429"),
 		errors.New("HTTP 400: invalid_request_error, limit 429"),
+		errors.New("rate_limit_error_count"), errors.New("insufficient_quotas"),
 	} {
 		if llm.IsTransientOrQuotaError(err) {
 			t.Errorf("false positive: %v", err)

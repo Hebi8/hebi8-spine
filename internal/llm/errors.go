@@ -35,7 +35,7 @@ func (e *execFailure) Error() string {
 }
 
 var (
-	transientCue      = regexp.MustCompile(`(?i)\b(?:429|resource_exhausted|rate[ _-]limit(?:ed|[ _-]exceeded)?|quota[ _-](?:exceeded|exhausted)|too many requests|overloaded|503 service unavailable|http\s+(?:502|503|504)|llm exec timed out)\b`)
+	transientCue      = regexp.MustCompile(`(?i)\b(?:429|resource_exhausted|rate[ _-]limit(?:ed|[ _-](?:exceeded|error))?|insufficient[ _-]quota|quota[ _-](?:exceeded|exhausted)|too many requests|overloaded|503 service unavailable|http\s+(?:502|503|504)|llm exec timed out)\b`)
 	invalidRequestCue = regexp.MustCompile(`(?i)\b(?:http\s+400|400 bad request|invalid[ _-]request(?:[ _-]error)?|schema[ _-]validation|(?:invalid|malformed) json|not a valid json)\b`)
 )
 

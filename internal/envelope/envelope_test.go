@@ -322,7 +322,7 @@ func TestRequestBlockStrippingAndSystemHeads(t *testing.T) {
 }
 
 func TestLastContextSplitIsolatesActiveTurn(t *testing.T) {
-	const history = "old\n=== Earlier ===\nhistorical decision"
+	const history = "[chan:2] old\n=== Earlier ===\nhistorical decision"
 	const boundary = "=== Folded History End ===\n\n=== Active Turn ==="
 	rules := config.EnvelopeRulesConfig{
 		ContextSplitMarkers:  []string{boundary, "", "=== Earlier ==="},
@@ -340,7 +340,7 @@ func TestLastContextSplitIsolatesActiveTurn(t *testing.T) {
 		{"<task-notification>done</task-notification>", envelope.AuthorSystem, "", history},
 		{"<host_delta>empty</host_delta>", envelope.AuthorSystem, "", history},
 	} {
-		msg := source.RawMessage{Role: "user", Text: "<USER_REQUEST>[chan:2] " + history + "\n" + boundary + "\n" + tc.active + "\nFooter\n" + boundary + "\nfooter text</USER_REQUEST>"}
+		msg := source.RawMessage{Role: "user", Text: "<USER_REQUEST>\n" + history + "\n" + boundary + "\n" + tc.active + "\nFooter\nexample: " + boundary + "\nfooter text</USER_REQUEST>"}
 		cm := envelope.CleanMessages([]source.RawMessage{msg}, rules, nil)[0]
 		if cm.AuthorKind != tc.kind || cm.CleanText != tc.clean || cm.QuotedContext != tc.quote {
 			t.Fatalf("active %q: got %s clean=%q quote=%q", tc.active, cm.AuthorKind, cm.CleanText, cm.QuotedContext)
@@ -349,5 +349,62 @@ func TestLastContextSplitIsolatesActiveTurn(t *testing.T) {
 	msg := source.RawMessage{Role: "user", Text: "relay " + history + "\n" + boundary + "\n[chan:1] 同意"}
 	if cm := envelope.CleanMessages([]source.RawMessage{msg}, rules, nil)[0]; cm.AuthorKind != envelope.AuthorAgent || cm.CleanText != "同意" {
 		t.Fatalf("lost sender after split: %+v", cm)
+	}
+}
+
+func TestContextSplitBoundaries(t *testing.T) {
+	const marker = "=== Marker ==="
+	const history = "old\n" + marker + "\nprevious turn\nOld footer\narchived"
+	const fenced = "~~~~\n~~~\n" + marker + "\n~~~~"
+	const prose = "please check `=== Marker ===` handling"
+	rules := config.EnvelopeRulesConfig{
+		ContextSplitMarkers:  []string{marker},
+		StripSuffixMarkers:   []string{"Old footer", "New footer"},
+		SystemMessageRegexes: []string{`^\{"wake":true\}`},
+	}
+	for _, tc := range []struct{ name, text, kind, clean, quote string }{
+		{"old footer", history + "\n" + marker + "\nyes\nNew footer\nend", envelope.AuthorHuman, "yes", history},
+		{"inline", prose, envelope.AuthorHuman, prose, ""},
+		{"indented", "before\n  " + marker + "\nafter", envelope.AuthorHuman, "before\n  " + marker + "\nafter", ""},
+		{"indented first line", "  " + marker + "\nafter", envelope.AuthorHuman, marker + "\nafter", ""},
+		{"backticks", "before\n```go\n" + marker + "\n```\nafter", envelope.AuthorHuman, "before\nafter", "```go\n" + marker + "\n```"},
+		{"tildes", "before\n~~~\n" + marker + "\n~~~\nafter", envelope.AuthorHuman, "before\nafter", "~~~\n" + marker + "\n~~~"},
+		{"after fence", fenced + "\n" + marker + "yes", envelope.AuthorHuman, "yes", fenced},
+		{"adjacent payload", "old\n" + marker + "{\"wake\":true}", envelope.AuthorSystem, "", "old"},
+		{"at start", marker + "yes", envelope.AuthorHuman, "yes", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := source.RawMessage{Role: "user", Text: tc.text}
+			cm := envelope.CleanMessages([]source.RawMessage{msg}, rules, nil)[0]
+			if cm.AuthorKind != tc.kind || cm.CleanText != tc.clean || cm.QuotedContext != tc.quote {
+				t.Fatalf("got %s clean=%q quote=%q, want %s clean=%q quote=%q", cm.AuthorKind, cm.CleanText, cm.QuotedContext, tc.kind, tc.clean, tc.quote)
+			}
+		})
+	}
+}
+
+func TestActiveTurnAuthorAndParentRef(t *testing.T) {
+	const split = "\n=== Active ===\n"
+	rules := config.EnvelopeRulesConfig{
+		ContextSplitMarkers:        []string{"=== Active ==="},
+		AgentMessageRegexes:        []string{`^(relay)(?: from (?P<parent_ref>[\w-]+))?:`, `^sent by ([\w-]+):`},
+		ScheduledFirstMessageRegex: "^timer:",
+		SystemMessageRegexes:       []string{"^event:"},
+		StripPrefixRegexes:         []string{`^relay(?: from [\w-]+)?:`},
+	}
+	for _, tc := range []struct{ text, kind, ref, clean string }{
+		{"relay: task", envelope.AuthorAgent, "", "task"},
+		{"sent by parent: task", envelope.AuthorAgent, "parent", "sent by parent: task"},
+		{"history" + split + "relay from inner: task", envelope.AuthorAgent, "inner", "task"},
+		{"relay from outer: history" + split + "relay from inner: task", envelope.AuthorAgent, "outer", "task"},
+		{"history" + split + "timer: task", envelope.AuthorSchedule, "", "timer: task"},
+		{"timer: history" + split + "yes", envelope.AuthorHuman, "", "yes"},
+		{"event: history" + split + "yes", envelope.AuthorHuman, "", "yes"},
+	} {
+		msg := source.RawMessage{Role: "user", Text: tc.text}
+		cm := envelope.CleanMessages([]source.RawMessage{msg}, rules, nil)[0]
+		if cm.AuthorKind != tc.kind || cm.ParentRef != tc.ref || cm.CleanText != tc.clean {
+			t.Errorf("%q: got %s ref=%q clean=%q, want %s ref=%q clean=%q", tc.text, cm.AuthorKind, cm.ParentRef, cm.CleanText, tc.kind, tc.ref, tc.clean)
+		}
 	}
 }

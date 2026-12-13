@@ -1204,6 +1204,17 @@ func InsertProposal(ctx context.Context, tx *sql.Tx, cfg *config.Config, in Prop
 	if cfg.Quotas.ProposalPendingMaxCount > 0 && pendingCount >= cfg.Quotas.ProposalPendingMaxCount {
 		return "", fmt.Errorf("proposals pending quota exceeded: %d >= max %d", pendingCount, cfg.Quotas.ProposalPendingMaxCount)
 	}
+	if in.TargetKey != "" {
+		var pendingTarget int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM proposals WHERE target_key = ? AND status = 'pending'`, in.TargetKey,
+		).Scan(&pendingTarget); err != nil {
+			return "", err
+		}
+		if pendingTarget > 0 {
+			return "", fmt.Errorf("proposal target_key %q already has a pending proposal", in.TargetKey)
+		}
+	}
 	// 7-day reject cooldown for same target_key
 	if in.TargetKey != "" && cfg.Quotas.ProposalRejectCooldownDays > 0 {
 		cutoff := in.CreatedAt - int64(cfg.Quotas.ProposalRejectCooldownDays)*86400000
@@ -1268,6 +1279,9 @@ func ValidateProposalTarget(ctx context.Context, tx *sql.Tx, kind, target, domai
 		return err
 	}
 	if kind == "rule_add" {
+		if !active && decidedAt <= createdAt {
+			return nil
+		}
 		return errors.New("proposal target already exists")
 	}
 	if !active || decidedAt > createdAt || currentDomain != domain {

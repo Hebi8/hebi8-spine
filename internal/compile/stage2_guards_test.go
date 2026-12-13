@@ -140,7 +140,7 @@ func TestStage2RuleProposalsAndApproval(t *testing.T) {
 		strings.Replace(update, "revise", strings.Repeat("文", cfg.Quotas.ProposalSummaryMaxRunes+1), 1),
 		strings.Replace(update, "cli://desk@t1", "cli://desk@t2", 1),
 		strings.NewReplacer("rule_update", "rule_add", "pref:one", "pref:three").Replace(update),
-		update, retire,
+		update, update, retire,
 	}
 	res := runIteration(t, paths, cfg, iterationGenerator(t, iterationGroup("proposals", "["+strings.Join(items, ",")+"]")), compileNow)
 	if res.Stage2ItemsStripped != len(items)-2 || res.Stage2ProposalsCreated != 2 {
@@ -171,6 +171,54 @@ func TestStage2RuleProposalsAndApproval(t *testing.T) {
 	})
 }
 
+func TestStage2RuleAddRevivesRetiredSlotOnApproval(t *testing.T) {
+	paths, cfg := setupTestEnv(t)
+	cfg.EnableTrunk = false
+	ctx := t.Context()
+	seedCompile(t, paths, cfg, "", func(tx *sql.Tx) {
+		seedNotes(t, tx, cfg, 4)
+		if _, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
+			SlotKey: "pref:one", Domain: "work", Category: "preference", Statement: "old",
+			AuthorityAnchor: "cli://desk@t1", DecidedAt: compileNow - 100,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.ValidateProposalTarget(ctx, tx, "rule_add", "pref:one", "work", compileNow); err == nil {
+			t.Fatal("rule_add accepted an active target")
+		}
+		if ok, err := store.RetractSlotRule(ctx, tx, "slot:pref:one", "cli://desk@t2", compileNow); err != nil || !ok {
+			t.Fatalf("retire slot: applied=%v err=%v", ok, err)
+		}
+		if err := store.ValidateProposalTarget(ctx, tx, "rule_add", "pref:one", "work", compileNow-1); err == nil {
+			t.Fatal("rule_add accepted a retirement newer than the proposal")
+		}
+	})
+	const add = `[{"domain":"work","kind":"rule_add","reason":"stable_pattern","target_key":"pref:one","summary":"restore","payload":{"category":"preference","scope_filter":"*","statement":"new","premise":"","retire_reason":"","target_surface":"","suggested_change":""},"anchors":["note://n_20261205_1"]}]`
+	res := runIteration(t, paths, cfg, iterationGenerator(t, iterationGroup("proposals", add)), compileNow)
+	if res.Stage2ProposalsCreated != 1 {
+		t.Fatalf("expected proposal for retired slot: %+v\n%s", res, compileLog(t, paths))
+	}
+	withWriter(t, paths, func(w *store.Writer) {
+		checkRow(t, w.DB(), `SELECT active FROM slot_rules WHERE slot_key='pref:one'`, "0")
+		tx, err := w.DB().BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		var id string
+		if err := tx.QueryRow(`SELECT id FROM proposals WHERE target_key='pref:one'`).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.ResolveProposal(ctx, tx, cfg, id, "approve", compileNow, "", "cli://desk@t3", compileNow+1); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		checkRow(t, w.DB(), `SELECT active,statement,previous_statement,authority_anchor FROM slot_rules WHERE slot_key='pref:one'`, "1", "new", "old", "cli://desk@t3")
+	})
+}
+
 func TestStage2ProposalSlotsAndCooldown(t *testing.T) {
 	paths, cfg := setupTestEnv(t)
 	cfg.EnableTrunk = false
@@ -185,11 +233,12 @@ func TestStage2ProposalSlotsAndCooldown(t *testing.T) {
 	const tune = `{"domain":"work","kind":"manual_tune","reason":"self_friction","target_key":"cfg:next","summary":"tune","payload":{"category":"","scope_filter":"","statement":"","premise":"","retire_reason":"","target_surface":"envelope","suggested_change":"adjust pattern"},"anchors":["note://n_20261205_1"]}`
 	gen := iterationGenerator(t, iterationGroup("proposals", "["+strings.Join([]string{
 		strings.Replace(tune, "cfg:next", "cfg:old", 1),
+		strings.Replace(tune, "cfg:next", "cfg:other", 1),
 		strings.Replace(tune, "envelope", "invalid", 1),
 		tune, strings.Replace(tune, "cfg:next", "cfg:overflow", 1),
 	}, ",")+"]"))
 	res := runIteration(t, paths, cfg, gen, compileNow)
-	if res.Stage2ProposalsCreated != 1 || res.Stage2ItemsStripped != 3 || !strings.Contains(gen.calls[0].Prompt, "remaining_proposal_slots: 1") || !strings.Contains(gen.calls[0].Prompt, "cfg:other") {
+	if res.Stage2ProposalsCreated != 1 || res.Stage2ItemsStripped != 4 || !strings.Contains(gen.calls[0].Prompt, "remaining_proposal_slots: 1") || !strings.Contains(gen.calls[0].Prompt, "cfg:other") {
 		t.Fatalf("unexpected proposals %+v\n%s", res, compileLog(t, paths))
 	}
 	withWriter(t, paths, func(w *store.Writer) {

@@ -212,7 +212,7 @@ func compileRegexList(patterns []string) []*regexp.Regexp {
 
 func (r compiledRules) hasLeadingCompilerSentinel(raw string) bool {
 	t := strings.TrimLeft(unwrapUserRequest(stripSpineContext(raw)), " \t\r\n\ufeff")
-	return strings.HasPrefix(t, CompilerInternalSentinel) || strings.HasPrefix(r.stripBlocks(t), CompilerInternalSentinel)
+	return strings.HasPrefix(t, CompilerInternalSentinel) || strings.HasPrefix(trimEnvelopeSpace(r.stripBlocks(t)), CompilerInternalSentinel)
 }
 
 func (r compiledRules) firstUserUnwrappedText(messages []source.RawMessage) string {
@@ -224,7 +224,11 @@ func (r compiledRules) firstUserUnwrappedText(messages []source.RawMessage) stri
 			break
 		}
 	}
-	return r.stripBlocks(unwrapUserRequest(stripSpineContext(first.Text)))
+	return trimEnvelopeSpace(r.stripBlocks(unwrapUserRequest(stripSpineContext(first.Text))))
+}
+
+func trimEnvelopeSpace(text string) string {
+	return strings.TrimLeft(strings.TrimSpace(text), "\ufeff \t\r\n")
 }
 
 func (r compiledRules) stripBlocks(text string) string {
@@ -232,9 +236,11 @@ func (r compiledRules) stripBlocks(text string) string {
 	text = reSystemIntroLine.ReplaceAllString(text, "")
 	text = reSystemBlock.ReplaceAllString(text, "")
 	for _, re := range r.blocks {
-		text = re.ReplaceAllString(strings.TrimLeft(text, " \t\r\n\ufeff"), "")
+		// Match anchored blocks at the head but keep indentation for the split check.
+		head := strings.TrimLeft(text, " \t\r\n\ufeff")
+		text = text[:len(text)-len(head)] + re.ReplaceAllString(head, "")
 	}
-	return strings.TrimLeft(strings.TrimSpace(text), "\ufeff \t\r\n")
+	return text
 }
 
 func (r compiledRules) isSystem(text string) bool {
@@ -303,71 +309,104 @@ func (r compiledRules) cleanSingleMessage(m source.RawMessage) CleanedMessage {
 		return cm
 	}
 
-	// Unwrap first so metadata outside an explicit request never enters its payload.
+	// Split before removing footers so a footer in the history cannot erase
+	// the current turn. Only an outer agent envelope carries across the split.
 	body := r.stripBlocks(unwrapUserRequest(noSpine))
-	if r.isSystem(body) {
-		cm.AuthorKind = AuthorSystem
-		return cm
-	}
-
-	// Step 2.4: Head fixed envelope zone classification (agent / schedule / human).
-	cm.AuthorKind = AuthorHuman
-	matchedAgent := false
-	for _, re := range r.agents {
-		if matchAtHeadEnvelope(re, body) {
-			cm.AuthorKind = AuthorAgent
-			matchedAgent = true
-			if sub := re.FindStringSubmatch(body); len(sub) > 1 {
-				for idx, name := range re.SubexpNames() {
-					if name == "parent_ref" && idx < len(sub) && strings.TrimSpace(sub[idx]) != "" {
-						cm.ParentRef = strings.TrimSpace(sub[idx])
-						break
-					}
-				}
-				if cm.ParentRef == "" && strings.TrimSpace(sub[1]) != "" {
-					cm.ParentRef = strings.TrimSpace(sub[1])
-				}
-			}
-			break
+	history, active, split := splitActiveTurn(body, r.splits)
+	if split {
+		if ref, ok := r.agentParent(trimEnvelopeSpace(body)); ok {
+			cm.AuthorKind, cm.ParentRef = AuthorAgent, ref
 		}
+		cm.QuotedContext = strings.TrimSpace(history)
+		active = r.stripBlocks(active)
 	}
-	if !matchedAgent && r.scheduled != nil && matchAtHeadEnvelope(r.scheduled, body) {
-		cm.AuthorKind = AuthorSchedule
-	}
-
-	cleaned := truncateTailMarkers(stripPrefixes(body, r.prefixes), r.suffixes)
-	// A folded transcript may itself contain older boundaries. Only the final turn
-	// participates in human authority, even when the boundary precedes a system wake.
-	last, end := -1, 0
-	for _, marker := range r.splits {
-		if marker == "" {
-			continue
-		}
-		if i := strings.LastIndex(cleaned, marker); i > last {
-			last, end = i, i+len(marker)
-		}
-	}
-	if last >= 0 {
-		cm.QuotedContext = strings.TrimSpace(cleaned[:last])
-		body = r.stripBlocks(cleaned[end:])
-		if cm.AuthorKind == AuthorHuman && r.isSystem(body) {
+	active = trimEnvelopeSpace(active)
+	if cm.AuthorKind != AuthorAgent {
+		if r.isSystem(active) {
 			cm.AuthorKind = AuthorSystem
 			return cm
 		}
-		cleaned = stripPrefixes(body, r.prefixes)
+		if ref, ok := r.agentParent(active); ok {
+			cm.AuthorKind, cm.ParentRef = AuthorAgent, ref
+		} else if r.scheduled != nil && matchAtHeadEnvelope(r.scheduled, active) {
+			cm.AuthorKind = AuthorSchedule
+		} else {
+			cm.AuthorKind = AuthorHuman
+		}
 	}
-	// A channel prefix can itself hide a system-only payload.
-	if cm.AuthorKind == AuthorHuman && cleaned != body && r.isSystem(cleaned) {
+
+	cleaned := stripPrefixes(active, r.prefixes)
+	if cm.AuthorKind == AuthorHuman && cleaned != active && r.isSystem(cleaned) {
 		cm.AuthorKind = AuthorSystem
 		return cm
 	}
-
+	cleaned = truncateTailMarkers(cleaned, r.suffixes)
+	if cm.AuthorKind == AuthorHuman && cleaned == "" {
+		cm.AuthorKind = AuthorSystem
+		return cm
+	}
 	cleanText, quoted := splitQuotedContext(cleaned)
 	cm.CleanText = cleanText
 	if quoted != "" {
 		cm.QuotedContext = strings.TrimSpace(cm.QuotedContext + "\n\n" + quoted)
 	}
 	return cm
+}
+
+func (r compiledRules) agentParent(text string) (string, bool) {
+	for _, re := range r.agents {
+		if !matchAtHeadEnvelope(re, text) {
+			continue
+		}
+		sub := re.FindStringSubmatch(text)
+		hasNamed := false
+		for i, name := range re.SubexpNames() {
+			if name == "parent_ref" {
+				hasNamed = true
+				if ref := strings.TrimSpace(sub[i]); ref != "" {
+					return ref, true
+				}
+			}
+		}
+		if !hasNamed && len(sub) > 1 {
+			return strings.TrimSpace(sub[1]), true
+		}
+		return "", true
+	}
+	return "", false
+}
+
+// splitActiveTurn selects the last column-zero marker outside Markdown fences.
+// A marker may span lines or be immediately followed by its payload.
+func splitActiveTurn(text string, markers []string) (history, active string, found bool) {
+	if len(markers) == 0 {
+		return "", text, false
+	}
+	var fence byte
+	var width, offset int
+	active = text
+	for line := range strings.SplitAfterSeq(text, "\n") {
+		start := offset
+		offset += len(line)
+		left := strings.TrimLeft(line, " \t")
+		if fence != 0 {
+			if isClosingFence(left, fence, width) {
+				fence = 0
+			}
+			continue
+		}
+		if ch, n, ok := detectOpeningFence(left); ok {
+			fence, width = ch, n
+			continue
+		}
+		for _, marker := range markers {
+			if marker != "" && strings.HasPrefix(text[start:], marker) {
+				history, active, found = text[:start], text[start+len(marker):], true
+				break
+			}
+		}
+	}
+	return history, active, found
 }
 
 func extractScopeFromText(text string, res []compiledScopeRegex) string {

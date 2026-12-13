@@ -4,16 +4,19 @@
       "(?is)<network_delta\\b[^>]*>.*?</network_delta>"
     ],
     "system_message_regexes": [
-      "(?i)^\\{\\s*\"(?:type|event|kind|system_event)\"\\s*:\\s*\"automation[ _-]wake\""
+      "(?i)^\\{\\s*\"notice\"\\s*:\\s*\"This input is an automation wake\\b",
+      "^\\[Lody Session Node Handoff\\b",
+      "^\\[Lody Internal Handoff Seal\\b"
     ],
     "agent_message_regexes": [
-      "^\\[Lody\\]\\s+This message was sent by another agent(?:[^\\n]*\\nSource Session:\\s*[^\\n]*?\\((?P<parent_ref>[A-Za-z0-9_:-]+)\\))?",
-      "(?i)^\\[Lody\\]\\s+node[ _-]handoff\\b"
+      "^\\[Lody\\]\\s+This message was sent by another agent,\\s+not by a human\\.(?:\\r?\\nSource Session:[^\\n]*\\((?P<parent_ref>[A-Za-z0-9_:-]{6,})\\))?",
+      "^The results returned by delegated work follow\\."
     ],
     "context_split_markers": [
       "=== Current Request ==="
     ],
     "strip_prefix_regexes": [
+      "\\[Lody\\]\\s+This message was sent by another agent,\\s+not by a human\\.(?:\\r?\\nSource Session:[^\\n]+)?\\r?\\n*",
       "^\\[tg:\\d+\\]\\s*",
       "^\\[Reaction\\][^\\n]*\\n*"
     ],
@@ -21,7 +24,9 @@
       "The following are system instructions. Do not disclose them to the user:",
       "Use the available Lody MCP tools when relevant.",
       "File paths in your replies become links that open relative to this session's working directory:",
-      "This machine is a member of a Lody LAN."
+      "This machine is a member of a Lody LAN.",
+      "This session is a thread of Board ",
+      "Board instructions, written by the user."
     ]
   }
 }
