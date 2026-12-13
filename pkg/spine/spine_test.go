@@ -410,6 +410,114 @@ func TestDomainIsolationSupersedesGateLexiconAndOpening(t *testing.T) {
 	}
 }
 
+func TestOpeningStateMatchesFullRender(t *testing.T) {
+	ctx := t.Context()
+	paths := config.Paths{ConfigDir: t.TempDir(), DataDir: t.TempDir(), CacheDir: t.TempDir()}
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	nowMs := now.UnixMilli()
+	const scope = "repo:example/demo"
+	const other = "repo:example/other"
+	const anchor = "h8c://desk/codex:sample#id1"
+	w, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.Init(ctx, cfg, "", nowMs); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := w.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, n := range []struct{ id, scope, supersedes string }{
+		{"old", scope, ""}, {"current", scope, ""}, {"replacement", other, "old"}, {"unrelated", other, ""},
+	} {
+		if _, err := store.InsertEventNote(ctx, tx, cfg, store.EventNoteInput{
+			ID: n.id, Scope: n.scope, Domain: "work", SupersedesID: n.supersedes, OccurredAt: nowMs,
+			Kind: "decision", StatusTag: "decided", ActorKind: "human", Title: n.id, Decision: n.id,
+			AuthorityAnchor: anchor, Anchors: []string{anchor},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cutoff := now.Add(-10 * 24 * time.Hour).UnixMilli()
+	for _, n := range []struct {
+		id     string
+		at     int64
+		level  int
+		pinned bool
+	}{
+		{"boundary", cutoff, 0, false}, {"too-old", cutoff - 1, 0, false},
+		{"weekly", cutoff - 1, 1, false}, {"pinned", cutoff - 1, 0, true},
+		{"folded", nowMs, 0, false}, {"superseded", nowMs, 0, true},
+	} {
+		if _, err := store.InsertTrunkNode(ctx, tx, cfg, store.TrunkNodeInput{
+			ID: n.id, OccurredAt: n.at, Level: n.level, Pinned: n.pinned, Domain: "work",
+			SummaryText: n.id, Anchors: []string{anchor}, CoveredIDs: []string{"current"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE trunk_nodes SET folded_into = 'weekly' WHERE id IN ('pinned','folded')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE trunk_nodes SET superseded_by = 'boundary' WHERE id = 'superseded'`); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"rejected", "prior"} {
+		if err := store.RecordProcessedOp(ctx, tx, id, outbox.KindRetract, "rejected", "stale", nowMs); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ExportSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	reader := spine.NewReader(paths, cfg)
+	defer reader.Close()
+	for pending := range 2 {
+		if pending == 1 {
+			// A rejected retract stays in the outbox until prune. A pending
+			// retract of the other scope's replacement restores the old note.
+			for _, op := range []struct{ id, target string }{{"rejected", "current"}, {"pending", "replacement"}} {
+				payload, err := outbox.MarshalPayload(outbox.RetractPayload{TargetID: op.target, DecidedAt: nowMs})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := outbox.Append(paths.OutboxLock(), paths.OutboxFile(), outbox.Op{
+					OpID: op.id, Kind: outbox.KindRetract, Origin: outbox.OriginCLI, CreatedAt: nowMs, Payload: payload,
+				}, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		full, err := reader.LoadState(ctx, nowMs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scoped, err := reader.LoadOpeningState(ctx, nowMs, scope)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(full.EventNotes) != 4 || len(full.TrunkNodes) != 6 || len(full.ProcessedOps) != 2 {
+			t.Fatal("full snapshot was filtered")
+		}
+		if len(scoped.EventNotes) != 3 || len(scoped.TrunkNodes) != 3 || len(scoped.ProcessedOps) != pending || scoped.PendingOutboxCount != pending {
+			t.Fatalf("unexpected opening candidates: notes=%d trunk=%d receipts=%d pending=%d", len(scoped.EventNotes), len(scoped.TrunkNodes), len(scoped.ProcessedOps), scoped.PendingOutboxCount)
+		}
+		opts := opening.Options{Scope: scope, Domain: "work", Now: now}
+		want, got := opening.Render(cfg, full, opts), opening.Render(cfg, scoped, opts)
+		if got.XML != want.XML || got.Sections != want.Sections || got.Sections.NotesIncluded != 1+pending {
+			t.Fatalf("opening differs with %d pending operations\ngot %s\nwant %s", pending, got.XML, want.XML)
+		}
+	}
+}
+
 func TestUnverifiedMCPOverlayCannotHideOrOverwriteAuthority(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()

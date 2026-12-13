@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 
@@ -266,11 +267,6 @@ func (r *Reader) refreshHandle() error {
 	// Pin pool to a single read-only connection so every query within a read pass shares the same inode.
 	newDB.SetMaxOpenConns(1)
 	newDB.SetMaxIdleConns(1)
-	// Verify connection works before swapping.
-	if err := newDB.Ping(); err != nil {
-		_ = newDB.Close()
-		return fmt.Errorf("ping snapshot.db: %w", err)
-	}
 
 	r.mu.Lock()
 	oldDB := r.db
@@ -325,6 +321,17 @@ func (r *Reader) HasOpIDLockFree(ctx context.Context, opID string) (bool, error)
 // LoadState executes the strict 3-step lock-free linearizable read order and returns
 // the merged view over the 10 snapshot contract tables + un-reconciled outbox overlay.
 func (r *Reader) LoadState(ctx context.Context, nowMs int64) (*State, error) {
+	return r.loadState(ctx, nowMs, "")
+}
+
+// LoadOpeningState reads candidates for rendering one scope at nowMs.
+// It includes decisions from other scopes that can supersede notes, but only
+// the processed receipts needed to reconcile the local outbox.
+func (r *Reader) LoadOpeningState(ctx context.Context, nowMs int64, scope string) (*State, error) {
+	return r.loadState(ctx, nowMs, scope)
+}
+
+func (r *Reader) loadState(ctx context.Context, nowMs int64, openingScope string) (*State, error) {
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
 	}
@@ -350,7 +357,7 @@ func (r *Reader) LoadState(ctx context.Context, nowMs int64) (*State, error) {
 	db := r.db
 	if db != nil {
 		st.HasSnapshot = true
-		err = r.querySnapshotTables(ctx, db, st, nowMs)
+		err = querySnapshotTables(ctx, db, st, nowMs, openingScope, ops)
 	}
 	r.mu.RUnlock()
 	if err != nil {
@@ -362,7 +369,35 @@ func (r *Reader) LoadState(ctx context.Context, nowMs int64) (*State, error) {
 	return st, nil
 }
 
-func (r *Reader) querySnapshotTables(ctx context.Context, db *sql.DB, st *State, nowMs int64) error {
+// parseStringArrayJSON slices compact, unescaped snapshot arrays in place.
+// Other encodings retain the standard decoder's behavior.
+func parseStringArrayJSON(raw string) []string {
+	if raw == "[]" {
+		return []string{}
+	}
+	decode := func() []string {
+		var values []string
+		_ = json.Unmarshal([]byte(raw), &values)
+		return values
+	}
+	if len(raw) < 4 || !strings.HasPrefix(raw, `["`) || !strings.HasSuffix(raw, `"]`) || !utf8.ValidString(raw) {
+		return decode()
+	}
+	values := strings.Split(raw[2:len(raw)-2], `","`)
+	for _, value := range values {
+		for i := 0; i < len(value); i++ {
+			if c := value[i]; c == '\\' || c == '"' || c < 0x20 {
+				return decode()
+			}
+		}
+	}
+	return values
+}
+
+// OpeningTrunkWindowMs is the age limit for unpinned daily entries in an opening.
+const OpeningTrunkWindowMs = 10 * 86400000
+
+func querySnapshotTables(ctx context.Context, db *sql.DB, st *State, nowMs int64, openingScope string, ops []outbox.Op) error {
 	// 0. meta
 	{
 		rows, err := db.QueryContext(ctx, `SELECT k, v FROM meta`)
@@ -465,12 +500,21 @@ ORDER BY updated_at DESC, work_key ASC`)
 
 	// 4. trunk_nodes
 	{
-		rows, err := db.QueryContext(ctx, `
+		query := `
 SELECT id, level, kind, domain, day_local, occurred_at, covers_from, covers_to,
        summary_text, anchors_json, covered_ids_json, pinned,
        COALESCE(folded_into, ''), COALESCE(superseded_by, ''), redacted, author_model, created_at
-FROM trunk_nodes
-ORDER BY occurred_at ASC, id ASC`)
+FROM trunk_nodes`
+		var args []any
+		if openingScope != "" {
+			query += `
+WHERE redacted = 0 AND COALESCE(superseded_by, '') = ''
+  AND (pinned = 1 OR (COALESCE(folded_into, '') = '' AND (level > 0 OR occurred_at >= ?)))`
+			args = append(args, nowMs-OpeningTrunkWindowMs)
+		} else {
+			query += " ORDER BY occurred_at ASC, id ASC"
+		}
+		rows, err := db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return fmt.Errorf("query trunk_nodes: %w", err)
 		}
@@ -488,8 +532,8 @@ ORDER BY occurred_at ASC, id ASC`)
 			}
 			tn.Pinned = pinnedInt == 1
 			tn.Redacted = redactedInt == 1
-			_ = json.Unmarshal([]byte(anchorsStr), &tn.Anchors)
-			_ = json.Unmarshal([]byte(coveredStr), &tn.CoveredIDs)
+			tn.Anchors = parseStringArrayJSON(anchorsStr)
+			tn.CoveredIDs = parseStringArrayJSON(coveredStr)
 			st.TrunkNodes = append(st.TrunkNodes, tn)
 		}
 		rows.Close()
@@ -500,14 +544,24 @@ ORDER BY occurred_at ASC, id ASC`)
 
 	// 5. event_notes
 	{
-		rows, err := db.QueryContext(ctx, `
+		query := `
 SELECT id, occurred_at, day_local, sealed_at, scope, domain, kind, status_tag,
        actor_kind, node_id, author_model, title, decision, tech_why, human_quote,
        premise, pain_summary, friction_score, anchors_json,
        COALESCE(authority_anchor, ''), COALESCE(supersedes_id, ''),
        retracted, retracted_reason, redacted
-FROM event_notes
-ORDER BY occurred_at DESC, id ASC`)
+FROM event_notes`
+		var args []any
+		if openingScope != "" {
+			// Each branch matches a partial index. Render sorts the merged candidates.
+			query += `
+WHERE (scope = ? AND retracted = 0 AND redacted = 0)
+   OR (supersedes_id IS NOT NULL AND status_tag = 'decided' AND retracted = 0 AND redacted = 0)`
+			args = append(args, openingScope)
+		} else {
+			query += " ORDER BY occurred_at DESC, id ASC"
+		}
+		rows, err := db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return fmt.Errorf("query event_notes: %w", err)
 		}
@@ -526,7 +580,7 @@ ORDER BY occurred_at DESC, id ASC`)
 			}
 			n.Retracted = retInt == 1
 			n.Redacted = redInt == 1
-			_ = json.Unmarshal([]byte(anchorsStr), &n.Anchors)
+			n.Anchors = parseStringArrayJSON(anchorsStr)
 			st.EventNotes = append(st.EventNotes, n)
 		}
 		rows.Close()
@@ -557,7 +611,7 @@ ORDER BY last_hit_at DESC, trigger_key ASC`)
 				return err
 			}
 			m.IsSelfFriction = selfInt == 1
-			_ = json.Unmarshal([]byte(anchorsStr), &m.Anchors)
+			m.Anchors = parseStringArrayJSON(anchorsStr)
 			m.EffectiveW = ComputeEffectiveWeight(m.Valence, m.LastHitAt, m.HalfLifeDays, nowMs)
 			st.Marks = append(st.Marks, m)
 		}
@@ -587,7 +641,7 @@ ORDER BY heat DESC, updated_at DESC, id ASC`)
 				rows.Close()
 				return err
 			}
-			_ = json.Unmarshal([]byte(anchorsStr), &th.Anchors)
+			th.Anchors = parseStringArrayJSON(anchorsStr)
 			st.Threads = append(st.Threads, th)
 		}
 		rows.Close()
@@ -616,7 +670,7 @@ ORDER BY created_at DESC, id ASC`)
 				rows.Close()
 				return err
 			}
-			_ = json.Unmarshal([]byte(anchorsStr), &p.Anchors)
+			p.Anchors = parseStringArrayJSON(anchorsStr)
 			st.Proposals = append(st.Proposals, p)
 		}
 		rows.Close()
@@ -627,7 +681,25 @@ ORDER BY created_at DESC, id ASC`)
 
 	// 9. processed_ops
 	{
-		rows, err := db.QueryContext(ctx, `SELECT op_id, kind, status, reason, processed_at FROM processed_ops`)
+		query := `SELECT op_id, kind, status, reason, processed_at FROM processed_ops`
+		var args []any
+		if openingScope != "" {
+			// Opening only needs receipts for the outbox read before the snapshot.
+			if len(ops) == 0 {
+				return nil
+			}
+			ids := make([]string, len(ops))
+			for i := range ops {
+				ids[i] = ops[i].OpID
+			}
+			raw, err := json.Marshal(ids)
+			if err != nil {
+				return err
+			}
+			query += " WHERE op_id IN (SELECT value FROM json_each(?))"
+			args = append(args, string(raw))
+		}
+		rows, err := db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return fmt.Errorf("query processed_ops: %w", err)
 		}

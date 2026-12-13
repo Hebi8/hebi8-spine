@@ -128,6 +128,87 @@ func BenchmarkRenderLargeScope(b *testing.B) {
 	}
 }
 
+func BenchmarkLoadAndRenderLargeScope(b *testing.B) {
+	cfg, _, opts, reader := largeScope(b)
+	b.ReportAllocs()
+	for b.Loop() {
+		st, err := reader.LoadOpeningState(b.Context(), opts.Now.UnixMilli(), opts.Scope)
+		if err != nil {
+			b.Fatal(err)
+		}
+		opening.Render(cfg, st, opts)
+	}
+}
+
+func TestNewestScopeNotesOutrankGlobalPreferences(t *testing.T) {
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.Budgets.Section2Max = 850
+	opts := opening.Options{Scope: "repo:example/demo", Domain: "work", Now: time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)}
+	const anchor = "h8c://desk/codex:example-00000000-1111-2222-3333#id1"
+	st := &spine.State{}
+	for i := range 6 {
+		st.SlotRules = append(st.SlotRules, spine.SlotRule{
+			Active: true, Domain: "work", ScopeFilter: "*", Category: "redline", AuthorityAnchor: anchor,
+			Statement: fmt.Sprintf("约束%d：执行变更之前先核对目标范围并检查可回滚性，公开内容不得包含凭据", i),
+		})
+	}
+	st.SlotRules[5].Category = "intentional"
+	st.SlotRules = append(st.SlotRules, spine.SlotRule{
+		Active: true, Domain: "work", ScopeFilter: "*", Category: "lexicon", Statement: "快照=只读副本|本地视图",
+	})
+	for i := range 8 {
+		st.SlotRules = append(st.SlotRules, spine.SlotRule{
+			Active: true, Domain: "work", ScopeFilter: "*", Category: "preference", AuthorityAnchor: anchor,
+			Statement: fmt.Sprintf("偏好%d：提交变更时在描述中写明影响范围、验证步骤和预期结果，保留必要的上下文", i),
+		})
+	}
+	for i := range 10 {
+		st.EventNotes = append(st.EventNotes, spine.EventNote{
+			ID: fmt.Sprint(i), Domain: "work", Scope: opts.Scope, DayLocal: "2026-12-05", StatusTag: "decided",
+			OccurredAt: opts.Now.UnixMilli() + int64(i), AuthorityAnchor: anchor, Anchors: []string{anchor},
+			Title: fmt.Sprintf("决策%d", i), Decision: "保留原始证据的完整引用，在读取时按当前工作区裁剪呈现内容。",
+		})
+	}
+	opts.StackTokens = []string{"go"}
+	matches := []spine.Mark{
+		{MatchTokens: "go", EffectiveW: 0.8, Lesson: "检查快照版本", Anchors: []string{anchor}},
+		{MatchTokens: "go", EffectiveW: 0.3, Lesson: "核对路径", Anchors: []string{anchor}},
+	}
+	for marks := range 3 {
+		st.Marks = matches[:marks]
+		res := opening.Render(cfg, st, opts)
+		if res.Sections.NotesIncluded != 2 || !strings.Contains(res.XML, "决策9") || !strings.Contains(res.XML, "决策8") || strings.Contains(res.XML, "偏好7") {
+			t.Fatalf("marks=%d: tail preference displaced current notes: %+v", marks, res.Sections)
+		}
+		if res.Sections.MarksIncluded != min(marks, 1) || strings.Contains(res.XML, "核对路径") || res.Sections.RedlinesIncluded != 6 || !strings.Contains(res.XML, "[常用简称] 快照=只读副本|本地视图") {
+			t.Fatalf("marks=%d: missing protected content: %s", marks, res.XML)
+		}
+		for _, rule := range st.SlotRules[:6] {
+			if !strings.Contains(res.XML, rule.Statement) {
+				t.Fatalf("missing %q", rule.Statement)
+			}
+		}
+		if got := guard.EstimateTokens(res.XML); res.EstimatedTokens != got {
+			t.Fatalf("reported %d tokens, measured %d", res.EstimatedTokens, got)
+		}
+		_, body, _ := strings.Cut(res.XML, "\n")
+		section2, _, ok := strings.Cut(body, "\n\n[当下坐标]")
+		if !ok || guard.EstimateTokens(section2) > cfg.Budgets.Section2Max {
+			t.Fatalf("section 2 exceeds budget: %s", section2)
+		}
+	}
+	// With no room for even one note, pending redlines and the lexicon still take priority.
+	cfg.Budgets.Section2Max = 440
+	st.SlotRules = append(st.SlotRules, spine.SlotRule{
+		Active: true, Domain: "work", ScopeFilter: "*", Category: "redline", PendingVerify: true,
+		Statement: "待核的约束", AuthorityAnchor: anchor,
+	})
+	res := opening.Render(cfg, st, opts)
+	if res.Sections.NotesIncluded != 0 || res.Sections.SoftRulesIncluded != 2 || !strings.Contains(res.XML, "待核的约束") || !strings.Contains(res.XML, "[常用简称]") {
+		t.Fatalf("tight budget discarded a protected rule: %s", res.XML)
+	}
+}
+
 func TestInlineAnchorsAndExactBudgetBoundaries(t *testing.T) {
 	const source = "h8c://desk/codex:sample#id1"
 	const other = "legacy://archive#L3"

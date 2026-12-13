@@ -172,7 +172,9 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 			}
 		}
 	}
+	protectedRules := len(redlineLines) + len(pendingRedlineLines)
 	if len(lexiconParts) > 0 {
+		protectedRules++
 		softRuleLines = append([]string{"- [常用简称] " + strings.Join(lexiconParts, " | ") + "。"}, softRuleLines...)
 	}
 	if len(pendingRedlineLines) > 0 {
@@ -288,9 +290,14 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		return true
 	}
 	trim2 := func() bool {
-		// A long tail of weaker marks should not displace the last current-scope note.
-		if len(noteBlock.lines) == 1 && len(marks.lines) > 1 {
-			return marks.dropLast()
+		// Give the two newest scope notes priority over weaker marks and preferences.
+		if n := len(noteBlock.lines); n > 0 && n <= 2 {
+			if len(marks.lines) > 1 {
+				return marks.dropLast()
+			}
+			if len(rules.lines) > protectedRules {
+				return rules.dropLast()
+			}
 		}
 		if noteBlock.dropLast() {
 			notesFolded++
@@ -425,7 +432,7 @@ func ruleAppliesToScope(scopeFilter, scope string) bool {
 }
 
 func selectOpeningTrunkNodes(all []spine.TrunkNode, visibleDomains []string, nowMs int64) []*spine.TrunkNode {
-	recentL0Cutoff := nowMs - 10*86400000
+	recentL0Cutoff := nowMs - spine.OpeningTrunkWindowMs
 	var out []*spine.TrunkNode
 	for i := range all {
 		tn := &all[i]

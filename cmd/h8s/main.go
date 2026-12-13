@@ -30,8 +30,14 @@ import (
 )
 
 func main() {
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
+	ctx := context.Background()
+	// A read-only opening can use default signal handling without installing
+	// a signal watcher and cancellation callbacks for every snapshot query.
+	if len(os.Args) < 2 || os.Args[1] != "open" {
+		var cancel context.CancelFunc
+		ctx, cancel = signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+		defer cancel()
+	}
 
 	if err := run(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintf(os.Stderr, "h8s: %v\n", err)
@@ -332,7 +338,7 @@ func runOpen(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	defer reader.Close()
 
 	now := time.Now()
-	st, err := reader.LoadState(ctx, now.UnixMilli())
+	st, err := reader.LoadOpeningState(ctx, now.UnixMilli(), scopeInfo.Scope)
 	if err != nil {
 		return err
 	}
