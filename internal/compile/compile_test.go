@@ -1476,3 +1476,1163 @@ VALUES ('h8c', 'nupg01', 'claude-code:worker-to-interactive', 0, 1, 1, 2, ?, 1, 
 		t.Fatalf("installed snapshot.db missing Stage 0 rule exported before Stage 1 error: %+v", st.SlotRules)
 	}
 }
+
+func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("placeholder_unique_quote_and_short_dual_anchor", func(t *testing.T) {
+		paths, cfg := setupTestEnv(t)
+		nowMs := int64(1796700000000)
+
+		fs := newFakeSource()
+		fs.candidates = []source.SessionCandidate{
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n10", NodeName: "desk", SessionKey: "claude-code:real-quote"},
+				CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500, MessageCount: 2,
+			},
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n10", NodeName: "desk", SessionKey: "codex:real-short"},
+				CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500, MessageCount: 2,
+			},
+		}
+		fs.messages["n10/claude-code:real-quote"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "定下来热路径绝对禁止发起任何远端网络请求，写进红线吧。", Anchor: "h8c://desk/claude-code:real-quote#id1"},
+			{ID: 2, Seq: 1, Role: "assistant", Time: nowMs - 1000, Text: "已记录红线。", Anchor: "h8c://desk/claude-code:real-quote#id2"},
+		}
+		fs.messages["n10/codex:real-short"] = []source.RawMessage{
+			{ID: 10, Seq: 0, Role: "assistant", Time: nowMs - 3000, Text: "建议将「双层回绑架构」定稿为 MCP 动态解析加单写者唯一性回绑，确认吗？", Anchor: "h8c://desk/codex:real-short#id10"},
+			{ID: 11, Seq: 1, Role: "user", Time: nowMs - 2000, Text: "就这么定", Anchor: "h8c://desk/codex:real-short#id11"},
+		}
+
+		rulePayload, _ := outbox.MarshalPayload(outbox.RulePayload{
+			SlotKey: "rl:hot-no-net", Domain: "work", Category: "redline", ScopeFilter: "*",
+			Statement: "热路径绝对禁止发起远端网络请求", AuthorityAnchor: "h8c://desk/mcp:default@t1796699998500", DecidedAt: nowMs - 1500,
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_ph_rule", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			NodeID: "n10", SessionKey: "mcp:default", CreatedAt: nowMs - 1500,
+			HumanQuote: "热路径绝对禁止发起任何远端网络请求", Payload: rulePayload,
+		}, nowMs-1500); err != nil {
+			t.Fatal(err)
+		}
+
+		notePayload, _ := outbox.MarshalPayload(outbox.NotePayload{
+			OccurredAt: nowMs - 1400, Scope: "repo:acme/sync-bus", Domain: "work", Kind: "decision", StatusTag: "decided",
+			ActorKind: "main_agent", Title: "双层回绑架构", Decision: "MCP 动态解析加单写者唯一性回绑", HumanQuote: "就这么定",
+			Anchors: []string{"h8c://desk/mcp:default@t1796699998600"}, AuthorityAnchor: "h8c://desk/mcp:default@t1796699998600",
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_ph_short_note", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			NodeID: "n10", SessionKey: "mcp:default", CreatedAt: nowMs - 1400,
+			HumanQuote: "就这么定", Payload: notePayload,
+		}, nowMs-1400); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0: %v", err)
+		}
+		if res.Stage0Applied != 2 || res.Stage0Backbound != 2 || res.Stage0Rejected != 0 {
+			t.Fatalf("expected 2 backbound placeholder ops, got %+v", res)
+		}
+
+		w, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+
+		var ruleAuth string
+		if err := w.DB().QueryRowContext(ctx, `SELECT authority_anchor FROM slot_rules WHERE slot_key = 'rl:hot-no-net'`).Scan(&ruleAuth); err != nil {
+			t.Fatal(err)
+		}
+		if ruleAuth != "h8c://desk/claude-code:real-quote#id1" {
+			t.Fatalf("rule authority_anchor = %q, want h8c://desk/claude-code:real-quote#id1", ruleAuth)
+		}
+
+		var noteQuote, noteAnchors, noteAuth string
+		if err := w.DB().QueryRowContext(ctx, `SELECT human_quote, anchors_json, authority_anchor FROM event_notes WHERE title = '双层回绑架构'`).Scan(&noteQuote, &noteAnchors, &noteAuth); err != nil {
+			t.Fatal(err)
+		}
+		if noteQuote != "" || noteAuth != "h8c://desk/codex:real-short#id11" ||
+			noteAnchors != `["h8c://desk/codex:real-short#id10","h8c://desk/codex:real-short#id11"]` {
+			t.Fatalf("unexpected short placeholder backbound note: quote=%q auth=%q anchors=%s", noteQuote, noteAuth, noteAnchors)
+		}
+	})
+
+	t.Run("same_cwd_concurrent_wrong_guess_recovers_to_real_session", func(t *testing.T) {
+		paths, cfg := setupTestEnv(t)
+		nowMs := int64(1796710000000)
+
+		// Seed session_bindings for concurrent sessA and newer sessB in the same repo.
+		w0, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w0.Init(ctx, cfg, "", nowMs-60000); err != nil {
+			t.Fatal(err)
+		}
+		tx0, _ := w0.DB().BeginTx(ctx, nil)
+		for _, b := range []store.SessionBindingInput{
+			{NodeID: "n11", NodeName: "desk", SessionKey: "claude-code:sessA", Host: "claude", Scope: "repo:acme/sync-bus", Domain: "work", PersonaMode: "interactive", BoundAt: nowMs - 20000},
+			{NodeID: "n11", NodeName: "desk", SessionKey: "claude-code:sessB", Host: "claude", Scope: "repo:acme/sync-bus", Domain: "work", PersonaMode: "interactive", BoundAt: nowMs - 10000},
+		} {
+			if err := store.UpsertSessionBinding(ctx, tx0, cfg, b); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = tx0.Commit()
+		_ = w0.Close()
+
+		fs := newFakeSource()
+		// Layer 1 guessed newer sessB, which only has unrelated chatter; real human quote happened in sessA!
+		fs.messages["n11/claude-code:sessB"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 3000, Text: "帮我看看测试报告里有哪些警告信息需要顺手整理。", Anchor: "h8c://desk/claude-code:sessB#id1"},
+			{ID: 2, Seq: 1, Role: "assistant", Time: nowMs - 500, Text: "好的我来看看测试报告。", Anchor: "h8c://desk/claude-code:sessB#id2"},
+		}
+		fs.messages["n11/claude-code:sessA"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "以后导出快照前必须校验十表清单与外键完整性，写进红线。", Anchor: "h8c://desk/claude-code:sessA#id1"},
+			{ID: 2, Seq: 1, Role: "assistant", Time: nowMs - 1000, Text: "收到，已写入红线。", Anchor: "h8c://desk/claude-code:sessA#id2"},
+		}
+
+		rulePayload, _ := outbox.MarshalPayload(outbox.RulePayload{
+			SlotKey: "rl:verify-10-tables", Domain: "work", Category: "redline", ScopeFilter: "*",
+			Statement: "导出快照前必须校验十表清单与外键完整性", AuthorityAnchor: "h8c://desk/claude-code:sessB@t1796709998500", DecidedAt: nowMs - 1500,
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_wrong_guess", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			NodeID: "n11", SessionKey: "claude-code:sessB", CreatedAt: nowMs - 1500,
+			HumanQuote: "导出快照前必须校验十表清单与外键完整性", Payload: rulePayload,
+		}, nowMs-1500); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0: %v", err)
+		}
+		if res.Stage0Applied != 1 || res.Stage0Backbound != 1 || res.Stage0Rejected != 0 {
+			t.Fatalf("expected recovery from wrong guess sessB -> sessA, got %+v", res)
+		}
+
+		w, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		var ruleAuth string
+		if err := w.DB().QueryRowContext(ctx, `SELECT authority_anchor FROM slot_rules WHERE slot_key = 'rl:verify-10-tables'`).Scan(&ruleAuth); err != nil {
+			t.Fatal(err)
+		}
+		if ruleAuth != "h8c://desk/claude-code:sessA#id1" {
+			t.Fatalf("expected rule anchored to real sessA#id1, got %q", ruleAuth)
+		}
+	})
+
+	t.Run("placeholder_defer_then_timeout_reject", func(t *testing.T) {
+		paths, cfg := setupTestEnv(t)
+		nowMs := int64(1796720000000)
+
+		fs := newFakeSource()
+		rulePayload, _ := outbox.MarshalPayload(outbox.RulePayload{
+			SlotKey: "rl:wait-timeout", Domain: "work", Category: "redline", ScopeFilter: "*",
+			Statement: "等待原片超时的规则", AuthorityAnchor: "h8c://desk/mcp:default@t1796719999000", DecidedAt: nowMs - 1000,
+		})
+		if err := outbox.Append(paths.OutboxLock(), paths.OutboxFile(), outbox.Op{
+			V: 1, OpID: "op_ph_timeout", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			NodeID: "n12", SessionKey: "mcp:default", CreatedAt: nowMs - 1000,
+			HumanQuote: "确认这条超时规则", Payload: rulePayload,
+		}, true); err != nil {
+			t.Fatal(err)
+		}
+
+		// Within 6h window: deferred and persisted to inbox/.
+		res1, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 1: %v", err)
+		}
+		if res1.Stage0Deferred != 1 || res1.Stage0Rejected != 0 || res1.Stage0Applied != 0 {
+			t.Fatalf("expected deferred=1 within 6h window, got %+v", res1)
+		}
+
+		// Past 6h timeout: rejected with missing_human_authority.
+		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 6*3600*1000 + 60000, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 2: %v", err)
+		}
+		if res2.Stage0Rejected != 1 || res2.Stage0Deferred != 0 {
+			t.Fatalf("expected rejected=1 after 6h timeout, got %+v", res2)
+		}
+
+		w, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		var status, reason string
+		if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = 'op_ph_timeout'`).Scan(&status, &reason); err != nil {
+			t.Fatal(err)
+		}
+		if status != "rejected" || reason != "missing_human_authority" {
+			t.Fatalf("expected rejected/missing_human_authority, got %s/%s", status, reason)
+		}
+	})
+
+	t.Run("ambiguous_two_sessions_rejected", func(t *testing.T) {
+		paths, cfg := setupTestEnv(t)
+		nowMs := int64(1796730000000)
+
+		fs := newFakeSource()
+		for _, sk := range []string{"claude-code:dup-1", "codex:dup-2"} {
+			fs.candidates = append(fs.candidates, source.SessionCandidate{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n13", NodeName: "desk", SessionKey: sk},
+				CreatedAtMs: nowMs - 20000, UpdatedAtMs: nowMs - 500, MessageCount: 2,
+			})
+			fs.messages["n13/"+sk] = []source.RawMessage{
+				{ID: 1, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "定下来全局禁止未经确认直接修改生产库配置，写进红线。", Anchor: fmt.Sprintf("h8c://desk/%s#id1", sk)},
+				{ID: 2, Seq: 1, Role: "assistant", Time: nowMs - 1000, Text: "已记录。", Anchor: fmt.Sprintf("h8c://desk/%s#id2", sk)},
+			}
+		}
+
+		rulePayload, _ := outbox.MarshalPayload(outbox.RulePayload{
+			SlotKey: "rl:ambiguous", Domain: "work", Category: "redline", ScopeFilter: "*",
+			Statement: "禁止未经确认修改生产库配置", AuthorityAnchor: "h8c://desk/mcp:default@t1796729998500", DecidedAt: nowMs - 1500,
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_ambiguous", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			NodeID: "n13", SessionKey: "mcp:default", CreatedAt: nowMs - 1500,
+			HumanQuote: "全局禁止未经确认直接修改生产库配置", Payload: rulePayload,
+		}, nowMs-1500); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0: %v", err)
+		}
+		if res.Stage0Rejected != 1 || res.Stage0Applied != 0 || res.Stage0Backbound != 0 {
+			t.Fatalf("expected ambiguous op rejected cleanly, got %+v", res)
+		}
+
+		w, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		var status, reason string
+		if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = 'op_ambiguous'`).Scan(&status, &reason); err != nil {
+			t.Fatal(err)
+		}
+		if status != "rejected" || reason != "ambiguous_session_authority" {
+			t.Fatalf("expected rejected/ambiguous_session_authority, got %s/%s", status, reason)
+		}
+		var cnt int
+		_ = w.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM slot_rules WHERE slot_key = 'rl:ambiguous'`).Scan(&cnt)
+		if cnt != 0 {
+			t.Fatalf("ambiguous rule must NOT be inserted into slot_rules")
+		}
+	})
+
+	t.Run("off_mode_tombstoned_and_stale_sessions_skipped", func(t *testing.T) {
+		paths, cfg := setupTestEnv(t)
+		nowMs := int64(1796740000000)
+
+		w0, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w0.Init(ctx, cfg, "", nowMs-60000); err != nil {
+			t.Fatal(err)
+		}
+		tx0, _ := w0.DB().BeginTx(ctx, nil)
+		if err := store.UpsertSessionBinding(ctx, tx0, cfg, store.SessionBindingInput{
+			NodeID: "n14", NodeName: "desk", SessionKey: "claude-code:sess-off",
+			Host: "claude", Scope: "workspace:general", Domain: "life", PersonaMode: "off", BoundAt: nowMs - 10000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx0.ExecContext(ctx, `INSERT INTO tombstones (source_anchor, reason, created_at) VALUES (?, 'purged', ?)`,
+			"h8c://n14/claude-code:sess-forgot", nowMs-10000); err != nil {
+			t.Fatal(err)
+		}
+		_ = tx0.Commit()
+		_ = w0.Close()
+
+		const sharedQuote = "严格跳过隐私关闭或已遗忘及超期旧会话"
+		fs := newFakeSource()
+		fs.candidates = []source.SessionCandidate{
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n14", NodeName: "desk", SessionKey: "claude-code:sess-off"},
+				CreatedAtMs: nowMs - 20000, UpdatedAtMs: nowMs - 500, MessageCount: 2,
+			},
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n14", NodeName: "desk", SessionKey: "claude-code:sess-forgot"},
+				CreatedAtMs: nowMs - 20000, UpdatedAtMs: nowMs - 500, MessageCount: 2,
+			},
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n14", NodeName: "desk", SessionKey: "claude-code:sess-stale"},
+				CreatedAtMs: nowMs - 5*3600*1000, UpdatedAtMs: nowMs - 3*3600*1000, MessageCount: 2,
+			},
+		}
+		fs.messages["n14/claude-code:sess-off"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "定下来" + sharedQuote + "。", Anchor: "h8c://desk/claude-code:sess-off#id1"},
+		}
+		fs.messages["n14/claude-code:sess-forgot"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "定下来" + sharedQuote + "。", Anchor: "h8c://desk/claude-code:sess-forgot#id1"},
+		}
+		fs.messages["n14/claude-code:sess-stale"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 4*3600*1000, Text: "定下来" + sharedQuote + "。", Anchor: "h8c://desk/claude-code:sess-stale#id1"},
+		}
+
+		rulePayload, _ := outbox.MarshalPayload(outbox.RulePayload{
+			SlotKey: "rl:skip-ineligible", Domain: "work", Category: "redline", ScopeFilter: "*",
+			Statement: "候选搜索跳过 off、遗忘与超期会话", AuthorityAnchor: "h8c://desk/mcp:default@t1796739998500", DecidedAt: nowMs - 1500,
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_skip_check", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			NodeID: "n14", SessionKey: "mcp:default", CreatedAt: nowMs - 1500,
+			HumanQuote: sharedQuote, Payload: rulePayload,
+		}, nowMs-1500); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run 1: Only ineligible (off, tombstoned, >2h stale) sessions exist -> MUST defer (0 matches).
+		res1, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 1: %v", err)
+		}
+		if res1.Stage0Deferred != 1 || res1.Stage0Applied != 0 || res1.Stage0Rejected != 0 {
+			t.Fatalf("ineligible off/tombstoned/stale sessions MUST NOT match, got %+v", res1)
+		}
+
+		// Run 2: Now add one eligible active session with the quote -> skips all 3 ineligible sessions and uniquely backbinds!
+		fs.candidates = append(fs.candidates, source.SessionCandidate{
+			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n14", NodeName: "desk", SessionKey: "codex:sess-valid"},
+			CreatedAtMs: nowMs - 15000, UpdatedAtMs: nowMs - 500, MessageCount: 2,
+		})
+		fs.messages["n14/codex:sess-valid"] = []source.RawMessage{
+			{ID: 7, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "定下来" + sharedQuote + "。", Anchor: "h8c://desk/codex:sess-valid#id7"},
+		}
+
+		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 1000, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 2: %v", err)
+		}
+		if res2.Stage0Applied != 1 || res2.Stage0Backbound != 1 || res2.Stage0Rejected != 0 {
+			t.Fatalf("expected unique match to codex:sess-valid after skipping ineligible sessions, got %+v", res2)
+		}
+
+		w, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		var ruleAuth string
+		if err := w.DB().QueryRowContext(ctx, `SELECT authority_anchor FROM slot_rules WHERE slot_key = 'rl:skip-ineligible'`).Scan(&ruleAuth); err != nil {
+			t.Fatal(err)
+		}
+		if ruleAuth != "h8c://desk/codex:sess-valid#id7" {
+			t.Fatalf("expected rule anchored to codex:sess-valid#id7, got %q", ruleAuth)
+		}
+	})
+
+	t.Run("fresh_session_defer_never_hijacked_or_ambiguous", func(t *testing.T) {
+		paths, cfg := setupTestEnv(t)
+		nowMs := int64(1796750000000)
+
+		fs := newFakeSource()
+		// Two unrelated active sessions already exist on the same node, while claude-code:fresh is NOT synced yet.
+		for _, sk := range []string{"codex:other-1", "codex:other-2"} {
+			fs.candidates = append(fs.candidates, source.SessionCandidate{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n15", NodeName: "desk", SessionKey: sk},
+				CreatedAtMs: nowMs - 20000, UpdatedAtMs: nowMs - 500, MessageCount: 2,
+			})
+			fs.messages["n15/"+sk] = []source.RawMessage{
+				{ID: 1, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "这边正在跑另一套无关任务，继续把日志整理完发给我。", Anchor: fmt.Sprintf("h8c://desk/%s#id1", sk)},
+				{ID: 2, Seq: 1, Role: "assistant", Time: nowMs - 1000, Text: "好的正在整理。", Anchor: fmt.Sprintf("h8c://desk/%s#id2", sk)},
+			}
+		}
+
+		// Fresh session writes an unquoted implemented_unverified note BEFORE h8c captures claude-code:fresh.
+		notePayload, _ := outbox.MarshalPayload(outbox.NotePayload{
+			OccurredAt: nowMs - 1500, Scope: "repo:acme/sync-bus", Domain: "work", Kind: "decision", StatusTag: "implemented_unverified",
+			ActorKind: "main_agent", Title: "新会话待核实现", Decision: "新会话先提交了未核验实现",
+			Anchors: []string{"h8c://desk/claude-code:fresh@t1796749998500"},
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_fresh_unquoted", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			NodeID: "n15", SessionKey: "claude-code:fresh", CreatedAt: nowMs - 1500, Payload: notePayload,
+		}, nowMs-1500); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run 1 (only codex:other-1 + codex:other-2 present): primary returns ErrSessionUnavailable (defer),
+		// so Stage 0 MUST keep waiting — neither mis-binding nor falsely rejecting as ambiguous!
+		res1, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 1: %v", err)
+		}
+		if res1.Stage0Deferred != 1 || res1.Stage0Applied != 0 || res1.Stage0Rejected != 0 {
+			t.Fatalf("expected fresh session op deferred without cross-search, got %+v", res1)
+		}
+
+		// Run 2: claude-code:fresh finally arrives in h8c -> binds cleanly to claude-code:fresh#id1!
+		fs.messages["n15/claude-code:fresh"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "先帮我把这部分代码实现出来，回头我再一起验收。", Anchor: "h8c://desk/claude-code:fresh#id1"},
+		}
+		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 1000, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 2: %v", err)
+		}
+		if res2.Stage0Applied != 1 || res2.Stage0Backbound != 1 || res2.Stage0Rejected != 0 {
+			t.Fatalf("expected fresh session op backbound once transcript arrived, got %+v", res2)
+		}
+
+		w, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		var anchors string
+		if err := w.DB().QueryRowContext(ctx, `SELECT anchors_json FROM event_notes WHERE title = '新会话待核实现'`).Scan(&anchors); err != nil {
+			t.Fatal(err)
+		}
+		if anchors != `["h8c://desk/claude-code:fresh#id1"]` {
+			t.Fatalf("expected note anchored to claude-code:fresh#id1, got %s", anchors)
+		}
+	})
+
+	t.Run("off_session_unquoted_non_decided_note_never_attaches_to_other_session", func(t *testing.T) {
+		paths, cfg := setupTestEnv(t)
+		nowMs := int64(1796760000000)
+
+		w0, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w0.Init(ctx, cfg, "", nowMs-60000); err != nil {
+			t.Fatal(err)
+		}
+		tx0, _ := w0.DB().BeginTx(ctx, nil)
+		if err := store.UpsertSessionBinding(ctx, tx0, cfg, store.SessionBindingInput{
+			NodeID: "n16", NodeName: "desk", SessionKey: "claude-code:priv-off",
+			Host: "claude", Scope: "workspace:general", Domain: "life", PersonaMode: "off", BoundAt: nowMs - 10000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_ = tx0.Commit()
+		_ = w0.Close()
+
+		fs := newFakeSource()
+		// Another active interactive session exists on the same node (with both >=12 rune and <12 rune human turns).
+		fs.candidates = []source.SessionCandidate{
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n16", NodeName: "desk", SessionKey: "claude-code:main"},
+				CreatedAtMs: nowMs - 20000, UpdatedAtMs: nowMs - 500, MessageCount: 3,
+			},
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n16", NodeName: "desk", SessionKey: "claude-code:priv-off"},
+				CreatedAtMs: nowMs - 20000, UpdatedAtMs: nowMs - 500, MessageCount: 1,
+			},
+		}
+		fs.messages["n16/claude-code:main"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 3000, Text: "帮我检查一下今天的构建脚本为什么变慢了。", Anchor: "h8c://desk/claude-code:main#id1"},
+			{ID: 2, Seq: 1, Role: "assistant", Time: nowMs - 2500, Text: "我看到缓存没有命中，要顺便修吗？", Anchor: "h8c://desk/claude-code:main#id2"},
+			{ID: 3, Seq: 2, Role: "user", Time: nowMs - 2000, Text: "好的", Anchor: "h8c://desk/claude-code:main#id3"},
+		}
+		fs.messages["n16/claude-code:priv-off"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "这是私密关闭会话里的想法讨论。", Anchor: "h8c://desk/claude-code:priv-off#id1"},
+		}
+
+		// Unquoted proposed_unconfirmed note sent with placeholder mcp:default from the off session.
+		notePayload, _ := outbox.MarshalPayload(outbox.NotePayload{
+			OccurredAt: nowMs - 1500, Scope: "workspace:general", Domain: "life", Kind: "exploration", StatusTag: "proposed_unconfirmed",
+			ActorKind: "main_agent", Title: "私密会话草稿", Decision: "不得吸附到主交互会话",
+			Anchors: []string{"h8c://desk/mcp:default@t1796759998500"},
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_off_unquoted", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			NodeID: "n16", SessionKey: "mcp:default", CreatedAt: nowMs - 1500, Payload: notePayload,
+		}, nowMs-1500); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run 1: Must NOT attach to claude-code:main (crossCandidate disables unquoted non-decided shortcut).
+		res1, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 1: %v", err)
+		}
+		if res1.Stage0Deferred != 1 || res1.Stage0Applied != 0 || res1.Stage0Rejected != 0 {
+			t.Fatalf("unquoted non-decided note under mcp:default MUST NOT attach to unrelated session, got %+v", res1)
+		}
+
+		// Run 2 (>6h timeout): rejected with missing_human_authority and 0 rows inserted.
+		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 6*3600*1000 + 60000, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 2: %v", err)
+		}
+		if res2.Stage0Rejected != 1 || res2.Stage0Applied != 0 {
+			t.Fatalf("expected timeout rejection, got %+v", res2)
+		}
+
+		w, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		var status, reason string
+		if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = 'op_off_unquoted'`).Scan(&status, &reason); err != nil {
+			t.Fatal(err)
+		}
+		if status != "rejected" || reason != "missing_human_authority" {
+			t.Fatalf("expected rejected/missing_human_authority, got %s/%s", status, reason)
+		}
+		var cnt int
+		_ = w.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM event_notes WHERE title = '私密会话草稿'`).Scan(&cnt)
+		if cnt != 0 {
+			t.Fatalf("off session unquoted note leaked into event_notes!")
+		}
+	})
+
+	t.Run("worker_and_spawned_sessions_quoting_human_are_skipped", func(t *testing.T) {
+		paths, cfg := setupTestEnv(t)
+		nowMs := int64(1796770000000)
+
+		w0, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w0.Init(ctx, cfg, "", nowMs-60000); err != nil {
+			t.Fatal(err)
+		}
+		tx0, _ := w0.DB().BeginTx(ctx, nil)
+		if err := store.UpsertSessionBinding(ctx, tx0, cfg, store.SessionBindingInput{
+			NodeID: "n17", NodeName: "desk", SessionKey: "claude-code:agent-sub1",
+			Host: "claude", Scope: "repo:acme/sync-bus", Domain: "work", PersonaMode: "worker", BoundAt: nowMs - 10000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_ = tx0.Commit()
+		_ = w0.Close()
+
+		const humanSentence = "严格禁止在只读热路径直接打开编译器内部数据库表"
+		fs := newFakeSource()
+		fs.candidates = []source.SessionCandidate{
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n17", NodeName: "desk", SessionKey: "claude-code:human-main"},
+				CreatedAtMs: nowMs - 20000, UpdatedAtMs: nowMs - 500, MessageCount: 2,
+			},
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n17", NodeName: "desk", SessionKey: "claude-code:agent-sub1"},
+				CreatedAtMs: nowMs - 15000, UpdatedAtMs: nowMs - 400, MessageCount: 2,
+			},
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n17", NodeName: "desk", SessionKey: "codex:spawned-sub2"},
+				Spawned:     true,
+				CreatedAtMs: nowMs - 15000, UpdatedAtMs: nowMs - 300, MessageCount: 2,
+			},
+		}
+		fs.messages["n17/claude-code:human-main"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "定下来" + humanSentence + "，记成红线。", Anchor: "h8c://desk/claude-code:human-main#id1"},
+		}
+		// Both subagent workers echo the exact human sentence inside their dispatched user prompts.
+		fs.messages["n17/claude-code:agent-sub1"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 1800, Text: "请落实以下要求：" + humanSentence + "。", Anchor: "h8c://desk/claude-code:agent-sub1#id1"},
+		}
+		fs.messages["n17/codex:spawned-sub2"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 1700, Text: "请审查以下要求：" + humanSentence + "。", Anchor: "h8c://desk/codex:spawned-sub2#id1"},
+		}
+
+		rulePayload, _ := outbox.MarshalPayload(outbox.RulePayload{
+			SlotKey: "rl:no-internal-db-hotpath", Domain: "work", Category: "redline", ScopeFilter: "*",
+			Statement: "只读热路径禁止打开编译器内部表", AuthorityAnchor: "h8c://desk/mcp:default@t1796769998500", DecidedAt: nowMs - 1500,
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_skip_workers", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			NodeID: "n17", SessionKey: "mcp:default", CreatedAt: nowMs - 1500,
+			HumanQuote: humanSentence, Payload: rulePayload,
+		}, nowMs-1500); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0: %v", err)
+		}
+		if res.Stage0Applied != 1 || res.Stage0Backbound != 1 || res.Stage0Rejected != 0 {
+			t.Fatalf("expected worker & spawned sessions skipped and unique match to human-main, got %+v", res)
+		}
+
+		w, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		var ruleAuth string
+		if err := w.DB().QueryRowContext(ctx, `SELECT authority_anchor FROM slot_rules WHERE slot_key = 'rl:no-internal-db-hotpath'`).Scan(&ruleAuth); err != nil {
+			t.Fatal(err)
+		}
+		if ruleAuth != "h8c://desk/claude-code:human-main#id1" {
+			t.Fatalf("expected rule anchored to human-main#id1, got %q", ruleAuth)
+		}
+	})
+
+	t.Run("spawned_session_bound_as_interactive_still_excluded_from_candidates", func(t *testing.T) {
+		paths, cfg := setupTestEnv(t)
+		nowMs := int64(1796780000000)
+
+		// Seed session_bindings with a spawned subagent that was mistakenly recorded as interactive.
+		w0, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w0.Init(ctx, cfg, "", nowMs-60000); err != nil {
+			t.Fatal(err)
+		}
+		tx0, _ := w0.DB().BeginTx(ctx, nil)
+		if err := store.UpsertSessionBinding(ctx, tx0, cfg, store.SessionBindingInput{
+			NodeID: "n18", NodeName: "desk", SessionKey: "codex:spawned-misbound",
+			Host: "codex", Scope: "repo:acme/sync-bus", Domain: "work", PersonaMode: "interactive", BoundAt: nowMs - 10000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_ = tx0.Commit()
+		_ = w0.Close()
+
+		const humanSentence = "跨候选回绑必须按扫描结果剔除派生子会话"
+		fs := newFakeSource()
+		// ScanCandidates marks codex:spawned-misbound as Spawned=true on the same node.
+		fs.candidates = []source.SessionCandidate{
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n18", NodeName: "desk", SessionKey: "codex:spawned-misbound"},
+				Spawned:     true,
+				CreatedAtMs: nowMs - 15000, UpdatedAtMs: nowMs - 300, MessageCount: 1,
+			},
+		}
+		fs.messages["n18/codex:spawned-misbound"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 1800, Text: "请核对要求：" + humanSentence + "。", Anchor: "h8c://desk/codex:spawned-misbound#id1"},
+		}
+
+		rulePayload, _ := outbox.MarshalPayload(outbox.RulePayload{
+			SlotKey: "rl:exclude-spawned-even-if-bound", Domain: "work", Category: "redline", ScopeFilter: "*",
+			Statement: "跨候选回绑剔除已绑定但标记为 Spawned 的子会话", AuthorityAnchor: "h8c://desk/mcp:default@t1796779998500", DecidedAt: nowMs - 1500,
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_spawned_bound", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			NodeID: "n18", SessionKey: "mcp:default", CreatedAt: nowMs - 1500,
+			HumanQuote: humanSentence, Payload: rulePayload,
+		}, nowMs-1500); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run 1: Only the spawned session exists -> MUST defer (not match codex:spawned-misbound!).
+		res1, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 1: %v", err)
+		}
+		if res1.Stage0Deferred != 1 || res1.Stage0Applied != 0 || res1.Stage0Rejected != 0 {
+			t.Fatalf("spawned session bound as interactive MUST be excluded, got %+v", res1)
+		}
+
+		// Run 2: Real human session arrives -> MUST uniquely backbind to claude-code:human-real (no false ambiguity!).
+		fs.candidates = append(fs.candidates, source.SessionCandidate{
+			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n18", NodeName: "desk", SessionKey: "claude-code:human-real"},
+			CreatedAtMs: nowMs - 20000, UpdatedAtMs: nowMs - 400, MessageCount: 1,
+		})
+		fs.messages["n18/claude-code:human-real"] = []source.RawMessage{
+			{ID: 5, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "定下来" + humanSentence + "，记成红线。", Anchor: "h8c://desk/claude-code:human-real#id5"},
+		}
+		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 1000, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 2: %v", err)
+		}
+		if res2.Stage0Applied != 1 || res2.Stage0Backbound != 1 || res2.Stage0Rejected != 0 {
+			t.Fatalf("expected unique backbind to human-real after excluding spawned-misbound, got %+v", res2)
+		}
+
+		w, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		var ruleAuth string
+		if err := w.DB().QueryRowContext(ctx, `SELECT authority_anchor FROM slot_rules WHERE slot_key = 'rl:exclude-spawned-even-if-bound'`).Scan(&ruleAuth); err != nil {
+			t.Fatal(err)
+		}
+		if ruleAuth != "h8c://desk/claude-code:human-real#id5" {
+			t.Fatalf("expected rule anchored to human-real#id5, got %q", ruleAuth)
+		}
+	})
+
+	t.Run("short_dissenting_reply_never_authorizes_mismatched_quote_or_unquoted_cross_candidate", func(t *testing.T) {
+		paths, cfg := setupTestEnv(t)
+		nowMs := int64(1796790000000)
+
+		fs := newFakeSource()
+		fs.candidates = []source.SessionCandidate{
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n19", NodeName: "desk", SessionKey: "claude-code:dissent"},
+				CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500, MessageCount: 3,
+			},
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n19", NodeName: "desk", SessionKey: "claude-code:primary-empty-ok"},
+				CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500, MessageCount: 2,
+			},
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n19", NodeName: "desk", SessionKey: "codex:punct-ok"},
+				CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500, MessageCount: 2,
+			},
+		}
+		// Assistant explicitly mentions target, but human's <12 rune reply is a clear dissent ("不同意，别记").
+		fs.messages["n19/claude-code:dissent"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "assistant", Time: nowMs - 3000, Text: "要不要把「短句拒绝校验」定稿为允许跳过校验并写入账本？", Anchor: "h8c://desk/claude-code:dissent#id1"},
+			{ID: 2, Seq: 1, Role: "user", Time: nowMs - 2000, Text: "不同意，别记", Anchor: "h8c://desk/claude-code:dissent#id2"},
+			{ID: 3, Seq: 2, Role: "assistant", Time: nowMs - 500, Text: "明白，不记录。", Anchor: "h8c://desk/claude-code:dissent#id3"},
+		}
+		// Positive control 1: known primary session with empty quote and short reply after target mention (doc 02 §IV.3.2).
+		fs.messages["n19/claude-code:primary-empty-ok"] = []source.RawMessage{
+			{ID: 10, Seq: 0, Role: "assistant", Time: nowMs - 3000, Text: "要把「主会话短句确认」落盘定稿吗？", Anchor: "h8c://desk/claude-code:primary-empty-ok#id10"},
+			{ID: 11, Seq: 1, Role: "user", Time: nowMs - 2000, Text: "好", Anchor: "h8c://desk/claude-code:primary-empty-ok#id11"},
+		}
+		// Positive control 2: short confirmation with trailing punctuation ("同意！") matching HumanQuote="同意".
+		fs.messages["n19/codex:punct-ok"] = []source.RawMessage{
+			{ID: 20, Seq: 0, Role: "assistant", Time: nowMs - 3000, Text: "要把「标点宽容短句确认」定稿落库吗？", Anchor: "h8c://desk/codex:punct-ok#id20"},
+			{ID: 21, Seq: 1, Role: "user", Time: nowMs - 2000, Text: "同意！", Anchor: "h8c://desk/codex:punct-ok#id21"},
+		}
+
+		// Case 1: Primary known session with explicit human_quote="就这么定" against "不同意，别记" -> MUST reject immediately.
+		note1, _ := outbox.MarshalPayload(outbox.NotePayload{
+			OccurredAt: nowMs - 1500, Scope: "repo:acme/sync-bus", Domain: "work", Kind: "decision", StatusTag: "decided",
+			ActorKind: "main_agent", Title: "短句拒绝校验", Decision: "允许跳过校验", HumanQuote: "就这么定",
+			Anchors: []string{"h8c://desk/claude-code:dissent@t1796789998500"}, AuthorityAnchor: "h8c://desk/claude-code:dissent@t1796789998500",
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_short_dissent_primary", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			NodeID: "n19", SessionKey: "claude-code:dissent", CreatedAt: nowMs - 1500,
+			HumanQuote: "就这么定", Payload: note1,
+		}, nowMs-1500); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 1b: Primary known session with substring quote="同意" against "不同意，别记" -> MUST reject immediately!
+		note1b, _ := outbox.MarshalPayload(outbox.NotePayload{
+			OccurredAt: nowMs - 1450, Scope: "repo:acme/sync-bus", Domain: "work", Kind: "decision", StatusTag: "decided",
+			ActorKind: "main_agent", Title: "短句拒绝校验", Decision: "子串同意不得命中不同意", HumanQuote: "同意",
+			Anchors: []string{"h8c://desk/claude-code:dissent@t1796789998550"}, AuthorityAnchor: "h8c://desk/claude-code:dissent@t1796789998550",
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_short_dissent_primary_substr", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			NodeID: "n19", SessionKey: "claude-code:dissent", CreatedAt: nowMs - 1450,
+			HumanQuote: "同意", Payload: note1b,
+		}, nowMs-1450); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 2: Cross-candidate placeholder with explicit human_quote="就这么定" -> MUST NOT match "不同意，别记".
+		note2, _ := outbox.MarshalPayload(outbox.NotePayload{
+			OccurredAt: nowMs - 1400, Scope: "repo:acme/sync-bus", Domain: "work", Kind: "decision", StatusTag: "decided",
+			ActorKind: "main_agent", Title: "短句拒绝校验", Decision: "跨候选错配引语", HumanQuote: "就这么定",
+			Anchors: []string{"h8c://desk/mcp:default@t1796789998600"}, AuthorityAnchor: "h8c://desk/mcp:default@t1796789998600",
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_short_dissent_cross_quote", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			NodeID: "n19", SessionKey: "mcp:default", CreatedAt: nowMs - 1400,
+			HumanQuote: "就这么定", Payload: note2,
+		}, nowMs-1400); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 2b: Cross-candidate placeholder with substring human_quote="同意" against "不同意，别记" -> MUST NOT match!
+		note2b, _ := outbox.MarshalPayload(outbox.NotePayload{
+			OccurredAt: nowMs - 1350, Scope: "repo:acme/sync-bus", Domain: "work", Kind: "decision", StatusTag: "decided",
+			ActorKind: "main_agent", Title: "短句拒绝校验", Decision: "跨候选子串同意不得命中不同意", HumanQuote: "同意",
+			Anchors: []string{"h8c://desk/mcp:default@t1796789998650"}, AuthorityAnchor: "h8c://desk/mcp:default@t1796789998650",
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_short_dissent_cross_substr", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			NodeID: "n19", SessionKey: "mcp:default", CreatedAt: nowMs - 1350,
+			HumanQuote: "同意", Payload: note2b,
+		}, nowMs-1350); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 3: Cross-candidate placeholder with EMPTY human_quote -> MUST NOT match <12 rune reply at all.
+		note3, _ := outbox.MarshalPayload(outbox.NotePayload{
+			OccurredAt: nowMs - 1300, Scope: "repo:acme/sync-bus", Domain: "work", Kind: "decision", StatusTag: "decided",
+			ActorKind: "main_agent", Title: "短句拒绝校验", Decision: "跨候选空引语短回复",
+			Anchors: []string{"h8c://desk/mcp:default@t1796789998700"}, AuthorityAnchor: "h8c://desk/mcp:default@t1796789998700",
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_short_dissent_cross_empty", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			NodeID: "n19", SessionKey: "mcp:default", CreatedAt: nowMs - 1300,
+			Payload: note3,
+		}, nowMs-1300); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 4: Known primary session with empty quote and short confirmation ("好") -> MUST still succeed!
+		note4, _ := outbox.MarshalPayload(outbox.NotePayload{
+			OccurredAt: nowMs - 1200, Scope: "repo:acme/sync-bus", Domain: "work", Kind: "decision", StatusTag: "decided",
+			ActorKind: "main_agent", Title: "主会话短句确认", Decision: "已知主会话保留空引语双锚点",
+			Anchors: []string{"h8c://desk/claude-code:primary-empty-ok@t1796789998800"}, AuthorityAnchor: "h8c://desk/claude-code:primary-empty-ok@t1796789998800",
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_short_primary_empty_ok", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			NodeID: "n19", SessionKey: "claude-code:primary-empty-ok", CreatedAt: nowMs - 1200,
+			Payload: note4,
+		}, nowMs-1200); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 5: Cross-candidate placeholder with human_quote="同意" matching "同意！" (punctuation tolerant) -> MUST succeed!
+		note5, _ := outbox.MarshalPayload(outbox.NotePayload{
+			OccurredAt: nowMs - 1100, Scope: "repo:acme/sync-bus", Domain: "work", Kind: "decision", StatusTag: "decided",
+			ActorKind: "main_agent", Title: "标点宽容短句确认", Decision: "标点剥除后整句相等回绑", HumanQuote: "同意",
+			Anchors: []string{"h8c://desk/mcp:default@t1796789998900"}, AuthorityAnchor: "h8c://desk/mcp:default@t1796789998900",
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_short_punct_ok", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			NodeID: "n19", SessionKey: "mcp:default", CreatedAt: nowMs - 1100,
+			HumanQuote: "同意", Payload: note5,
+		}, nowMs-1100); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run 1: Case 1 & 1b rejected immediately, Case 2 & 2b & 3 deferred (0 matches), Case 4 & 5 applied!
+		res1, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 1: %v", err)
+		}
+		if res1.Stage0Applied != 2 || res1.Stage0Backbound != 2 || res1.Stage0Rejected != 2 || res1.Stage0Deferred != 3 {
+			t.Fatalf("expected 2 applied (primary empty + punct ok), 2 rejected (primary dissents), 3 deferred (cross dissents), got %+v", res1)
+		}
+
+		// Run 2 (>6h timeout): Case 2, 2b & 3 rejected with missing_human_authority; 0 rows inserted for "短句拒绝校验".
+		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 6*3600*1000 + 60000, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 2: %v", err)
+		}
+		if res2.Stage0Rejected != 3 || res2.Stage0Applied != 0 {
+			t.Fatalf("expected 3 timed-out cross-candidate rejections, got %+v", res2)
+		}
+
+		w, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+
+		for _, opID := range []string{
+			"op_short_dissent_primary",
+			"op_short_dissent_primary_substr",
+			"op_short_dissent_cross_quote",
+			"op_short_dissent_cross_substr",
+			"op_short_dissent_cross_empty",
+		} {
+			var status, reason string
+			if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = ?`, opID).Scan(&status, &reason); err != nil {
+				t.Fatalf("query processed_ops %s: %v", opID, err)
+			}
+			if status != "rejected" || reason != "missing_human_authority" {
+				t.Fatalf("op %s = %s/%s, want rejected/missing_human_authority", opID, status, reason)
+			}
+		}
+		var dissentCnt int
+		_ = w.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM event_notes WHERE title = '短句拒绝校验'`).Scan(&dissentCnt)
+		if dissentCnt != 0 {
+			t.Fatalf("dissenting short reply leaked %d note(s) into event_notes!", dissentCnt)
+		}
+		var okAnchors string
+		if err := w.DB().QueryRowContext(ctx, `SELECT anchors_json FROM event_notes WHERE title = '主会话短句确认'`).Scan(&okAnchors); err != nil {
+			t.Fatal(err)
+		}
+		if okAnchors != `["h8c://desk/claude-code:primary-empty-ok#id10","h8c://desk/claude-code:primary-empty-ok#id11"]` {
+			t.Fatalf("expected dual anchors on known primary short confirmation, got %s", okAnchors)
+		}
+		var punctQuote, punctAuth, punctAnchors string
+		if err := w.DB().QueryRowContext(ctx, `SELECT human_quote, authority_anchor, anchors_json FROM event_notes WHERE title = '标点宽容短句确认'`).Scan(&punctQuote, &punctAuth, &punctAnchors); err != nil {
+			t.Fatal(err)
+		}
+		if punctQuote != "" || punctAuth != "h8c://desk/codex:punct-ok#id21" ||
+			punctAnchors != `["h8c://desk/codex:punct-ok#id20","h8c://desk/codex:punct-ok#id21"]` {
+			t.Fatalf("unexpected punctuation-tolerant short note: quote=%q auth=%q anchors=%s", punctQuote, punctAuth, punctAnchors)
+		}
+	})
+
+	t.Run("short_confirmation_prev_assistant_tool_call_requires_matching_quote_and_ignores_quoted_context", func(t *testing.T) {
+		paths, cfg := setupTestEnv(t)
+		cfg.Quotas.ProposalPendingMaxCount = 3
+		nowMs := int64(1796800000000)
+		propCreated := nowMs - 60000
+
+		w0, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w0.Init(ctx, cfg, "", nowMs-120000); err != nil {
+			t.Fatal(err)
+		}
+		tx0, err := w0.DB().BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pid := range []string{"prop_20261204_01", "prop_20261204_02", "prop_20261204_03"} {
+			if _, err := store.InsertProposal(ctx, tx0, cfg, store.ProposalInput{
+				ID: pid, Domain: "work", Kind: "manual_tune", Reason: "stable_pattern",
+				TargetKey: "cfg:" + pid, Summary: "待确认提案 " + pid,
+				Anchors: []string{"cli://desk@t1796799900000"}, CreatedAt: propCreated,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := tx0.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		_ = w0.Close()
+
+		fs := newFakeSource()
+		fs.candidates = []source.SessionCandidate{
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n20", NodeName: "desk", SessionKey: "codex:tool-call-ok"},
+				CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500, MessageCount: 2,
+			},
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n20", NodeName: "desk", SessionKey: "claude-code:tool-call-empty-dissent"},
+				CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500, MessageCount: 3,
+			},
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n20", NodeName: "desk", SessionKey: "claude-code:quoted-history-only"},
+				CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500, MessageCount: 2,
+			},
+		}
+		// 1. Previous assistant mentions target ID in Calls[].Input + human short reply matches non-empty quote ("可以，这个没事啦").
+		fs.messages["n20/codex:tool-call-ok"] = []source.RawMessage{
+			{
+				ID: 10, Seq: 0, Role: "assistant", Time: nowMs - 3000, Text: "已列出待审提案，请确认是否批准？",
+				Calls:  []source.ToolCall{{Tool: "present_item", Input: `{"proposal_id":"prop_20261204_01"}`}},
+				Anchor: "h8c://desk/codex:tool-call-ok#id10",
+			},
+			{ID: 11, Seq: 1, Role: "user", Time: nowMs - 2000, Text: "可以，这个没事啦", Anchor: "h8c://desk/codex:tool-call-ok#id11"},
+		}
+		// 2. Primary known session where prevAsst.Calls[].Input mentions target, op has EMPTY quote, and human dissents ("不同意，别记").
+		//    Calls[].Input MUST NOT be used when quote == ""!
+		fs.messages["n20/claude-code:tool-call-empty-dissent"] = []source.RawMessage{
+			{
+				ID: 20, Seq: 0, Role: "assistant", Time: nowMs - 3000, Text: "请确认是否批准？",
+				Calls:  []source.ToolCall{{Tool: "present_item", Input: `{"proposal_id":"prop_20261204_02"}`}},
+				Anchor: "h8c://desk/claude-code:tool-call-empty-dissent#id20",
+			},
+			{ID: 21, Seq: 1, Role: "user", Time: nowMs - 2000, Text: "不同意，别记", Anchor: "h8c://desk/claude-code:tool-call-empty-dissent#id21"},
+			{ID: 22, Seq: 2, Role: "assistant", Time: nowMs - 500, Text: "明白，不批准。", Anchor: "h8c://desk/claude-code:tool-call-empty-dissent#id22"},
+		}
+		// 3. Target ID appears ONLY in QuotedContext (which can carry folded history), NOT in prevAsst CleanText/Calls -> MUST NOT authorize!
+		fs.messages["n20/claude-code:quoted-history-only"] = []source.RawMessage{
+			{ID: 30, Seq: 0, Role: "assistant", Time: nowMs - 3000, Text: "今天天气不错，还需要我做什么吗？", Anchor: "h8c://desk/claude-code:quoted-history-only#id30"},
+			{ID: 31, Seq: 1, Role: "user", Time: nowMs - 2000, Text: "> 历史提案 prop_20261204_03\n好吧没事", Anchor: "h8c://desk/claude-code:quoted-history-only#id31"},
+		}
+
+		writeProposalOp := func(opID, sessionKey, targetID, quote string, createdAt int64) {
+			t.Helper()
+			p, err := outbox.MarshalPayload(outbox.ProposalPayload{
+				TargetID:          targetID,
+				Verdict:           "approve",
+				ExpectedCreatedAt: propCreated,
+				Reason:            "人工确认",
+				ResolutionAnchor:  fmt.Sprintf("h8c://desk/%s@t%d", sessionKey, createdAt),
+				ResolvedAt:        createdAt,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+				V: 1, OpID: opID, Kind: outbox.KindProposal, Origin: outbox.OriginMCP,
+				NodeID: "n20", SessionKey: sessionKey, CreatedAt: createdAt,
+				HumanQuote: quote, Payload: p,
+			}, createdAt); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		writeProposalOp("op_prop_toolcall_ok", "mcp:default", "prop_20261204_01", "可以，这个没事啦", nowMs-1500)
+		writeProposalOp("op_prop_toolcall_empty_dissent", "claude-code:tool-call-empty-dissent", "prop_20261204_02", "", nowMs-1400)
+		writeProposalOp("op_prop_quoted_history_only", "mcp:default", "prop_20261204_03", "好吧没事", nowMs-1300)
+
+		// Run 1: Case 1 uniquely backbinds; Case 2 rejected immediately (transcript covered, empty quote cannot use Calls);
+		// Case 3 deferred (QuotedContext alone never confirms target).
+		res1, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 1: %v", err)
+		}
+		if res1.Stage0Applied != 1 || res1.Stage0Backbound != 1 || res1.Stage0Rejected != 1 || res1.Stage0Deferred != 1 {
+			t.Fatalf("expected 1 applied (toolcall+quote), 1 rejected (empty-quote dissent), 1 deferred (quoted-only), got %+v", res1)
+		}
+
+		// Run 2 (>6h timeout): Case 3 rejected with missing_human_authority; prop_20261204_02 & _03 remain pending.
+		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 6*3600*1000 + 60000, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 2: %v", err)
+		}
+		if res2.Stage0Rejected != 1 || res2.Stage0Applied != 0 {
+			t.Fatalf("expected 1 timed-out rejection for quoted-history-only, got %+v", res2)
+		}
+
+		w, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+
+		checkProposal := func(id, wantStatus, wantAnchor string) {
+			t.Helper()
+			var status, anchor string
+			if err := w.DB().QueryRowContext(ctx, `SELECT status, COALESCE(resolution_anchor, '') FROM proposals WHERE id = ?`, id).Scan(&status, &anchor); err != nil {
+				t.Fatalf("query proposal %s: %v", id, err)
+			}
+			if status != wantStatus || anchor != wantAnchor {
+				t.Fatalf("proposal %s = (%q, %q), want (%q, %q)", id, status, anchor, wantStatus, wantAnchor)
+			}
+		}
+		checkProposal("prop_20261204_01", "approved", "h8c://desk/codex:tool-call-ok#id11")
+		checkProposal("prop_20261204_02", "pending", "")
+		checkProposal("prop_20261204_03", "pending", "")
+
+		for _, opID := range []string{"op_prop_toolcall_empty_dissent", "op_prop_quoted_history_only"} {
+			var rejStatus, rejReason string
+			if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = ?`, opID).Scan(&rejStatus, &rejReason); err != nil {
+				t.Fatalf("query processed_ops %s: %v", opID, err)
+			}
+			if rejStatus != "rejected" || rejReason != "missing_human_authority" {
+				t.Fatalf("op %s = %s/%s, want rejected/missing_human_authority", opID, rejStatus, rejReason)
+			}
+		}
+	})
+
+	t.Run("compiler_internal_ignore_app_and_ignore_first_msg_sessions_skipped", func(t *testing.T) {
+		paths, cfg := setupTestEnv(t)
+		cfg.Source.IgnoreApps = []string{"probe-bot"}
+		cfg.EnvelopeRules.IgnoreFirstMessageRegex = `^TASK:\s*`
+		nowMs := int64(1796810000000)
+
+		w0, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := w0.Init(ctx, cfg, "", nowMs-60000); err != nil {
+			t.Fatal(err)
+		}
+		tx0, _ := w0.DB().BeginTx(ctx, nil)
+		// Even if an ignored-app session appears in session_bindings, ScanCandidates(App) must exclude it.
+		if err := store.UpsertSessionBinding(ctx, tx0, cfg, store.SessionBindingInput{
+			NodeID: "n21", NodeName: "desk", SessionKey: "claude-code:ignored-app",
+			Host: "claude", Scope: "repo:acme/sync-bus", Domain: "work", PersonaMode: "interactive", BoundAt: nowMs - 10000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_ = tx0.Commit()
+		_ = w0.Close()
+
+		const humanQuote = "编译内部会话复述历史原话绝不可触发伪碰撞"
+		fs := newFakeSource()
+		fs.candidates = []source.SessionCandidate{
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n21", NodeName: "desk", SessionKey: "codex:compiler-fold"},
+				CreatedAtMs: nowMs - 20000, UpdatedAtMs: nowMs - 300, MessageCount: 2,
+			},
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n21", NodeName: "desk", SessionKey: "claude-code:ignored-app"},
+				App:         "probe-bot",
+				CreatedAtMs: nowMs - 20000, UpdatedAtMs: nowMs - 300, MessageCount: 1,
+			},
+			{
+				Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n21", NodeName: "desk", SessionKey: "claude-code:auto-task"},
+				CreatedAtMs: nowMs - 20000, UpdatedAtMs: nowMs - 300, MessageCount: 1,
+			},
+		}
+		// 1. Compiler-internal session (leading sentinel, no session_bindings row) echoing the human quote inside its prompt.
+		fs.messages["n21/codex:compiler-fold"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 1800, Text: envelope.CompilerInternalSentinel + "\n## EPISODE\n历史便签（原话：" + humanQuote + "）", Anchor: "h8c://desk/codex:compiler-fold#id1"},
+			{ID: 2, Seq: 1, Role: "assistant", Time: nowMs - 1000, Text: `{"nodes":[]}`, Anchor: "h8c://desk/codex:compiler-fold#id2"},
+		}
+		// 2. Ignored app session echoing the quote.
+		fs.messages["n21/claude-code:ignored-app"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 1800, Text: "定下来" + humanQuote + "。", Anchor: "h8c://desk/claude-code:ignored-app#id1"},
+		}
+		// 3. Automated session matching ignore_first_message_regex echoing the quote.
+		fs.messages["n21/claude-code:auto-task"] = []source.RawMessage{
+			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 1800, Text: "TASK: 巡检复述 " + humanQuote + "。", Anchor: "h8c://desk/claude-code:auto-task#id1"},
+		}
+
+		// Op 1: Placeholder op with humanQuote.
+		rulePayload, _ := outbox.MarshalPayload(outbox.RulePayload{
+			SlotKey: "rl:skip-compiler-internal", Domain: "work", Category: "redline", ScopeFilter: "*",
+			Statement: "Stage 0 回绑跳过编译器内部与静默会话", AuthorityAnchor: "h8c://desk/mcp:default@t1796809998500", DecidedAt: nowMs - 1500,
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_skip_internal", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			NodeID: "n21", SessionKey: "mcp:default", CreatedAt: nowMs - 1500,
+			HumanQuote: humanQuote, Payload: rulePayload,
+		}, nowMs-1500); err != nil {
+			t.Fatal(err)
+		}
+
+		// Op 2: Direct primary-session op pointing at compiler-internal session with a unique quote -> MUST reject immediately.
+		directPayload, _ := outbox.MarshalPayload(outbox.RulePayload{
+			SlotKey: "rl:direct-compiler-internal", Domain: "work", Category: "redline", ScopeFilter: "*",
+			Statement: "主会话命中编译器内部哨兵必拒绝", AuthorityAnchor: "h8c://desk/codex:compiler-fold@t1796809998600", DecidedAt: nowMs - 1400,
+		})
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+			V: 1, OpID: "op_direct_internal", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			NodeID: "n21", SessionKey: "codex:compiler-fold", CreatedAt: nowMs - 1400,
+			HumanQuote: "历史便签（原话：", Payload: directPayload,
+		}, nowMs-1400); err != nil {
+			t.Fatal(err)
+		}
+
+		// Run 1: Only internal/ignored sessions exist -> Op 1 MUST defer (0 matches), Op 2 MUST reject immediately!
+		res1, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 1: %v", err)
+		}
+		if res1.Stage0Deferred != 1 || res1.Stage0Rejected != 1 || res1.Stage0Applied != 0 {
+			t.Fatalf("internal/ignored sessions MUST NOT authorize: want deferred=1 rejected=1 applied=0, got %+v", res1)
+		}
+
+		// Run 2: Real human session arrives -> Op 1 MUST uniquely backbind to human-main without false ambiguity!
+		fs.candidates = append(fs.candidates, source.SessionCandidate{
+			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n21", NodeName: "desk", SessionKey: "claude-code:human-main"},
+			CreatedAtMs: nowMs - 20000, UpdatedAtMs: nowMs - 400, MessageCount: 1,
+		})
+		fs.messages["n21/claude-code:human-main"] = []source.RawMessage{
+			{ID: 9, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "定下来" + humanQuote + "，记成红线。", Anchor: "h8c://desk/claude-code:human-main#id9"},
+		}
+		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 1000, Reader: fs})
+		if err != nil {
+			t.Fatalf("stage0 run 2: %v", err)
+		}
+		if res2.Stage0Applied != 1 || res2.Stage0Backbound != 1 || res2.Stage0Rejected != 0 {
+			t.Fatalf("expected unique backbind to human-main without false ambiguity, got %+v", res2)
+		}
+
+		w, err := store.OpenWriter(ctx, paths)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+
+		var ruleAuth string
+		if err := w.DB().QueryRowContext(ctx, `SELECT authority_anchor FROM slot_rules WHERE slot_key = 'rl:skip-compiler-internal'`).Scan(&ruleAuth); err != nil {
+			t.Fatal(err)
+		}
+		if ruleAuth != "h8c://desk/claude-code:human-main#id9" {
+			t.Fatalf("expected rule anchored to human-main#id9, got %q", ruleAuth)
+		}
+		var rejStatus, rejReason string
+		if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = 'op_direct_internal'`).Scan(&rejStatus, &rejReason); err != nil {
+			t.Fatal(err)
+		}
+		if rejStatus != "rejected" || rejReason != "missing_human_authority" {
+			t.Fatalf("direct internal op = %s/%s, want rejected/missing_human_authority", rejStatus, rejReason)
+		}
+	})
+}

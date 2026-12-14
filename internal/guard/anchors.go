@@ -29,7 +29,19 @@ var (
 	reLegacyOrJSONL  = regexp.MustCompile(`^(legacy|jsonl)://[^#\s]+#L[1-9][0-9]*$`)
 	reNoteCitation   = regexp.MustCompile(`note://[^\s\[\],，。；）)]*`)
 	reNoteDateInLine = regexp.MustCompile(`note://n_([0-9]{8})_[a-z0-9]+`)
+	reSessionKey     = regexp.MustCompile(`^[^/:\s\[\],@#]+:[^/@#\s\[\],]+$`)
 )
+
+// ValidateSessionKey validates a session key in <agent>:<id> format without
+// whitespace or URI delimiter characters (/, @, #, [, ], ,). Placeholder keys
+// such as "mcp:default" are syntactically valid pending back-binding.
+func ValidateSessionKey(sessionKey string) error {
+	trimmed := strings.TrimSpace(sessionKey)
+	if !reSessionKey.MatchString(trimmed) {
+		return fmt.Errorf("invalid session_key %q (expected <agent>:<id> without whitespace or URI delimiters)", sessionKey)
+	}
+	return nil
+}
 
 // ClassifyAnchor validates an anchor URI against all protocol RE2 regexes from doc 01 §II.
 // It strictly rejects #id0, legacy @g<gen>, malformed schemes, and whitespace.

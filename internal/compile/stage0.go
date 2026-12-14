@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
@@ -19,8 +20,12 @@ import (
 )
 
 const (
-	mcpBackbindTimeoutMs   = 6 * 3600 * 1000 // 6 hours from Hub inbox received_at (doc 02 §IV.3)
-	mcpTurnSkewToleranceMs = 2 * 60 * 1000   // 2 minutes write-skew tolerance
+	mcpBackbindTimeoutMs      = 6 * 3600 * 1000      // 6 hours from Hub inbox received_at (doc 02 §IV.3)
+	mcpTurnSkewToleranceMs    = 2 * 60 * 1000        // 2 minutes write-skew tolerance
+	mcpCandidateLookbackMs    = 6 * 3600 * 1000      // 6 hours candidate scan window
+	mcpCandidateHumanMaxAgeMs = 2 * 3600 * 1000      // 2 hours max age of human turn in cross-candidate search
+	mcpBindingLookbackMs      = 7 * 24 * 3600 * 1000 // 7 days session_bindings candidate lookback
+	mcpBindingQueryLimit      = 64
 )
 
 type stage0Stats struct {
@@ -121,13 +126,72 @@ func runStage0(
 	var inboxToRemove []string
 	var localMCPToPersist []outbox.InboxItem
 
-	// Cache loaded transcripts within a single Stage 0 pass to avoid redundant socket reads.
+	// Cache loaded transcripts and candidate scans within a single Stage 0 pass to avoid redundant socket reads.
 	type sessionLoadResult struct {
-		batch   source.MessageBatch
-		cleaned []envelope.CleanedMessage
-		err     error
+		batch     source.MessageBatch
+		cleaned   []envelope.CleanedMessage
+		skipQuiet bool
+		err       error
 	}
 	sessionCache := make(map[string]sessionLoadResult)
+	loadSession := func(nodeID, nodeName, sessionKey, locator string) sessionLoadResult {
+		cacheKey := nodeID + "\x00" + nodeName + "\x00" + sessionKey + "\x00" + locator
+		if cached, ok := sessionCache[cacheKey]; ok {
+			return cached
+		}
+		if reader == nil || sessionKey == "" {
+			return sessionLoadResult{err: source.ErrSessionUnavailable}
+		}
+		batch, lerr := reader.LoadMessages(ctx, source.SessionRef{
+			SourceID:   reader.SourceID(),
+			NodeID:     nodeID,
+			NodeName:   nodeName,
+			SessionKey: sessionKey,
+			Locator:    locator,
+		}, 0, 0)
+		var loaded sessionLoadResult
+		if lerr == nil {
+			app := ""
+			if batch.Session != nil {
+				app = batch.Session.App
+			}
+			envRes := envelope.ProcessSession(batch.Messages, cfg, envelope.SessionOptions{
+				SessionApp: app,
+			})
+			loaded = sessionLoadResult{
+				batch:     batch,
+				cleaned:   envRes.Messages,
+				skipQuiet: envRes.SkipQuiet,
+			}
+		} else {
+			loaded = sessionLoadResult{batch: batch, err: lerr}
+		}
+		sessionCache[cacheKey] = loaded
+		return loaded
+	}
+
+	var (
+		scanLoaded     bool
+		scanFailed     bool
+		scannedSince   int64
+		scanCandidates []source.SessionCandidate
+	)
+	getScannedCandidates := func(sinceMs int64) []source.SessionCandidate {
+		if reader == nil || scanFailed {
+			return nil
+		}
+		if !scanLoaded || sinceMs < scannedSince {
+			cands, serr := reader.ScanCandidates(ctx, sinceMs)
+			if serr != nil {
+				scanFailed = true
+				return nil
+			}
+			scanLoaded = true
+			scannedSince = sinceMs
+			scanCandidates = cands
+		}
+		return scanCandidates
+	}
 
 	for _, it := range items {
 		op := it.Op
@@ -151,10 +215,17 @@ func runStage0(
 		// Handle MCP deferred authority back-binding ops (rule | note | retract | proposal).
 		if isDeferredMCPKind(op) {
 			nodeID, nodeName, sessionKey := extractSessionFromMCPOp(op)
-			if isSessionTombstonedTx(ctx, tx, nodeID, nodeName, sessionKey) {
+			isPlaceholder := sessionKey == "" || sessionKey == "mcp:default"
+
+			if !isPlaceholder && isSessionTombstonedTx(ctx, tx, nodeID, nodeName, sessionKey) {
 				if err := store.RecordProcessedOp(ctx, tx, op.OpID, op.Kind, "rejected", "missing_human_authority", nowMs); err != nil {
 					return st, err
 				}
+				appendCompileLog(paths, nowMs, "mcp_op_rejected", map[string]any{
+					"op_id":  op.OpID,
+					"kind":   op.Kind,
+					"reason": "missing_human_authority",
+				})
 				if inInbox[op.OpID] {
 					inboxToRemove = append(inboxToRemove, op.OpID)
 				}
@@ -162,32 +233,71 @@ func runStage0(
 				st.StateDirty = true
 				continue
 			}
-			cacheKey := nodeID + "\x00" + nodeName + "\x00" + sessionKey
 
-			var loaded sessionLoadResult
-			if cached, ok := sessionCache[cacheKey]; ok {
-				loaded = cached
-			} else if reader == nil || sessionKey == "" {
-				loaded = sessionLoadResult{err: source.ErrSessionUnavailable}
-			} else {
-				batch, lerr := reader.LoadMessages(ctx, source.SessionRef{
-					SourceID:   reader.SourceID(),
-					NodeID:     nodeID,
-					NodeName:   nodeName,
-					SessionKey: sessionKey,
-				}, 0, 0)
-				if lerr == nil {
-					loaded = sessionLoadResult{
-						batch:   batch,
-						cleaned: envelope.CleanMessages(batch.Messages, cfg.EnvelopeRules, cfg.ScopeExtractRegexes),
-					}
+			var decision backbindDecision
+			var rewrittenOp outbox.Op
+			if !isPlaceholder {
+				loaded := loadSession(nodeID, nodeName, sessionKey, "")
+				if loaded.err == nil && loaded.skipQuiet {
+					decision = backbindRejectMissingAuthority
 				} else {
-					loaded = sessionLoadResult{batch: batch, err: lerr}
+					decision, rewrittenOp = tryBackbindMCPOpWindow(op, it.ReceivedAt, nowMs, cfg, loaded.batch, loaded.cleaned, loaded.err, 0, sessionKey, false)
 				}
-				sessionCache[cacheKey] = loaded
 			}
 
-			decision, rewrittenOp := tryBackbindMCPOp(op, it.ReceivedAt, nowMs, cfg, loaded.batch, loaded.cleaned, loaded.err)
+			// Cross-candidate search runs ONLY for placeholders ("mcp:default" / "") OR when a
+			// non-placeholder primary session has definitively failed authority verification
+			// (backbindRejectMissingAuthority). A primary backbindDefer (transcript not synced yet
+			// and within 6h) must keep waiting for its own transcript instead of searching other sessions.
+			if isPlaceholder || decision == backbindRejectMissingAuthority {
+				primaryDecision := decision
+				cands, cerr := collectMCPSessionCandidates(ctx, tx, cfg, getScannedCandidates, nodeID, nodeName, sessionKey, isPlaceholder, op.CreatedAt)
+				if cerr != nil {
+					return st, cerr
+				}
+
+				minHumanTimeMs := op.CreatedAt - mcpCandidateHumanMaxAgeMs
+				type candMatch struct {
+					sessionKey string
+					rewritten  outbox.Op
+				}
+				var matches []candMatch
+				for _, cand := range cands {
+					loaded := loadSession(cand.NodeID, cand.NodeName, cand.SessionKey, cand.Locator)
+					if loaded.err == nil && loaded.skipQuiet {
+						continue
+					}
+					cDec, cRewritten := tryBackbindMCPOpWindow(op, it.ReceivedAt, nowMs, cfg, loaded.batch, loaded.cleaned, loaded.err, minHumanTimeMs, cand.SessionKey, true)
+					if cDec == backbindReady {
+						matches = append(matches, candMatch{
+							sessionKey: cand.SessionKey,
+							rewritten:  cRewritten,
+						})
+						if len(matches) > 1 {
+							break
+						}
+					}
+				}
+
+				switch {
+				case len(matches) == 1:
+					decision = backbindReady
+					rewrittenOp = matches[0].rewritten
+				case len(matches) > 1:
+					decision = backbindRejectAmbiguousAuthority
+				default:
+					if isPlaceholder {
+						if nowMs-it.ReceivedAt > mcpBackbindTimeoutMs {
+							decision = backbindRejectMissingAuthority
+						} else {
+							decision = backbindDefer
+						}
+					} else {
+						decision = primaryDecision
+					}
+				}
+			}
+
 			switch decision {
 			case backbindDefer:
 				st.Deferred++
@@ -196,14 +306,18 @@ func runStage0(
 				}
 				continue
 
-			case backbindRejectMissingAuthority:
-				if err := store.RecordProcessedOp(ctx, tx, op.OpID, op.Kind, "rejected", "missing_human_authority", nowMs); err != nil {
+			case backbindRejectMissingAuthority, backbindRejectAmbiguousAuthority:
+				reason := "missing_human_authority"
+				if decision == backbindRejectAmbiguousAuthority {
+					reason = "ambiguous_session_authority"
+				}
+				if err := store.RecordProcessedOp(ctx, tx, op.OpID, op.Kind, "rejected", reason, nowMs); err != nil {
 					return st, err
 				}
 				appendCompileLog(paths, nowMs, "mcp_op_rejected", map[string]any{
 					"op_id":  op.OpID,
 					"kind":   op.Kind,
-					"reason": "missing_human_authority",
+					"reason": reason,
 				})
 				if inInbox[op.OpID] {
 					inboxToRemove = append(inboxToRemove, op.OpID)
@@ -317,7 +431,214 @@ const (
 	backbindDefer backbindDecision = iota
 	backbindReady
 	backbindRejectMissingAuthority
+	backbindRejectAmbiguousAuthority
 )
+
+type mcpSessionCandidate struct {
+	NodeID     string
+	NodeName   string
+	SessionKey string
+	Locator    string
+}
+
+func collectMCPSessionCandidates(
+	ctx context.Context,
+	tx *sql.Tx,
+	cfg *config.Config,
+	getScannedCandidates func(sinceMs int64) []source.SessionCandidate,
+	nodeID string,
+	nodeName string,
+	primarySessionKey string,
+	isPlaceholder bool,
+	opCreatedAt int64,
+) ([]mcpSessionCandidate, error) {
+	if nodeID == "" && nodeName == "" {
+		return nil, nil
+	}
+
+	excludedSessions := make(map[string]bool)
+	var cands []mcpSessionCandidate
+	idxByKey := make(map[string]int)
+
+	addOrMerge := func(c mcpSessionCandidate) {
+		c.NodeID = strings.TrimSpace(c.NodeID)
+		c.NodeName = strings.TrimSpace(c.NodeName)
+		c.SessionKey = strings.TrimSpace(c.SessionKey)
+		c.Locator = strings.TrimSpace(c.Locator)
+		if c.SessionKey == "" || c.SessionKey == "mcp:default" {
+			return
+		}
+		if excludedSessions[c.SessionKey] {
+			return
+		}
+		if !isPlaceholder && c.SessionKey == primarySessionKey {
+			return
+		}
+		if c.NodeID == "" {
+			c.NodeID = nodeID
+		}
+		if c.NodeName == "" {
+			c.NodeName = nodeName
+		}
+		if idx, exists := idxByKey[c.SessionKey]; exists {
+			if cands[idx].NodeID == "" {
+				cands[idx].NodeID = c.NodeID
+			}
+			if cands[idx].NodeName == "" {
+				cands[idx].NodeName = c.NodeName
+			}
+			if cands[idx].Locator == "" {
+				cands[idx].Locator = c.Locator
+			}
+			return
+		}
+		idxByKey[c.SessionKey] = len(cands)
+		cands = append(cands, c)
+	}
+
+	// (a) Query session_bindings for this node: record all persona_mode IN ('off', 'worker')
+	// sessions first so neither privacy-off sessions nor subagent workers can be matched from
+	// session_bindings or ScanCandidates.
+	var (
+		exclRows *sql.Rows
+		bindRows *sql.Rows
+		err      error
+	)
+	if nodeID != "" {
+		exclRows, err = tx.QueryContext(ctx, `SELECT session_key FROM session_bindings WHERE node_id = ? AND persona_mode IN ('off', 'worker')`, nodeID)
+	} else {
+		exclRows, err = tx.QueryContext(ctx, `SELECT session_key FROM session_bindings WHERE node_name = ? AND persona_mode IN ('off', 'worker')`, nodeName)
+	}
+	if err != nil {
+		return nil, err
+	}
+	for exclRows.Next() {
+		var sk string
+		if err := exclRows.Scan(&sk); err != nil {
+			exclRows.Close()
+			return nil, err
+		}
+		if sk = strings.TrimSpace(sk); sk != "" {
+			excludedSessions[sk] = true
+		}
+	}
+	if err := exclRows.Err(); err != nil {
+		exclRows.Close()
+		return nil, err
+	}
+	exclRows.Close()
+
+	if nodeID != "" {
+		bindRows, err = tx.QueryContext(ctx, `
+SELECT node_id, node_name, session_key, persona_mode, bound_at
+FROM session_bindings
+WHERE node_id = ?
+ORDER BY bound_at DESC
+LIMIT ?;`, nodeID, mcpBindingQueryLimit)
+	} else {
+		bindRows, err = tx.QueryContext(ctx, `
+SELECT node_id, node_name, session_key, persona_mode, bound_at
+FROM session_bindings
+WHERE node_name = ?
+ORDER BY bound_at DESC
+LIMIT ?;`, nodeName, mcpBindingQueryLimit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	minBindAt := opCreatedAt - mcpBindingLookbackMs
+	for bindRows.Next() {
+		var bNodeID, bNodeName, sk, mode string
+		var boundAt int64
+		if err := bindRows.Scan(&bNodeID, &bNodeName, &sk, &mode, &boundAt); err != nil {
+			bindRows.Close()
+			return nil, err
+		}
+		normMode := strings.ToLower(strings.TrimSpace(mode))
+		if normMode == "off" || normMode == "worker" {
+			if sk = strings.TrimSpace(sk); sk != "" {
+				excludedSessions[sk] = true
+			}
+			continue
+		}
+		if boundAt >= minBindAt {
+			addOrMerge(mcpSessionCandidate{
+				NodeID:     bNodeID,
+				NodeName:   bNodeName,
+				SessionKey: sk,
+			})
+		}
+	}
+	if err := bindRows.Err(); err != nil {
+		bindRows.Close()
+		return nil, err
+	}
+	bindRows.Close()
+
+	// (b) Include recent same-node non-spawned candidates from source.Reader.ScanCandidates.
+	// Check node identity before Spawned so any same-node spawned subagent is recorded into
+	// excludedSessions even if it was already added from session_bindings in step (a).
+	opSince := max(int64(0), opCreatedAt-mcpCandidateLookbackMs)
+	maxCreatedAt := opCreatedAt + mcpTurnSkewToleranceMs
+	for _, sc := range getScannedCandidates(opSince) {
+		if nodeID != "" && sc.Ref.NodeID != "" {
+			if sc.Ref.NodeID != nodeID {
+				continue
+			}
+		} else {
+			if nodeName == "" || sc.Ref.NodeName != nodeName {
+				continue
+			}
+		}
+		if sc.Spawned || isIgnoredApp(cfg, sc.App) {
+			if sk := strings.TrimSpace(sc.Ref.SessionKey); sk != "" {
+				excludedSessions[sk] = true
+			}
+			continue
+		}
+		if opSince > 0 && sc.UpdatedAtMs < opSince {
+			continue
+		}
+		if sc.CreatedAtMs > 0 && sc.CreatedAtMs > maxCreatedAt {
+			continue
+		}
+		addOrMerge(mcpSessionCandidate{
+			NodeID:     sc.Ref.NodeID,
+			NodeName:   sc.Ref.NodeName,
+			SessionKey: sc.Ref.SessionKey,
+			Locator:    sc.Ref.Locator,
+		})
+	}
+
+	// Exclude any off/worker/spawned or tombstoned (explicitly forgotten) sessions.
+	filtered := make([]mcpSessionCandidate, 0, len(cands))
+	for _, c := range cands {
+		if excludedSessions[c.SessionKey] {
+			continue
+		}
+		if isSessionTombstonedTx(ctx, tx, c.NodeID, c.NodeName, c.SessionKey, nodeName) {
+			continue
+		}
+		filtered = append(filtered, c)
+	}
+	return filtered, nil
+}
+
+func parseH8CAnchorNodeAndSession(anchor string) (nodeName, sessionKey string) {
+	if !strings.HasPrefix(anchor, "h8c://") {
+		return "", ""
+	}
+	rest := strings.TrimPrefix(anchor, "h8c://")
+	nodePart, afterNode, ok := strings.Cut(rest, "/")
+	if !ok {
+		return "", ""
+	}
+	nodeName = nodePart
+	if idx := strings.IndexAny(afterNode, "@#"); idx > 0 {
+		sessionKey = afterNode[:idx]
+	}
+	return nodeName, sessionKey
+}
 
 func extractSessionFromMCPOp(op outbox.Op) (nodeID, nodeName, sessionKey string) {
 	nodeID = strings.TrimSpace(op.NodeID)
@@ -351,16 +672,12 @@ func extractSessionFromMCPOp(op outbox.Op) (nodeID, nodeName, sessionKey string)
 		}
 	}
 
-	if strings.HasPrefix(anchor, "h8c://") {
-		rest := strings.TrimPrefix(anchor, "h8c://")
-		if nodePart, afterNode, ok := strings.Cut(rest, "/"); ok {
-			nodeName = nodePart
-			if idx := strings.IndexAny(afterNode, "@#"); idx > 0 {
-				if sessionKey == "" {
-					sessionKey = afterNode[:idx]
-				}
-			}
-		}
+	parsedNode, parsedKey := parseH8CAnchorNodeAndSession(anchor)
+	if parsedNode != "" {
+		nodeName = parsedNode
+	}
+	if sessionKey == "" && parsedKey != "" {
+		sessionKey = parsedKey
 	}
 	return nodeID, nodeName, sessionKey
 }
@@ -373,6 +690,21 @@ func tryBackbindMCPOp(
 	batch source.MessageBatch,
 	cleaned []envelope.CleanedMessage,
 	loadErr error,
+) (backbindDecision, outbox.Op) {
+	return tryBackbindMCPOpWindow(op, receivedAtMs, nowMs, cfg, batch, cleaned, loadErr, 0, "", false)
+}
+
+func tryBackbindMCPOpWindow(
+	op outbox.Op,
+	receivedAtMs int64,
+	nowMs int64,
+	cfg *config.Config,
+	batch source.MessageBatch,
+	cleaned []envelope.CleanedMessage,
+	loadErr error,
+	minHumanTimeMs int64,
+	matchedSessionKey string,
+	crossCandidate bool,
 ) (backbindDecision, outbox.Op) {
 	timedOut := nowMs-receivedAtMs > mcpBackbindTimeoutMs
 
@@ -446,6 +778,9 @@ func tryBackbindMCPOp(
 			continue
 		}
 		foundAnyHuman = true
+		if minHumanTimeMs > 0 && cm.Raw.Time > 0 && cm.Raw.Time < minHumanTimeMs {
+			continue
+		}
 		cleanText := strings.TrimSpace(cm.CleanText)
 		if cleanText == "" {
 			continue
@@ -466,16 +801,33 @@ func tryBackbindMCPOp(
 		if cleanRunes >= 12 {
 			// For >= 12 runes, rule|retract|proposal|note(decided) strictly require non-empty
 			// human_quote matching normalized clean_human_text (doc 02 §IV.3).
+			// In cross-candidate search, non-decided notes also require an explicit quote match
+			// so unquoted notes can never attach to an unrelated active session.
 			if quote != "" {
 				normText := guard.NormalizeQuote(cleanText)
 				normQuote := guard.NormalizeQuote(quote)
 				authorized = normQuote != "" && strings.Contains(normText, normQuote)
-			} else if isNonDecidedNote {
+			} else if isNonDecidedNote && !crossCandidate {
 				authorized = true
 			}
 		} else {
-			// Ultra-short (< 12 runes): require preceding assistant message explicitly mentioning target (or non-decided note).
-			if isNonDecidedNote || (prevAsst != nil && textMentionsAnyTarget(prevAsst.CleanText, targets)) {
+			// Ultra-short (< 12 runes):
+			// - If an explicit human_quote is present, require punctuation-stripped whole-reply
+			//   equality so a dissenting turn (e.g. "不同意，别记") can never match a substring quote
+			//   like "同意", while still tolerating trailing punctuation ("同意！" == "同意").
+			// - In cross-candidate search, empty-quote short confirmations are disallowed (both a
+			//   matching non-empty human_quote and preceding assistant target mention are required).
+			// - On an explicitly known primary session with empty quote, preserve doc 02 §IV.3.2.
+			baseTargetConfirmed := (isNonDecidedNote && !crossCandidate) || (prevAsst != nil && textMentionsAnyTarget(prevAsst.CleanText, targets))
+			if quote != "" {
+				shortText := normalizeShortReply(cleanText)
+				shortQuote := normalizeShortReply(quote)
+				targetConfirmed := baseTargetConfirmed || (prevAsst != nil && assistantCallsMentionAnyTarget(prevAsst.Raw.Calls, targets))
+				if shortQuote != "" && shortText == shortQuote && targetConfirmed {
+					authorized = true
+					matchedShort = true
+				}
+			} else if !crossCandidate && baseTargetConfirmed {
 				authorized = true
 				matchedShort = true
 			}
@@ -490,7 +842,7 @@ func tryBackbindMCPOp(
 
 	if matchedHumanIdx >= 0 {
 		hMsg := cleaned[matchedHumanIdx]
-		rewritten, err := rewriteMCPOpAnchors(op, hMsg, matchedPrevAsst, matchedShort)
+		rewritten, err := rewriteMCPOpAnchors(op, hMsg, matchedPrevAsst, matchedShort, matchedSessionKey)
 		if err != nil {
 			return backbindRejectMissingAuthority, op
 		}
@@ -508,11 +860,17 @@ func tryBackbindMCPOp(
 	return backbindDefer, op
 }
 
-func rewriteMCPOpAnchors(op outbox.Op, hMsg envelope.CleanedMessage, prevAsst *envelope.CleanedMessage, shortConfirm bool) (outbox.Op, error) {
+func rewriteMCPOpAnchors(op outbox.Op, hMsg envelope.CleanedMessage, prevAsst *envelope.CleanedMessage, shortConfirm bool, matchedSessionKey string) (outbox.Op, error) {
 	if hMsg.Raw.Anchor == "" {
 		return op, fmt.Errorf("human message missing anchor")
 	}
 	out := op
+	if matchedSessionKey == "" {
+		_, matchedSessionKey = parseH8CAnchorNodeAndSession(hMsg.Raw.Anchor)
+	}
+	if matchedSessionKey != "" {
+		out.SessionKey = matchedSessionKey
+	}
 	if shortConfirm {
 		out.HumanQuote = ""
 	}
@@ -602,6 +960,44 @@ func rewriteMCPOpAnchors(op outbox.Op, hMsg envelope.CleanedMessage, prevAsst *e
 	return out, nil
 }
 
+func normalizeShortReply(s string) string {
+	norm := guard.NormalizeQuote(s)
+	var b strings.Builder
+	b.Grow(len(norm))
+	for _, r := range norm {
+		if unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func isIgnoredApp(cfg *config.Config, app string) bool {
+	if cfg == nil {
+		return false
+	}
+	appLower := strings.ToLower(strings.TrimSpace(app))
+	if appLower == "" {
+		return false
+	}
+	for _, ig := range cfg.Source.IgnoreApps {
+		if strings.ToLower(strings.TrimSpace(ig)) == appLower {
+			return true
+		}
+	}
+	return false
+}
+
+func assistantCallsMentionAnyTarget(calls []source.ToolCall, targets []string) bool {
+	for _, tc := range calls {
+		if textMentionsAnyTarget(tc.Input, targets) {
+			return true
+		}
+	}
+	return false
+}
+
 func textMentionsAnyTarget(text string, targets []string) bool {
 	normText := guard.NormalizeQuote(text)
 	if normText == "" {
@@ -628,8 +1024,8 @@ func appendNonEmpty(dst []string, vals ...string) []string {
 	return dst
 }
 
-func isSessionTombstonedTx(ctx context.Context, tx *sql.Tx, nodeID, nodeName, sessionKey string) bool {
-	for _, p := range store.SessionAnchorPrefixes(nodeID, nodeName, sessionKey) {
+func isSessionTombstonedTx(ctx context.Context, tx *sql.Tx, nodeID, nodeName, sessionKey string, extraNodeNames ...string) bool {
+	for _, p := range store.SessionAnchorPrefixes(nodeID, nodeName, sessionKey, extraNodeNames...) {
 		var one int
 		if err := tx.QueryRowContext(ctx, `SELECT 1 FROM tombstones WHERE source_anchor = ?`, p).Scan(&one); err == nil {
 			return true

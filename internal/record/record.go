@@ -96,8 +96,9 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 	case outbox.OriginCLI:
 		anchor = fmt.Sprintf("cli://%s@t%d", nodeAnchor, req.NowMs)
 	case outbox.OriginMCP:
-		if strings.TrimSpace(req.SessionKey) == "" || !strings.Contains(req.SessionKey, ":") {
-			return Result{}, fmt.Errorf("mcp record requires valid session_key (<agent>:<id>)")
+		req.SessionKey = strings.TrimSpace(req.SessionKey)
+		if err := guard.ValidateSessionKey(req.SessionKey); err != nil {
+			return Result{}, fmt.Errorf("mcp record requires valid session_key: %w", err)
 		}
 		anchor = fmt.Sprintf("h8c://%s/%s@t%d", nodeAnchor, req.SessionKey, req.NowMs)
 		allowPendingMCP = true

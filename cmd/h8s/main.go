@@ -956,6 +956,11 @@ func runMCP(ctx context.Context, paths config.Paths, args []string, stdin io.Rea
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if *sessionKey != "" {
+		if err := guard.ValidateSessionKey(*sessionKey); err != nil {
+			return fmt.Errorf("invalid --session-key: %w", err)
+		}
+	}
 	cfg, err := loadConfigOrDefault(paths)
 	if err != nil {
 		return err
@@ -966,7 +971,7 @@ func runMCP(ctx context.Context, paths config.Paths, args []string, stdin io.Rea
 	srv := mcp.NewServer(paths, cfg, reader, mcp.Options{
 		Scope:      *scopeFlag,
 		Domain:     *domainFlag,
-		SessionKey: *sessionKey,
+		SessionKey: strings.TrimSpace(*sessionKey),
 		Cwd:        *cwdFlag,
 	})
 	return srv.Serve(ctx, stdin, stdout)

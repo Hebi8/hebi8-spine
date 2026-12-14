@@ -28,6 +28,9 @@ type Options struct {
 	SessionKey       string
 	Cwd              string
 	DisableSpawnSync bool
+	Getenv           func(string) string
+	ParentCwdFn      func() string
+	NowFn            func() time.Time
 }
 
 // ToolDefinition models an MCP tools/list entry.
@@ -48,7 +51,7 @@ func ToolDefinitions() []ToolDefinition {
 		{
 			Name:        "h8s_record",
 			Description: "Explicitly record rule, note, handoff, retract (note ID or slot:<key>), or proposal verdict (approve|reject with expected_created_at).",
-			InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["rule","note","handoff","retract","proposal"]},"scope":{"type":"string"},"domain":{"type":"string"},"slot_key":{"type":"string"},"category":{"type":"string","enum":["redline","intentional","lexicon","preference"]},"scope_filter":{"type":"string"},"statement":{"type":"string"},"premise":{"type":"string"},"kind":{"type":"string"},"status_tag":{"type":"string"},"title":{"type":"string"},"decision":{"type":"string"},"tech_why":{"type":"string"},"human_quote":{"type":"string"},"supersedes_id":{"type":"string"},"work_key":{"type":"string"},"summary":{"type":"string"},"next_step":{"type":"string"},"status":{"type":"string","enum":["open","done"]},"target_id":{"type":"string"},"verdict":{"type":"string","enum":["approve","reject"]},"expected_created_at":{"type":"integer"},"reason":{"type":"string"}}}`),
+			InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["rule","note","handoff","retract","proposal"]},"session_key":{"type":"string"},"scope":{"type":"string"},"domain":{"type":"string"},"slot_key":{"type":"string"},"category":{"type":"string","enum":["redline","intentional","lexicon","preference"]},"scope_filter":{"type":"string"},"statement":{"type":"string"},"premise":{"type":"string"},"kind":{"type":"string"},"status_tag":{"type":"string"},"title":{"type":"string"},"decision":{"type":"string"},"tech_why":{"type":"string"},"human_quote":{"type":"string"},"supersedes_id":{"type":"string"},"work_key":{"type":"string"},"summary":{"type":"string"},"next_step":{"type":"string"},"status":{"type":"string","enum":["open","done"]},"target_id":{"type":"string"},"verdict":{"type":"string","enum":["approve","reject"]},"expected_created_at":{"type":"integer"},"reason":{"type":"string"}}}`),
 		},
 	}
 }
@@ -74,29 +77,74 @@ type rpcError struct {
 
 // Server serves JSON-RPC 2.0 MCP over stdio, auto-supporting both Content-Length and JSONL framing.
 type Server struct {
-	paths  config.Paths
-	cfg    *config.Config
-	reader *spine.Reader
-	opts   Options
-	node   config.NodeIdentity
-	scope  string
+	paths       config.Paths
+	cfg         *config.Config
+	reader      *spine.Reader
+	opts        Options
+	node        config.NodeIdentity
+	cwd         string
+	scope       string
+	getenv      func(string) string
+	parentCwdFn func() string
+	nowFn       func() time.Time
 }
 
 // NewServer constructs a local stdio MCP server.
 func NewServer(paths config.Paths, cfg *config.Config, reader *spine.Reader, opts Options) *Server {
-	cwd := opts.Cwd
+	getenv := opts.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	parentCwdFn := opts.ParentCwdFn
+	if parentCwdFn == nil {
+		parentCwdFn = defaultParentCwd
+	}
+	nowFn := opts.NowFn
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	home, _ := os.UserHomeDir()
+	userCfgDir, _ := os.UserConfigDir()
+	node := config.ResolveNodeIdentityWithEnv(cfg, getenv, home, userCfgDir)
+
+	cwd := strings.TrimSpace(opts.Cwd)
+	if cwd == "" {
+		cwd = strings.TrimSpace(getenv("CLAUDE_PROJECT_DIR"))
+	}
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
-	scopeInfo := spine.ResolveScope(cfg, cwd, opts.Scope, os.Getenv("H8S_SCOPE"), "")
-	node := config.ResolveNodeIdentity(cfg)
+	cwd = cleanDir(cwd)
+
+	explicitScope := strings.TrimSpace(opts.Scope)
+	envScope := strings.TrimSpace(getenv("H8S_SCOPE"))
+	scopeInfo := spine.ResolveScopeWithEnv(cfg, cwd, explicitScope, envScope, "", getenv)
+	scope := scopeInfo.Scope
+
+	if strings.TrimSpace(opts.Cwd) == "" && explicitScope == "" && envScope == "" && scope == "workspace:general" {
+		if ppidCwd := cleanDir(parentCwdFn()); ppidCwd != "" {
+			ppidScope := spine.ResolveScopeWithEnv(cfg, ppidCwd, "", "", "", getenv).Scope
+			if ppidScope != "workspace:general" {
+				cwd = ppidCwd
+				scope = ppidScope
+			} else if hasActiveWorkspaceCwd(paths, node.NodeID, ppidCwd, nowFn().UnixMilli()) {
+				cwd = ppidCwd
+			}
+		}
+	}
+
 	return &Server{
-		paths:  paths,
-		cfg:    cfg,
-		reader: reader,
-		opts:   opts,
-		node:   node,
-		scope:  scopeInfo.Scope,
+		paths:       paths,
+		cfg:         cfg,
+		reader:      reader,
+		opts:        opts,
+		node:        node,
+		cwd:         cwd,
+		scope:       scope,
+		getenv:      getenv,
+		parentCwdFn: parentCwdFn,
+		nowFn:       nowFn,
 	}
 }
 
@@ -287,14 +335,19 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 				return map[string]string{"error": "invalid h8s_recall arguments: " + err.Error()}, true
 			}
 		}
+		nowMs := s.nowFn().UnixMilli()
+		wsScope := s.scope
+		if strings.TrimSpace(p.Scope) == "" {
+			wsScope = s.resolveEffectiveWorkspaceScope(nowMs)
+		}
 		res, err := s.reader.Recall(ctx, spine.RecallRequest{
 			Query:             p.Query,
-			WorkspaceScope:    s.scope,
+			WorkspaceScope:    wsScope,
 			Scope:             p.Scope,
 			Domain:            p.Domain,
 			IncludeRetracted:  p.IncludeRetracted,
 			IncludeSuperseded: p.IncludeSuperseded,
-			NowMs:             time.Now().UnixMilli(),
+			NowMs:             nowMs,
 		})
 		if err != nil {
 			return map[string]string{"error": err.Error()}, true
@@ -302,32 +355,38 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		return res, false
 
 	case "h8s_record":
-		var req record.Request
+		var callArgs struct {
+			record.Request
+			SessionKey string `json:"session_key"`
+		}
 		if len(args) > 0 && string(args) != "null" {
-			if err := json.Unmarshal(args, &req); err != nil {
+			if err := json.Unmarshal(args, &callArgs); err != nil {
 				return map[string]string{"error": "invalid h8s_record arguments: " + err.Error()}, true
 			}
+		}
+		nowMs := s.nowFn().UnixMilli()
+		req := callArgs.Request
+		sessionKey, defaultScope, err := s.resolveRecordSessionAndScope(callArgs.SessionKey, req.Scope, nowMs)
+		if err != nil {
+			return map[string]string{"error": err.Error()}, true
 		}
 		req.Origin = outbox.OriginMCP
 		req.NodeID = s.node.NodeID
 		req.NodeName = s.node.NodeName
-		req.SessionKey = s.opts.SessionKey
-		if req.SessionKey == "" {
-			req.SessionKey = "mcp:default"
-		}
-		if req.Scope == "" {
-			req.Scope = s.scope
+		req.SessionKey = sessionKey
+		if strings.TrimSpace(req.Scope) == "" {
+			req.Scope = defaultScope
 		}
 		if req.Domain == "" && s.opts.Domain != "" {
 			req.Domain = s.opts.Domain
 		}
-		req.NowMs = time.Now().UnixMilli()
+		req.NowMs = nowMs
 
 		res, err := record.Execute(ctx, s.paths, s.cfg, s.reader, req)
 		if err != nil {
 			return map[string]string{"error": err.Error()}, true
 		}
-		if !s.opts.DisableSpawnSync && syncer.ShouldSpawnBackgroundSync(s.paths, s.cfg, os.Getenv("H8S_SYNC_URL"), true, req.NowMs) {
+		if !s.opts.DisableSpawnSync && syncer.ShouldSpawnBackgroundSync(s.paths, s.cfg, s.getenv("H8S_SYNC_URL"), true, req.NowMs) {
 			_ = syncer.SpawnBackgroundSync()
 		}
 		return res, false

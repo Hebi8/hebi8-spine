@@ -87,6 +87,45 @@ func TestAnchorValidation(t *testing.T) {
 	}
 }
 
+func TestValidateSessionKey(t *testing.T) {
+	valid := []string{
+		"claude-code:9cfd2ab1",
+		"codex:3503b3",
+		"antigravity:551e70",
+		"mcp:default",
+		"claude-code:agent-sub42",
+		"  codex:trimmed-ok  ",
+		"custom:nested:id",
+	}
+	for _, k := range valid {
+		if err := ValidateSessionKey(k); err != nil {
+			t.Errorf("ValidateSessionKey(%q) unexpected error: %v", k, err)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"   ",
+		"nocolon",
+		":missing-agent",
+		"claude-code:",
+		"claude code:123",
+		"claude-code:123 456",
+		"claude-code:123\t456",
+		"claude-code:a/b",
+		"a/b:123",
+		"claude-code:123@r1",
+		"claude-code:123#id1",
+		"claude-code:[123]",
+		"claude-code:a,b",
+	}
+	for _, k := range invalid {
+		if err := ValidateSessionKey(k); err == nil {
+			t.Errorf("ValidateSessionKey(%q) expected error, got nil", k)
+		}
+	}
+}
+
 func TestSecretGuardWordBoundaries(t *testing.T) {
 	// Must NOT false-positive on kebab-case tokens containing "sk-"
 	safeInputs := []string{

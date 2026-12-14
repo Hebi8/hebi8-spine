@@ -636,3 +636,12 @@ func TestInitDefaultLeavesRootBlank(t *testing.T) {
 		})
 	}
 }
+
+func TestRunMCPRejectsInvalidSessionKeyFlag(t *testing.T) {
+	_, execCLI := setupIsolatedCLIEnv(t)
+	for _, bad := range []string{"nocolon", "claude-code:bad/slash", "claude-code:bad space", "   "} {
+		if _, err := execCLI("mcp", "--session-key", bad); err == nil {
+			t.Fatalf("expected `h8s mcp --session-key %q` to fail validation", bad)
+		}
+	}
+}

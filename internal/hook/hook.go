@@ -194,6 +194,24 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 			}
 			out.BindWritten = true
 		}
+
+		// Always refresh local-only recent session hints (including persona_mode="off")
+		// so h8s mcp can resolve local cwd/session hints even after outbox pruning.
+		if paths.CacheDir != "" {
+			_ = outbox.UpsertRecentSession(paths.RecentSessionsLock(), paths.RecentSessionsFile(), outbox.RecentSession{
+				NodeID:        node.NodeID,
+				NodeName:      node.NodeName,
+				SessionKey:    sessionKey,
+				Host:          opts.Host,
+				HostSessionID: hostSessionID,
+				Cwd:           cwd,
+				Scope:         scopeInfo.Scope,
+				Domain:        domain,
+				PersonaMode:   personaMode,
+				BoundAt:       nowMs,
+				UpdatedAt:     nowMs,
+			})
+		}
 	}
 
 	// Trigger detached background sync if effective transport != "none".

@@ -1,0 +1,164 @@
+package outbox
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"github.com/Hebi8/hebi8-spine/internal/lock"
+)
+
+const recentSessionsMaxEntries = 64
+
+// RecentSession is a local-only transient hint stored under $H8S_CACHE_DIR/recent_sessions.json.
+// It is never synced or exported to snapshot.db, allowing h8s mcp to resolve local cwd/session
+// hints even after outbox.jsonl has been pruned on edge nodes.
+type RecentSession struct {
+	NodeID        string `json:"node_id"`
+	NodeName      string `json:"node_name,omitempty"`
+	SessionKey    string `json:"session_key"`
+	Host          string `json:"host,omitempty"`
+	HostSessionID string `json:"host_session_id,omitempty"`
+	Cwd           string `json:"cwd,omitempty"`
+	Scope         string `json:"scope,omitempty"`
+	Domain        string `json:"domain,omitempty"`
+	PersonaMode   string `json:"persona_mode"`
+	BoundAt       int64  `json:"bound_at"`
+	UpdatedAt     int64  `json:"updated_at"`
+}
+
+// ReadRecentSessions reads local recent session hints without taking a lock.
+// Returns (nil, nil) if the file does not exist.
+func ReadRecentSessions(filePath string) ([]RecentSession, error) {
+	if strings.TrimSpace(filePath) == "" {
+		return nil, nil
+	}
+	data, err := os.ReadFile(filePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read recent sessions %s: %w", filePath, err)
+	}
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return nil, nil
+	}
+	var entries []RecentSession
+	if err := json.Unmarshal(data, &entries); err != nil {
+		return nil, fmt.Errorf("decode recent sessions %s: %w", filePath, err)
+	}
+	return entries, nil
+}
+
+// UpsertRecentSession atomically updates or inserts entry keyed by (node_id, session_key)
+// under an exclusive lock on lockPath, retaining at most 64 entries ordered by updated_at DESC.
+// Entries with persona_mode == "off" are explicitly persisted so stale interactive hints cannot
+// be selected after a session switches to off mode. No fsync is performed to keep hook latency low.
+func UpsertRecentSession(lockPath, filePath string, entry RecentSession) error {
+	entry.NodeID = strings.TrimSpace(entry.NodeID)
+	entry.NodeName = strings.TrimSpace(entry.NodeName)
+	entry.SessionKey = strings.TrimSpace(entry.SessionKey)
+	entry.Host = strings.TrimSpace(entry.Host)
+	entry.HostSessionID = strings.TrimSpace(entry.HostSessionID)
+	entry.Scope = strings.TrimSpace(entry.Scope)
+	entry.Domain = strings.TrimSpace(entry.Domain)
+	entry.PersonaMode = strings.TrimSpace(entry.PersonaMode)
+	if cwd := strings.TrimSpace(entry.Cwd); cwd != "" {
+		entry.Cwd = filepath.Clean(cwd)
+	} else {
+		entry.Cwd = ""
+	}
+	if entry.SessionKey == "" {
+		return nil
+	}
+	if entry.UpdatedAt <= 0 {
+		entry.UpdatedAt = entry.BoundAt
+	}
+	if entry.BoundAt <= 0 {
+		entry.BoundAt = entry.UpdatedAt
+	}
+
+	fl, err := lock.AcquireExclusive(lockPath)
+	if err != nil {
+		return err
+	}
+	defer fl.Close()
+
+	entries, err := ReadRecentSessions(filePath)
+	if err != nil {
+		// Recover cleanly from a corrupt transient cache file.
+		entries = nil
+	}
+
+	found := false
+	for i := range entries {
+		if entries[i].NodeID == entry.NodeID && entries[i].SessionKey == entry.SessionKey {
+			found = true
+			if entry.UpdatedAt >= entries[i].UpdatedAt {
+				if entries[i].BoundAt > 0 && entries[i].BoundAt < entry.BoundAt {
+					entry.BoundAt = entries[i].BoundAt
+				}
+				entries[i] = entry
+			}
+			break
+		}
+	}
+	if !found {
+		entries = append(entries, entry)
+	}
+
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].UpdatedAt != entries[j].UpdatedAt {
+			return entries[i].UpdatedAt > entries[j].UpdatedAt
+		}
+		if entries[i].BoundAt != entries[j].BoundAt {
+			return entries[i].BoundAt > entries[j].BoundAt
+		}
+		return entries[i].SessionKey < entries[j].SessionKey
+	})
+	if len(entries) > recentSessionsMaxEntries {
+		entries = entries[:recentSessionsMaxEntries]
+	}
+
+	dir := filepath.Dir(filePath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("mkdir recent sessions dir: %w", err)
+	}
+	data, err := json.Marshal(entries)
+	if err != nil {
+		return fmt.Errorf("marshal recent sessions: %w", err)
+	}
+	data = append(data, '\n')
+
+	tmp, err := os.CreateTemp(dir, "recent-sessions-*.json.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp recent sessions: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, filePath); err != nil {
+		return fmt.Errorf("rename recent sessions: %w", err)
+	}
+	cleanup = false
+	return nil
+}

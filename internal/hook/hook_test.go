@@ -471,3 +471,115 @@ func TestSubagentStartNeverOverwritesParentSessionBinding(t *testing.T) {
 		}
 	}
 }
+
+func TestHookRecentSessionsCacheRefreshOffOverwriteAndCap(t *testing.T) {
+	ctx := context.Background()
+	paths, cfg, repoDir := setupHookEnv(t)
+	cfg.HostSessionIDEnvs = []string{"TEST_HOST_SID"}
+	reader := spine.NewReader(paths, cfg)
+	defer reader.Close()
+
+	t1 := time.UnixMilli(1796500001000)
+	t2 := time.UnixMilli(1796500005000)
+	t3 := time.UnixMilli(1796500009000)
+
+	// 1. First interactive hook writes outbox + recent_sessions.json.
+	var out1 bytes.Buffer
+	res1, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+		Host:   hook.HostClaude,
+		Stdin:  strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"rec-01","cwd":"` + repoDir + `"}`),
+		Stdout: &out1,
+		Getenv: func(k string) string {
+			if k == "TEST_HOST_SID" {
+				return "host-conv-1"
+			}
+			return ""
+		},
+		Now:              t1,
+		DisableSpawnSync: true,
+	})
+	if err != nil || !res1.BindWritten {
+		t.Fatalf("first hook failed: res=%+v err=%v", res1, err)
+	}
+
+	// 2. Second hook on same session: outbox deduped (BindWritten=false), yet recent_sessions.json updated_at refreshes!
+	var out2 bytes.Buffer
+	res2, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+		Host:   hook.HostClaude,
+		Stdin:  strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"rec-01","cwd":"` + repoDir + `"}`),
+		Stdout: &out2,
+		Getenv: func(k string) string {
+			if k == "TEST_HOST_SID" {
+				return "host-conv-1"
+			}
+			return ""
+		},
+		Now:              t2,
+		DisableSpawnSync: true,
+	})
+	if err != nil || res2.BindWritten {
+		t.Fatalf("second hook expected BindWritten=false: res=%+v err=%v", res2, err)
+	}
+	entries, err := outbox.ReadRecentSessions(paths.RecentSessionsFile())
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 recent session, got %+v (err=%v)", entries, err)
+	}
+	if entries[0].SessionKey != "claude-code:rec-01" ||
+		entries[0].HostSessionID != "host-conv-1" ||
+		entries[0].Cwd != filepath.Clean(repoDir) ||
+		entries[0].Scope != "repo:acme/sync-bus" ||
+		entries[0].PersonaMode != "interactive" ||
+		entries[0].BoundAt != t1.UnixMilli() ||
+		entries[0].UpdatedAt != t2.UnixMilli() {
+		t.Fatalf("unexpected refreshed recent session entry: %+v", entries[0])
+	}
+
+	// 3. Late persona_mode="off" on same session MUST overwrite cached entry to "off" before early return.
+	var out3 bytes.Buffer
+	res3, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+		Host:   hook.HostClaude,
+		Stdin:  strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"rec-01","cwd":"` + repoDir + `"}`),
+		Stdout: &out3,
+		Getenv: func(k string) string {
+			if k == "H8S_MODE" {
+				return "off"
+			}
+			return ""
+		},
+		Now:              t3,
+		DisableSpawnSync: true,
+	})
+	if err != nil || out3.Len() != 0 || res3.PersonaMode != "off" {
+		t.Fatalf("off hook failed: res=%+v out=%q err=%v", res3, out3.String(), err)
+	}
+	entries, err = outbox.ReadRecentSessions(paths.RecentSessionsFile())
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 entry after off overwrite, got %+v (err=%v)", entries, err)
+	}
+	if entries[0].PersonaMode != "off" || entries[0].UpdatedAt != t3.UnixMilli() {
+		t.Fatalf("expected persona_mode='off' overwrite in recent_sessions.json, got %+v", entries[0])
+	}
+
+	// 4. Verify 64-entry retention cap ordered by updated_at DESC.
+	for i := 0; i < 70; i++ {
+		if err := outbox.UpsertRecentSession(paths.RecentSessionsLock(), paths.RecentSessionsFile(), outbox.RecentSession{
+			NodeID:      cfg.NodeID,
+			SessionKey:  fmt.Sprintf("codex:cap-%02d", i),
+			PersonaMode: "interactive",
+			BoundAt:     t3.UnixMilli() + int64(i+1)*1000,
+			UpdatedAt:   t3.UnixMilli() + int64(i+1)*1000,
+		}); err != nil {
+			t.Fatalf("upsert cap %d: %v", i, err)
+		}
+	}
+	entries, err = outbox.ReadRecentSessions(paths.RecentSessionsFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 64 {
+		t.Fatalf("expected recent_sessions.json capped at 64 entries, got %d", len(entries))
+	}
+	if entries[0].SessionKey != "codex:cap-69" || entries[63].SessionKey != "codex:cap-06" {
+		t.Fatalf("unexpected cap ordering: first=%s last=%s", entries[0].SessionKey, entries[63].SessionKey)
+	}
+}

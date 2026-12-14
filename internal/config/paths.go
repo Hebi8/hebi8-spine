@@ -85,6 +85,12 @@ func (p Paths) SourceWatermarksFile() string {
 func (p Paths) SnapshotDB() string    { return filepath.Join(p.CacheDir, "snapshot.db") }
 func (p Paths) SyncLock() string      { return filepath.Join(p.CacheDir, "sync.lock") }
 func (p Paths) SyncStateFile() string { return filepath.Join(p.CacheDir, "sync.state.json") }
+func (p Paths) RecentSessionsFile() string {
+	return filepath.Join(p.CacheDir, "recent_sessions.json")
+}
+func (p Paths) RecentSessionsLock() string {
+	return filepath.Join(p.CacheDir, "recent_sessions.lock")
+}
 
 // NodeIdentity represents the resolved node ID and display name.
 type NodeIdentity struct {
