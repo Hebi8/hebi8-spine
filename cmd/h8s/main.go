@@ -51,6 +51,10 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return nil
 	}
 
+	if args[0] == "version" {
+		return runVersion(args[1:], stdout)
+	}
+
 	paths, err := config.ResolvePaths()
 	if err != nil {
 		return err
@@ -60,6 +64,10 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	rest := args[1:]
 
 	switch cmd {
+	case "setup":
+		return runSetup(rest, stdout)
+	case "update":
+		return runUpdate(ctx, paths, rest, stdout)
 	case "init":
 		return runInit(ctx, paths, rest, stdout)
 	case "open":
@@ -107,7 +115,10 @@ Usage:
   h8s serve-sync [--listen ADDR] [--token-file PATH]
   h8s stdio-sync
   h8s mcp        [--scope S] [--domain D] [--session-key K] [--cwd DIR]
-  h8s status     [--json]`)
+  h8s status     [--json]
+  h8s setup      [claude|codex|antigravity|all] [--uninstall] [--dry-run] [--bin PATH] [--json]
+  h8s update     [--check] [--version TAG] [--force] [--codesign IDENTITY] [--json]
+  h8s version    [--json]`)
 }
 
 func loadConfigOrDefault(paths config.Paths) (*config.Config, error) {

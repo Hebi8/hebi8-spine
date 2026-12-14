@@ -187,7 +187,7 @@ func TestEndToEndHubHTTPAndEdgeSyncWithOverrideReconcileAndBackoff(t *testing.T)
 	}
 	poisonPayload, _ := outbox.MarshalPayload(outbox.RulePayload{
 		SlotKey: "pref:poison-op", Domain: "work", Category: "preference", ScopeFilter: "*",
-		Statement: "包含密钥 sk-1234567890abcdefghijklmnop 的毒操作", AuthorityAnchor: "cli://laptop@t1796410000200", DecidedAt: nowMs + 200,
+		Statement: "包含密钥 sk-" + "1234567890abcdefghijklmnop 的毒操作", AuthorityAnchor: "cli://laptop@t1796410000200", DecidedAt: nowMs + 200,
 	})
 	poisonOp := outbox.Op{
 		V: 1, OpID: "op_edge_poison", Kind: outbox.KindRule, Origin: outbox.OriginCLI,

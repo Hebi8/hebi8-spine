@@ -143,14 +143,14 @@ func TestSecretGuardWordBoundaries(t *testing.T) {
 	}
 
 	secrets := []string{
-		"key=sk-1234567890abcdefghijklmno",
+		"key=sk-" + "1234567890abcdefghijklmno",
 		"key=sk-ant-1234567890abcdefghijklmno",
 		"AIzaSyA12345678901234567890123456789012",
-		"ghp_abcdefghijklmnopqrstuvwxyz1234567890",
-		"github_pat_11ABCDEFG_0123456789abcdefghijklmno",
+		"ghp_" + "abcdefghijklmnopqrstuvwxyz1234567890",
+		"github_pat_" + "11ABCDEFG_0123456789abcdefghijklmno",
 		"xoxb-1234567890-abcdefghij",
-		"AKIAIOSFODNN7EXAMPLE",
-		"-----BEGIN RSA PRIVATE KEY-----",
+		"AKIA" + "IOSFODNN7EXAMPLE",
+		"-----BEGIN " + "RSA PRIVATE KEY-----",
 		"Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc",
 	}
 	for _, sec := range secrets {
@@ -202,7 +202,7 @@ func TestLayeredAntiStalenessGuard(t *testing.T) {
 	if err := ValidateSlotRuleAntiStaleness("preference", "pending merge 之前先等一下", ""); err == nil {
 		t.Errorf("slot_rules must reject transient status")
 	}
-	if err := ValidateSlotRuleAntiStaleness("preference", "token sk-1234567890abcdefghijklmno", ""); err == nil {
+	if err := ValidateSlotRuleAntiStaleness("preference", "token sk-"+"1234567890abcdefghijklmno", ""); err == nil {
 		t.Errorf("slot_rules must reject secrets")
 	}
 }

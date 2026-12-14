@@ -25,6 +25,9 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/schema"
 )
 
+// SchemaVersion is the storage format supported by this build.
+const SchemaVersion = schema.SchemaVersion
+
 // Writer holds the exclusive compile.lock and single-writer handle to spine.db.
 type Writer struct {
 	paths config.Paths

@@ -270,6 +270,9 @@
 | `h8s core <export\|edit>` | 交互式本地命令 | 从 `spine.db` 的 `core_files` 导出审阅或打开编辑器微改 `self.md` / `counterpart.md`（拒绝修改 `root.md`），保存时自动校验 Go 字数配额与 `core_files` 反腐化 + Secret Guard 正则并写入 `outbox.jsonl`（Edge）或事务写入 `core_files` + `core_diffs`（Hub/Local） |
 | `h8s compile [--stage0-only] [--dry-run]` | 批处理（单写者锁） | 独占 `compile.lock`，执行三段式编译（Stage 0 快速消费 `inbox/` 与本机 `outbox.jsonl` + Stage 1 遗忘脱敏、`episodes` 提取（单元间隙穿插消费 `inbox/`）与分域 `fold_trunk` + Stage 2 碰撞达阈值运行 `iterate_subject`），导出物理 10 表 `latest.db.zst` / `latest.meta.json` 并刷新 Hub 本机 `snapshot.db` |
 | `h8s sync [--quiet]` / `h8s stdio-sync` / `h8s serve-sync` | 后台总超时 `20s` | 纯粹单向 Client → Hub 同步：按 `sync.transport` 选 `local`（单机直投本地 `inbox/` 并刷新快照）、`http`（请求 `h8s serve-sync`，亦支持环境变量 `H8S_SYNC_URL` 临时覆盖目标 URL）、`ssh`（调远端 Hub `h8s stdio-sync`）或 `none`（日常绝不发起后台出站同步）；统一加非阻塞 `sync.lock` 推送未对账 `outbox.jsonl`、按 `epoch / rev` 条件拉取 10 表快照，经 `os.CreateTemp` + 完整校验原子替换 `snapshot.db`，核对 `processed_ops` 后清理 `outbox.jsonl` |
+| `h8s setup [claude\|codex\|antigravity\|all] [--uninstall] [--dry-run] [--bin PATH] [--json]` | 本地配置，0 网络 | 默认与 `all` 仅配置已检测到的客户端。单独指定时可新建配置。幂等合并原生 Hook 与 MCP 配置，首次改写已有文件时保留 `.bak`。`--dry-run` 只列出拟变更，`--uninstall` 移除接入项并保留 Codex 功能开关 |
+| `h8s update [--check] [--version TAG] [--force] [--codesign IDENTITY] [--json]` | 显式访问 GitHub Releases | `--check` 只检查发布元数据。安装前校验 SHA-256，macOS 校验或重签后替换可执行文件。默认拒绝降级，干净构建可指定目标版本，覆盖脏构建需 `--force`。长驻进程由用户自行重启 |
+| `h8s version [--json]` | 本地只读，0 网络 | 显示版本、12 位短提交号（缺失时为 `unknown`）与存储 `schema_version`，不创建目录 |
 | `h8s status` | `< 10ms` | 查看当前 `profile`、`schema_version`、`epoch / rev`、各表计数、`quarantined` 毒会话数、待决 `proposals`、最近被拒 `processed_ops` 摘要、脱敏心核告警、未对账 `outbox` 条数与上次同步/编译/自迭代时间 |
 
 ### 2. 并发锁、快照强校验、`outbox` 统一信封与终态对账协议
@@ -348,7 +351,7 @@
 
 ### 4. 各宿主客户端零侵入挂点与 Go 只读嵌入式包
 
-- **Claude Code / Codex / Google Antigravity**：仅挂载 `SessionStart`（及 `SubagentStart`、上下文压缩后单次 `PreInvocation` 补注）调用本地 `h8s hook <host>`，**不挂任何 `Stop` / `PostToolUse` 结束钩子**，零回合尾延迟。
+- **Claude Code / Codex / Google Antigravity**：`h8s setup` 为 Claude Code 和 Codex 挂载 `SessionStart` 与 `SubagentStart`，为 Antigravity 启用原生插件的 `SessionStart`，统一调用本地 `h8s hook <host>`，**不挂任何 `Stop` / `PostToolUse` 结束钩子**，零回合尾延迟。
 - **嵌入式 Go 包（严守单写者与两平面契约边界）**：仓库导出 `github.com/Hebi8/hebi8-spine/pkg/spine` 与 `pkg/opening`，供上层 Go 工作台进程内零子进程调用。
   - `pkg/spine` **仅读取 `snapshot.db` 的 10 张只读快照契约表**（`meta`、`core_files`、`slot_rules`、`open_works`、`trunk_nodes`、`event_notes`、`marks`、`threads`、`proposals`、`processed_ops`），**不耦合也不向外暴露** `core_diffs`、`session_bindings`、`episodes`、`tombstones` 四张编译器内部表；
   - 读路径严格执行三步线性一致读序（`outbox` → `Stat(dev, ino)` → `snapshot.db`）；

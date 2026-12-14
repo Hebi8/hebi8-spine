@@ -4,6 +4,36 @@ Universal Subject & Continuity Structure Layer between immutable session streams
 
 Single pure-Go (`CGO_ENABLED=0`) binary `h8s` + read-only embeddable Go packages. Zero-copy provenance anchors, bounded anti-entropy folding, mechanism-keyed intuition marks, collision-driven three-ring self-iteration (zero idle wake), `< 20ms` offline local snapshot opening, zero-port SSH `stdio-sync`, and configurable profiles (`companion`, `craft`, `custom`).
 
+## Install
+
+On Linux or macOS, install the latest release into `~/.local/bin` and verify its SHA-256 checksum.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Hebi8/hebi8-spine/master/scripts/install.sh | sh
+```
+
+Set `H8S_INSTALL_DIR` to change the destination or `H8S_VERSION` to pin a tag. For example, replace the final `sh` with `H8S_VERSION=v0.1.0 H8S_INSTALL_DIR="$HOME/bin" sh`.
+
+For a manual install, download the Linux, macOS or Windows archive for `amd64` or `arm64` from [GitHub Releases](https://github.com/Hebi8/hebi8-spine/releases), verify it against `checksums.txt`, then extract `h8s` or `h8s.exe` onto your `PATH`.
+
+```sh
+h8s version         # Show the build, commit and schema version
+h8s update --check  # Check without installing
+h8s update          # Verify the archive and replace the executable
+```
+
+To build the CLI from source with Go 1.27 or later, run
+
+```sh
+CGO_ENABLED=0 go install github.com/Hebi8/hebi8-spine/cmd/h8s@latest
+```
+
+To embed the read-only [snapshot reader](pkg/spine) and [opening renderer](pkg/opening) in a Go application, add the module and import `github.com/Hebi8/hebi8-spine/pkg/spine` and `github.com/Hebi8/hebi8-spine/pkg/opening`.
+
+```sh
+go get github.com/Hebi8/hebi8-spine@latest
+```
+
 ## Quick Start
 
 ```bash
@@ -19,6 +49,27 @@ h8s init --preset craftsman   # craft profile
 h8s init                      # companion profile, blank root.md
 h8s init --type craft         # craft profile, blank root.md
 ```
+
+## Connect Your Coding CLI
+
+After initialization, preview the hook and MCP changes, then apply them to clients with existing configuration directories or files.
+
+```sh
+h8s setup --dry-run
+h8s setup                # Same as h8s setup all
+```
+
+To configure a single client, choose one of the following commands. An explicit target can create a new client configuration.
+
+```sh
+h8s setup claude
+h8s setup codex
+h8s setup antigravity
+```
+
+Use `--bin PATH` to select a stable executable path. Setup saves a one-time `.bak` beside each existing file it changes. Restart active CLI sessions to load the integration.
+
+Run `h8s setup --uninstall` to remove the integration from detected clients. Codex feature flags stay enabled so other hooks keep working.
 
 ## Design Specification (v2 Final)
 

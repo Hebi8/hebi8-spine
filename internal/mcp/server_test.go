@@ -118,7 +118,7 @@ func TestMCPJSONRPCBothFramingsAndAll5Actions(t *testing.T) {
 		// 5. h8s_record proposal (valid expected_created_at)
 		fmt.Sprintf(`{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"h8s_record","arguments":{"action":"proposal","target_id":%q,"verdict":"approve","expected_created_at":%d}}}`, propID, propCreated),
 		// 6. h8s_record secret rejection
-		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"h8s_record","arguments":{"action":"note","title":"泄露","decision":"api key sk-1234567890abcdefghijklmnop"}}}`,
+		`{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"h8s_record","arguments":{"action":"note","title":"泄露","decision":"api key sk-` + `1234567890abcdefghijklmnop"}}}`,
 		// 7. h8s_recall immediately sees pending note and handoff via 3-step read order!
 		`{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"h8s_recall","arguments":{"query":"物理十表"}}}`,
 	}

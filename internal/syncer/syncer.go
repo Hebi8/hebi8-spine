@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -301,7 +300,7 @@ func ShouldSpawnBackgroundSync(paths config.Paths, cfg *config.Config, envSyncUR
 	return nowMs-st.LastSyncedAt > SyncStaleIntervalMs
 }
 
-// SpawnBackgroundSync detaches a background `h8s sync --quiet` process in its own session (Setsid: true).
+// SpawnBackgroundSync detaches a background `h8s sync --quiet` process.
 func SpawnBackgroundSync() error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -317,7 +316,7 @@ func SpawnBackgroundSync() error {
 	cmd.Stdin = devNull
 	cmd.Stdout = devNull
 	cmd.Stderr = devNull
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	cmd.SysProcAttr = detachedProcess()
 	if err := cmd.Start(); err != nil {
 		return err
 	}

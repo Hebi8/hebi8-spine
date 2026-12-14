@@ -520,7 +520,7 @@ func TestStage1PriorContextShortConfirmDowngradeSecretsQuarantineAndFoldIdempote
 				return llm.Response{
 					ModelID: "fake-llm",
 					RawJSON: []byte(`{
-						"notes":[{"title":"同步超时改动","decision":"把超时调到 20s，附带凭据 sk-1234567890abcdefghijklmnop","tech_why":"日志含 sk-ant-1234567890abcdefghijklmnop","human_quote":"","premise":"","pain_summary":"","kind":"decision","status_tag":"decided","domain":"life","occurred_at":1796378403000,"anchors":["h8c://desk/codex:unverified-commit#id2"],"authority_anchor":"h8c://desk/codex:unverified-commit#id2","supersedes_id":""}],
+						"notes":[{"title":"同步超时改动","decision":"把超时调到 20s，附带凭据 sk-` + `1234567890abcdefghijklmnop","tech_why":"日志含 sk-ant-1234567890abcdefghijklmnop","human_quote":"","premise":"","pain_summary":"","kind":"decision","status_tag":"decided","domain":"life","occurred_at":1796378403000,"anchors":["h8c://desk/codex:unverified-commit#id2"],"authority_anchor":"h8c://desk/codex:unverified-commit#id2","supersedes_id":""}],
 						"rule_updates":[{"slot_key":"rl:bg-forbidden","domain":"life","category":"redline","scope_filter":"*","statement":"后台试图新建红线","premise":"","authority_anchor":"h8c://desk/codex:unverified-commit#id1","decided_at":1796378402500}],
 						"marks":[]
 					}`),

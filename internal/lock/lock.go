@@ -1,70 +1,49 @@
 package lock
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
-
-	"golang.org/x/sys/unix"
 )
 
-// FileLock holds an open file descriptor with an exclusive advisory flock.
+// FileLock holds an exclusive advisory lock.
 type FileLock struct {
 	file *os.File
 }
 
-// AcquireExclusive blocks until an exclusive flock is acquired on path.
 func AcquireExclusive(path string) (*FileLock, error) {
+	return acquire(path, false)
+}
+
+// TryAcquireExclusive returns (nil, false, nil) when the lock is held.
+func TryAcquireExclusive(path string) (*FileLock, bool, error) {
+	l, err := acquire(path, true)
+	if wouldBlock(err) {
+		return nil, false, nil
+	}
+	return l, err == nil, err
+}
+
+func acquire(path string, nonblocking bool) (*FileLock, error) {
 	f, err := openLockFile(path)
 	if err != nil {
 		return nil, err
 	}
-	for {
-		err = unix.Flock(int(f.Fd()), unix.LOCK_EX)
-		if err == nil {
-			return &FileLock{file: f}, nil
-		}
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
+	if err := lockFile(f, nonblocking); err != nil {
 		_ = f.Close()
-		return nil, fmt.Errorf("flock %s: %w", path, err)
+		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
+	return &FileLock{file: f}, nil
 }
 
-// TryAcquireExclusive attempts a non-blocking exclusive flock on path.
-// It returns (nil, false, nil) if another process currently holds the lock.
-func TryAcquireExclusive(path string) (*FileLock, bool, error) {
-	f, err := openLockFile(path)
-	if err != nil {
-		return nil, false, err
-	}
-	for {
-		err = unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
-		if err == nil {
-			return &FileLock{file: f}, true, nil
-		}
-		if errors.Is(err, unix.EINTR) {
-			continue
-		}
-		_ = f.Close()
-		if errors.Is(err, unix.EWOULDBLOCK) || errors.Is(err, unix.EAGAIN) {
-			return nil, false, nil
-		}
-		return nil, false, fmt.Errorf("try flock %s: %w", path, err)
-	}
-}
-
-// Close releases the flock and closes the underlying file descriptor.
+// Close releases the lock and closes the underlying file descriptor.
 func (l *FileLock) Close() error {
 	if l == nil || l.file == nil {
 		return nil
 	}
 	f := l.file
 	l.file = nil
-	unlockErr := unix.Flock(int(f.Fd()), unix.LOCK_UN)
+	unlockErr := unlockFile(f)
 	closeErr := f.Close()
 	if unlockErr != nil {
 		return unlockErr
@@ -81,16 +60,4 @@ func openLockFile(path string) (*os.File, error) {
 		return nil, fmt.Errorf("open lock file %s: %w", path, err)
 	}
 	return f, nil
-}
-
-// FileIdentity extracts the POSIX (dev, ino) tuple from os.FileInfo.
-func FileIdentity(info os.FileInfo) (dev uint64, ino uint64, ok bool) {
-	if info == nil {
-		return 0, 0, false
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || st == nil {
-		return 0, 0, false
-	}
-	return uint64(st.Dev), uint64(st.Ino), true
 }
