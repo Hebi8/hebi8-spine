@@ -94,7 +94,7 @@ func TestDiscoveryAndFreshInstall(t *testing.T) {
 	}
 	targets := []string{"claude", "codex", "antigravity"}
 	for _, target := range targets {
-		if res := run(t, Options{Target: target, Bin: bin, Uninstall: true}); res.Changed {
+		if res := run(t, Options{Target: target, Bin: bin, Action: Remove}); res.Changed {
 			t.Fatalf("absent uninstall: %+v", res)
 		}
 		res := run(t, Options{Target: target, Bin: bin, DryRun: true})
@@ -252,7 +252,7 @@ func TestMergeBackupAndUninstall(t *testing.T) {
 			t.Fatalf("hook merge: %s", read(t, path))
 		}
 	}
-	opts.Uninstall = true
+	opts.Action = Remove
 	opts.DryRun = true
 	if !run(t, opts).Changed || read(t, toml) != updated {
 		t.Fatal("uninstall dry run")
@@ -438,5 +438,158 @@ func TestTOMLRetainedCommentNewline(t *testing.T) {
 				t.Errorf("uninstall: %q", got)
 			}
 		}
+	}
+}
+
+func TestToggleExistingPlugin(t *testing.T) {
+	home := isolated(t)
+	t.Setenv("PATH", home)
+	cfg := filepath.Join(home, ".gemini", "config")
+	plugin := filepath.Join(cfg, "plugins", name)
+	global := filepath.Join(cfg, "config.json")
+	manifest := filepath.Join(plugin, "plugin.json")
+	hooks := filepath.Join(plugin, "hooks.json")
+	script := filepath.Join(plugin, "post-checkpoint.py")
+	mcp := filepath.Join(plugin, "mcp_config.json")
+	write(t, global, `{"theme":"dark","plugins":{"hebi8-spine":{"enabled":false,"custom":42},"other":{}}}`)
+	write(t, manifest, `{"version":"custom"}`)
+	write(t, hooks, `{"custom":{"Stop":[]}}`)
+	write(t, script, "custom script")
+	write(t, filepath.Join(home, "custom.json"), "custom MCP")
+	if err := os.Symlink(filepath.Join(home, "custom.json"), mcp); err != nil {
+		t.Fatal(err)
+	}
+	stamp := time.Unix(123456, 0)
+	for _, f := range []string{manifest, hooks, script} {
+		if err := os.Chtimes(f, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkConfig := func(enabled bool) {
+		t.Helper()
+		root := readJSON(t, global)
+		plugins := root["plugins"].(object)
+		entry := plugins[name].(object)
+		if entry["enabled"] != enabled || entry["custom"] != float64(42) || root["theme"] != "dark" || plugins["other"] == nil {
+			t.Fatalf("lost plugin settings: %v", root)
+		}
+	}
+	opts := Options{Target: "antigravity", Action: Enable}
+	res := run(t, opts)
+	if files := res.Clients[0].Files; len(files) != 1 || files[0].Path != global {
+		t.Fatalf("unexpected enable: %+v", res)
+	}
+	checkConfig(true)
+	unchanged(t, opts, res.Clients[0].Files)
+	for _, f := range []string{"mcp_config.json", "hooks.json"} {
+		write(t, filepath.Join(cfg, f), `{"hebi8-spine":{},"hebi8-spine-hooks":{},"mcpServers":{"hebi8-spine":{},"other":{}},"other":true}`)
+	}
+	opts.Action = Disable
+	opts.DryRun = true
+	if !run(t, opts).Changed {
+		t.Fatal("expected disable plan")
+	}
+	checkConfig(true)
+	opts.DryRun = false
+	res = run(t, opts)
+	checkConfig(false)
+	unchanged(t, opts, res.Clients[0].Files)
+	for _, path := range []string{manifest, hooks, script} {
+		if info, err := os.Stat(path); err != nil || !info.ModTime().Equal(stamp) {
+			t.Fatalf("modified %s: %v", path, err)
+		}
+	}
+	if _, err := os.Readlink(mcp); err != nil || read(t, mcp) != "custom MCP" {
+		t.Fatalf("replaced plugin symlink: %v", err)
+	}
+	legacyMCP := readJSON(t, filepath.Join(cfg, "mcp_config.json"))
+	servers := legacyMCP["mcpServers"].(object)
+	legacyHooks := readJSON(t, filepath.Join(cfg, "hooks.json"))
+	for _, root := range []object{legacyMCP, legacyHooks} {
+		if root[name] != nil || root[name+"-hooks"] != nil || root["other"] != true {
+			t.Fatal("legacy cleanup", root)
+		}
+	}
+	if servers[name] != nil || servers["other"] == nil {
+		t.Fatal("legacy cleanup", legacyMCP, legacyHooks)
+	}
+
+	opts.Action, opts.Bin, opts.Version = Enable, filepath.Join(home, "bin", "h8s"), "v2.3.4-rc.1"
+	run(t, opts)
+	checkConfig(true)
+	if readJSON(t, manifest)["version"] != "2.3.4-rc.1" || !strings.Contains(read(t, hooks), opts.Bin) || read(t, filepath.Join(home, "custom.json")) != "custom MCP" {
+		t.Fatal("explicit rebind did not replace managed files safely")
+	}
+	opts.Action, opts.Version = Install, "devel-dirty"
+	run(t, opts)
+	checkConfig(true)
+	if readJSON(t, manifest)["version"] != "0.1.0" {
+		t.Fatal("expected development fallback")
+	}
+}
+
+func TestDisablePluginDiscovery(t *testing.T) {
+	home := isolated(t)
+	cfg := filepath.Join(home, ".gemini", "config")
+	global := filepath.Join(cfg, "config.json")
+	opts := Options{Target: "antigravity", Action: Disable}
+	if run(t, opts).Changed {
+		t.Fatal("created a missing client")
+	}
+	if _, err := os.Stat(cfg); !os.IsNotExist(err) {
+		t.Fatalf("unexpected directory: %v", err)
+	}
+	const original = `{"plugins":{"other":{}}}`
+	write(t, global, original)
+	if run(t, opts).Changed || read(t, global) != original {
+		t.Fatal("disabled uninstalled plugin")
+	}
+	write(t, global, `{"plugins":{"hebi8-spine":{"extra":"keep"}}}`)
+	run(t, opts)
+	entry := readJSON(t, global)["plugins"].(object)[name].(object)
+	if entry["enabled"] != false || entry["extra"] != "keep" {
+		t.Fatal(entry)
+	}
+	if err := os.Remove(global); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(cfg, "plugins", name, "custom"), "keep")
+	run(t, opts)
+	if readJSON(t, global)["plugins"].(object)[name].(object)["enabled"] != false {
+		t.Fatal("directory alone should permit disable")
+	}
+}
+
+func TestToggleHooksWithoutExecutable(t *testing.T) {
+	home := isolated(t)
+	t.Setenv("PATH", home)
+	bin := filepath.Join(home, "bin", "h8s")
+	toml := filepath.Join(home, ".codex", "config.toml")
+	write(t, toml, "# keep\n[mcp_servers.other]\ncommand = 'tool'\n")
+	files := []string{filepath.Join(home, ".claude", "settings.json"), filepath.Join(home, ".codex", "hooks.json")}
+	for _, f := range files {
+		write(t, f, `{"hooks":{"SessionStart":[{"hooks":[{"command":"third party"}]}]}}`)
+	}
+	opts := Options{Action: Enable, Bin: bin}
+	if !run(t, opts).Changed || run(t, opts).Changed {
+		t.Fatal("not idempotent")
+	}
+	for _, action := range []Action{Disable, Remove} {
+		run(t, opts)
+		if !run(t, Options{Action: action}).Changed || run(t, Options{Action: action}).Changed {
+			t.Fatal("expected idempotent removal")
+		}
+		for _, f := range files {
+			if raw := read(t, f); !strings.Contains(raw, "third party") || strings.Contains(raw, "h8s") || strings.Contains(raw, "SubagentStart") {
+				t.Fatal(raw)
+			}
+		}
+		raw := read(t, toml)
+		if !strings.Contains(raw, "# keep\n[mcp_servers.other]") || !strings.Contains(raw, "codex_hooks = true") || strings.Contains(raw, name) || strings.Contains(read(t, filepath.Join(home, ".claude.json")), name) {
+			t.Fatal(raw)
+		}
+	}
+	if managed(`"" hook claude`, "claude", "") || !managed("h8s hook claude", "claude", "") {
+		t.Fatal("unexpected empty binary match")
 	}
 }

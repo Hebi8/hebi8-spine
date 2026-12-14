@@ -12,9 +12,19 @@ import (
 
 const name = "hebi8-spine"
 
+type Action int
+
+const (
+	Install Action = iota
+	Enable
+	Disable
+	Remove
+)
+
 type Options struct {
-	Target, Bin       string
-	DryRun, Uninstall bool
+	Target, Bin, Version string
+	Action               Action
+	DryRun               bool
 }
 
 type Result struct {
@@ -85,12 +95,16 @@ func configDir(env, fallback string) string {
 }
 
 func Run(opts Options) (Result, error) {
+	res, err := planClients(opts)
+	if err == nil && !opts.DryRun {
+		err = res.applyClients()
+	}
+	return res, err
+}
+
+func planClients(opts Options) (Result, error) {
 	res := Result{DryRun: opts.DryRun}
 	home, err := os.UserHomeDir()
-	if err != nil {
-		return res, err
-	}
-	bin, err := resolveBin(opts.Bin)
 	if err != nil {
 		return res, err
 	}
@@ -123,23 +137,25 @@ func Run(opts Options) (Result, error) {
 			}
 		}
 		if !c.Skipped {
-			if err := c.plan(dir, mcp, bin, opts.Uninstall); err != nil {
+			if err := c.plan(dir, mcp, opts); err != nil {
 				return res, fmt.Errorf("%s: %w", target, err)
 			}
 		}
 		res.Changed = res.Changed || c.Changed
 		res.Clients = append(res.Clients, c)
 	}
-	if !opts.DryRun {
-		for _, c := range res.Clients {
-			for _, file := range c.Files {
-				if err := file.apply(); err != nil {
-					return res, err
-				}
+	return res, nil
+}
+
+func (res Result) applyClients() error {
+	for _, c := range res.Clients {
+		for _, file := range c.Files {
+			if err := file.apply(); err != nil {
+				return err
 			}
 		}
 	}
-	return res, nil
+	return nil
 }
 
 func (c *Client) edit(path string, mode os.FileMode, uninstall bool, transform func([]byte) ([]byte, error)) error {

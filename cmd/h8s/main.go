@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Hebi8/hebi8-spine/internal/buildinfo"
 	"github.com/Hebi8/hebi8-spine/internal/compile"
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/guard"
@@ -64,8 +65,10 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	rest := args[1:]
 
 	switch cmd {
-	case "setup":
-		return runSetup(rest, stdout)
+	case "setup", "enable", "disable":
+		return runSetup(cmd, rest, stdout)
+	case "uninstall":
+		return runUninstall(paths, rest, stdin, stdout, stderr)
 	case "update":
 		return runUpdate(ctx, paths, rest, stdout)
 	case "init":
@@ -117,6 +120,9 @@ Usage:
   h8s mcp        [--scope S] [--domain D] [--session-key K] [--cwd DIR]
   h8s status     [--json]
   h8s setup      [claude|codex|antigravity|all] [--uninstall] [--dry-run] [--bin PATH] [--json]
+  h8s enable     [claude|codex|antigravity|all] [--dry-run] [--bin PATH] [--json]
+  h8s disable    [claude|codex|antigravity|all] [--dry-run] [--bin PATH] [--json]
+  h8s uninstall  [--purge] [--keep-configs] [--yes] [--dry-run] [--bin PATH] [--json]
   h8s update     [--check] [--version TAG] [--force] [--codesign IDENTITY] [--json]
   h8s version    [--json]`)
 }
@@ -980,6 +986,7 @@ func runMCP(ctx context.Context, paths config.Paths, args []string, stdin io.Rea
 	defer reader.Close()
 
 	srv := mcp.NewServer(paths, cfg, reader, mcp.Options{
+		Version:    buildinfo.Read(version, commit).Version,
 		Scope:      *scopeFlag,
 		Domain:     *domainFlag,
 		SessionKey: strings.TrimSpace(*sessionKey),

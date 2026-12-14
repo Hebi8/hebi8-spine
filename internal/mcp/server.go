@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Hebi8/hebi8-spine/internal/buildinfo"
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/record"
@@ -23,6 +24,7 @@ const ProtocolVersion = "2024-11-05"
 
 // Options configures the stdio MCP server context.
 type Options struct {
+	Version          string
 	Scope            string
 	Domain           string
 	SessionKey       string
@@ -263,7 +265,7 @@ func (s *Server) handleMessage(ctx context.Context, raw []byte) (rpcResponse, bo
 				},
 				"serverInfo": map[string]any{
 					"name":    "h8s",
-					"version": "0.1.0",
+					"version": buildinfo.IntegrationVersion(s.opts.Version),
 				},
 			},
 		}, !isNotification

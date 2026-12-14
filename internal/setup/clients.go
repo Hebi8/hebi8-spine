@@ -9,13 +9,26 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/Hebi8/hebi8-spine/internal/buildinfo"
 )
 
 type object = map[string]any
 
-func (c *Client) plan(dir, mcp, bin string, uninstall bool) error {
-	switch c.Name {
-	case "claude":
+func (c *Client) plan(dir, mcp string, opts Options) error {
+	if c.Name == "antigravity" {
+		return c.plugin(dir, opts)
+	}
+	uninstall := opts.Action == Disable || opts.Action == Remove
+	var bin string
+	if !uninstall || opts.Bin != "" {
+		var err error
+		bin, err = resolveBin(opts.Bin)
+		if err != nil {
+			return err
+		}
+	}
+	if c.Name == "claude" {
 		err := c.editJSON(filepath.Join(dir, "settings.json"), uninstall, func(root object) error {
 			if uninstall {
 				removeKey(root, "mcpServers", name)
@@ -28,69 +41,103 @@ func (c *Client) plan(dir, mcp, bin string, uninstall bool) error {
 		return c.editJSON(mcp, uninstall, func(root object) error {
 			return setEntry(root, "mcpServers", object{"type": "stdio", "command": bin, "args": []string{"mcp"}}, uninstall)
 		})
-	case "codex":
-		err := c.editJSON(filepath.Join(dir, "hooks.json"), uninstall, func(root object) error {
-			return mergeHooks(root, "codex", bin, uninstall)
+	}
+	err := c.editJSON(filepath.Join(dir, "hooks.json"), uninstall, func(root object) error {
+		return mergeHooks(root, "codex", bin, uninstall)
+	})
+	if err != nil {
+		return err
+	}
+	return c.edit(filepath.Join(dir, "config.toml"), 0600, uninstall, func(src []byte) ([]byte, error) {
+		return editTOML(src, bin, uninstall), nil
+	})
+}
+
+func (c *Client) plugin(dir string, opts Options) error {
+	plugin := filepath.Join(dir, "plugins", name)
+	if opts.Action == Enable && opts.Bin == "" {
+		if _, err := os.Lstat(filepath.Join(plugin, "plugin.json")); err == nil {
+			return c.setPluginEnabled(dir, true, true)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if opts.Action == Install || opts.Action == Enable {
+		bin, err := resolveBin(opts.Bin)
+		if err != nil {
+			return err
+		}
+		return c.installPlugin(dir, plugin, bin, opts.Version)
+	}
+
+	_, err := os.Lstat(plugin)
+	installed := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if installed && opts.Action == Remove {
+		c.Changed = true
+		c.Files = append(c.Files, File{Path: plugin, Action: "remove"})
+	}
+	for _, file := range []string{"mcp_config.json", "hooks.json"} {
+		err := c.editJSON(filepath.Join(dir, file), true, func(root object) error {
+			if file == "mcp_config.json" {
+				removeKey(root, "mcpServers", name)
+			}
+			delete(root, name)
+			delete(root, name+"-hooks")
+			return nil
 		})
 		if err != nil {
 			return err
 		}
-		return c.edit(filepath.Join(dir, "config.toml"), 0600, uninstall, func(src []byte) ([]byte, error) {
-			return editTOML(src, bin, uninstall), nil
-		})
-	default:
-		return c.plugin(dir, bin, uninstall)
 	}
+	if opts.Action == Disable {
+		return c.setPluginEnabled(dir, false, installed)
+	}
+	return c.editJSON(filepath.Join(dir, "config.json"), true, func(root object) error {
+		removeKey(root, "plugins", name)
+		return nil
+	})
 }
 
-func (c *Client) plugin(dir, bin string, uninstall bool) error {
-	plugin := filepath.Join(dir, "plugins", name)
-	if uninstall {
-		if _, err := os.Lstat(plugin); err == nil {
-			c.Changed = true
-			c.Files = append(c.Files, File{Path: plugin, Action: "remove"})
-		} else if !errors.Is(err, os.ErrNotExist) {
+func (c *Client) installPlugin(dir, plugin, bin, version string) error {
+	manifest := object{
+		"$schema": "https://antigravity.google/schemas/v1/plugin.json",
+		"name":    name, "displayName": name, "version": buildinfo.IntegrationVersion(version),
+		"description": "Universal cross-shell continuity and subject structure layer (h8s hook + h8s mcp).",
+	}
+	server := object{"command": bin, "args": []string{"mcp"}}
+	hook := object{"type": "command", "command": shellQuote(bin) + " hook antigravity || echo {}", "timeout": 10}
+	for _, file := range []struct {
+		path  string
+		mode  os.FileMode
+		value object
+	}{
+		{"plugin.json", 0644, manifest},
+		{"mcp_config.json", 0600, object{"mcpServers": object{name: server}}},
+		{"hooks.json", 0644, object{name + "-hooks": object{"SessionStart": []object{hook}}}},
+	} {
+		err := c.edit(filepath.Join(plugin, file.path), file.mode, false, func([]byte) ([]byte, error) { return encode(file.value) })
+		if err != nil {
 			return err
 		}
-		for _, file := range []string{"mcp_config.json", "hooks.json"} {
-			err := c.editJSON(filepath.Join(dir, file), true, func(root object) error {
-				if file == "mcp_config.json" {
-					removeKey(root, "mcpServers", name)
-					delete(root, name)
-				} else {
-					delete(root, name+"-hooks")
-				}
-				return nil
-			})
-			if err != nil {
-				return err
-			}
-		}
-	} else {
-		manifest := object{
-			"$schema": "https://antigravity.google/schemas/v1/plugin.json",
-			"name":    name, "displayName": name, "version": "0.1.0",
-			"description": "Universal cross-shell continuity and subject structure layer (h8s hook + h8s mcp).",
-		}
-		server := object{"command": bin, "args": []string{"mcp"}}
-		hook := object{"type": "command", "command": shellQuote(bin) + " hook antigravity || echo {}", "timeout": 10}
-		for _, file := range []struct {
-			path  string
-			mode  os.FileMode
-			value object
-		}{
-			{"plugin.json", 0644, manifest},
-			{"mcp_config.json", 0600, object{"mcpServers": object{name: server}}},
-			{"hooks.json", 0644, object{name + "-hooks": object{"SessionStart": []object{hook}}}},
-		} {
-			err := c.edit(filepath.Join(plugin, file.path), file.mode, false, func([]byte) ([]byte, error) { return encode(file.value) })
-			if err != nil {
-				return err
-			}
-		}
 	}
-	return c.editJSON(filepath.Join(dir, "config.json"), uninstall, func(root object) error {
-		return setEntry(root, "plugins", object{"enabled": true}, uninstall)
+	return c.setPluginEnabled(dir, true, true)
+}
+
+func (c *Client) setPluginEnabled(dir string, enabled, installed bool) error {
+	return c.editJSON(filepath.Join(dir, "config.json"), !installed, func(root object) error {
+		plugins, _ := root["plugins"].(object)
+		if _, exists := plugins[name]; !installed && !exists {
+			return nil
+		}
+		entry, _ := plugins[name].(object)
+		if entry == nil {
+			entry = object{}
+		}
+		entry["enabled"] = enabled
+		return setEntry(root, "plugins", entry, false)
 	})
 }
 
@@ -171,6 +218,9 @@ var invocation = regexp.MustCompile(`(?:^|[;&|])\s*(?:exec\s+)?(?:"(?:[^"]*[/\\]
 func managed(command, host, bin string) bool {
 	if m := invocation.FindStringSubmatch(command); m != nil && m[1] == host {
 		return true
+	}
+	if bin == "" {
+		return false
 	}
 	// --bin can name a custom executable.
 	prefix := shellQuote(bin) + " hook " + host

@@ -104,6 +104,9 @@ func TestMCPJSONRPCBothFramingsAndAll5Actions(t *testing.T) {
 	if !strings.Contains(framedOut.String(), "Content-Length:") || !strings.Contains(framedOut.String(), "h8s_recall") || !strings.Contains(framedOut.String(), "h8s_record") {
 		t.Fatalf("unexpected framed response: %s", framedOut.String())
 	}
+	if !strings.Contains(framedOut.String(), `"serverInfo":{"name":"h8s","version":"0.1.0"}`) {
+		t.Fatalf("unexpected server version: %s", framedOut.String())
+	}
 
 	// ---- Test 2: JSONL framing covering all 5 record actions, secret rejection, and immediate linearizable recall ----
 	jsonlMsgs := []string{

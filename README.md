@@ -69,7 +69,30 @@ h8s setup antigravity
 
 Use `--bin PATH` to select a stable executable path. Setup saves a one-time `.bak` beside each existing file it changes. Restart active CLI sessions to load the integration.
 
-Run `h8s setup --uninstall` to remove the integration from detected clients. Codex feature flags stay enabled so other hooks keep working.
+## Pause, Resume or Uninstall
+
+```sh
+h8s disable codex        # Disconnect one client
+h8s enable codex         # Restore its hooks and MCP server
+h8s disable              # Pause all detected clients
+h8s enable               # Resume all detected clients
+```
+
+`enable` and `disable` accept the same targets as `setup`. Omit the target or use `all` for detected clients. An explicit `enable` target can create a configuration. Both commands support `--dry-run`, `--json` and `--bin PATH`. Use the same `--bin` for a custom executable name when disconnecting Claude Code or Codex. Codex feature flags stay enabled for other hooks.
+
+Antigravity keeps its plugin files while disabled. If a manifest exists, `h8s enable antigravity` only switches the plugin back on. Adding `--bin PATH` rewrites the manifest, hooks and MCP configuration to bind the executable again.
+
+Run `h8s setup --uninstall` to remove client integrations, including the Antigravity plugin directory and any custom files inside it, while keeping the tool installed.
+
+```sh
+h8s uninstall --dry-run  # Review client edits and paths to remove or keep
+h8s uninstall            # Remove integrations, safe cache and executable
+h8s uninstall --purge    # Also delete h8s configuration and data permanently
+```
+
+By default, uninstall keeps `config.json` and the data directory containing `spine.db` and pending records. Use `--keep-configs` to leave client integrations untouched. To remove a symlink itself, pass its path with `--bin PATH`. Use `--json` for a machine-readable report.
+
+**Review `h8s uninstall --purge --dry-run` before purging.** The command lists the directories on stderr and asks for confirmation. Non-interactive purges require `--yes`. If set, `H8S_HOME` is removed only when empty.
 
 ## Design Specification (v2 Final)
 

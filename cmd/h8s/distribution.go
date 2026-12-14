@@ -41,11 +41,19 @@ func runVersion(args []string, out io.Writer) error {
 	return err
 }
 
-func runSetup(args []string, out io.Writer) error {
-	fs := flag.NewFlagSet("setup", flag.ContinueOnError)
+func runSetup(cmd string, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	var opts setup.Options
-	fs.BoolVar(&opts.Uninstall, "uninstall", false, "remove hooks and MCP")
+	opts := setup.Options{Version: buildinfo.Read(version, commit).Version}
+	var uninstall bool
+	switch cmd {
+	case "setup":
+		fs.BoolVar(&uninstall, "uninstall", false, "remove hooks and MCP")
+	case "enable":
+		opts.Action = setup.Enable
+	case "disable":
+		opts.Action = setup.Disable
+	}
 	fs.BoolVar(&opts.DryRun, "dry-run", false, "preview file changes")
 	fs.StringVar(&opts.Bin, "bin", "", "path to h8s")
 	asJSON := fs.Bool("json", false, "print JSON")
@@ -53,7 +61,10 @@ func runSetup(args []string, out io.Writer) error {
 		return err
 	}
 	if fs.NArg() > 1 {
-		return fmt.Errorf("expected at most one setup target")
+		return fmt.Errorf("expected at most one %s target", cmd)
+	}
+	if uninstall {
+		opts.Action = setup.Remove
 	}
 	opts.Target = fs.Arg(0)
 	res, err := setup.Run(opts)
@@ -63,6 +74,11 @@ func runSetup(args []string, out io.Writer) error {
 	if *asJSON {
 		return json.NewEncoder(out).Encode(res)
 	}
+	printClients(out, res)
+	return nil
+}
+
+func printClients(out io.Writer, res setup.Result) {
 	if res.DryRun {
 		fmt.Fprintln(out, "Dry run. No files written.")
 	}
@@ -71,14 +87,47 @@ func runSetup(args []string, out io.Writer) error {
 		case c.Skipped:
 			fmt.Fprintf(out, "%s skipped (no configuration found)\n", c.Name)
 		case !c.Changed:
-			if !opts.Uninstall {
-				fmt.Fprintf(out, "%s unchanged\n", c.Name)
-			}
+			fmt.Fprintf(out, "%s unchanged\n", c.Name)
 		default:
 			for _, file := range c.Files {
 				fmt.Fprintf(out, "%s %s %s\n", c.Name, file.Action, file.Path)
 			}
 		}
+	}
+}
+
+func runUninstall(paths config.Paths, args []string, in io.Reader, out, stderr io.Writer) error {
+	fs := flag.NewFlagSet("uninstall", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var opts setup.UninstallOptions
+	fs.BoolVar(&opts.Purge, "purge", false, "permanently remove configuration and data")
+	fs.BoolVar(&opts.KeepConfigs, "keep-configs", false, "leave client integrations in place")
+	fs.BoolVar(&opts.Yes, "yes", false, "confirm purge without prompting")
+	fs.BoolVar(&opts.DryRun, "dry-run", false, "preview changes")
+	fs.StringVar(&opts.Bin, "bin", "", "path to the executable to remove")
+	asJSON := fs.Bool("json", false, "print JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return fmt.Errorf("unexpected uninstall argument %q", fs.Arg(0))
+	}
+	res, err := setup.NewUninstaller(in, stderr).Run(paths, opts)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return json.NewEncoder(out).Encode(res)
+	}
+	printClients(out, res.Result)
+	for _, path := range res.RemovedPaths {
+		fmt.Fprintln(out, "remove", path)
+	}
+	for _, path := range res.PreservedPaths {
+		fmt.Fprintln(out, "preserve", path)
+	}
+	for _, note := range res.Notes {
+		fmt.Fprintln(out, note)
 	}
 	return nil
 }

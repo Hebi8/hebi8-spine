@@ -17,6 +17,14 @@ func Read(version, commit string) Info {
 	return resolve(version, commit, info)
 }
 
+// IntegrationVersion supplies a plain SemVer to client plugins and MCP.
+func IntegrationVersion(version string) string {
+	if IsTag(version) {
+		return strings.TrimPrefix(version, "v")
+	}
+	return "0.1.0"
+}
+
 var (
 	revision = regexp.MustCompile(`^[0-9a-f]{12,40}$`)
 	pseudo   = regexp.MustCompile(`^v\d+\.\d+\.\d+-(?:.*\.)?\d{14}-[0-9a-f]{12}(?:\+.*)?$`)

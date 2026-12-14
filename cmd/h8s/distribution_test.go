@@ -35,7 +35,7 @@ func TestVersionAndHelp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, cmd := range []string{"setup", "version", "update"} {
+	for _, cmd := range []string{"setup", "enable", "disable", "uninstall", "version", "update"} {
 		if !strings.Contains(out, "h8s "+cmd) {
 			t.Errorf("missing usage for %s", cmd)
 		}
@@ -82,6 +82,78 @@ func TestSetupCLI(t *testing.T) {
 	}
 	if call("--bin", bin).Changed || !call("all", "--bin", bin, "--uninstall").Changed || call("--uninstall", "--bin", bin).Changed {
 		t.Fatal("unexpected automatic setup result")
+	}
+	assertNoH8SDirsCreated(t, paths)
+}
+
+func TestLifecycleCLI(t *testing.T) {
+	paths, cli := setupIsolatedCLIEnv(t)
+	home := os.Getenv("HOME")
+	t.Setenv("USERPROFILE", home)
+	for _, key := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CONFIG_DIR", "H8S_HOME"} {
+		t.Setenv(key, "")
+	}
+	exe := filepath.Join(home, "h8s")
+	if err := os.WriteFile(exe, []byte("fixture"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{{"enable", "--uninstall"}, {"disable", "claude", "codex"}, {"enable", "wrong"}, {"uninstall", "--bin", exe, "all"}} {
+		if _, err := cli(args...); err == nil {
+			t.Fatalf("accepted %v", args)
+		}
+	}
+	for _, args := range [][]string{{"enable", "--dry-run"}, {"disable", "all"}} {
+		out, err := cli(args...)
+		if err != nil || strings.Count(out, "skipped") != 3 {
+			t.Fatalf("%v: %s %v", args, out, err)
+		}
+	}
+	original := version
+	t.Cleanup(func() { version = original })
+	manifest := filepath.Join(home, ".gemini", "config", "plugins", "hebi8-spine", "plugin.json")
+	for _, cmd := range []string{"enable", "setup"} {
+		version = "v0.1.0"
+		if cmd == "setup" {
+			version = "v0.2.0-rc.2"
+		}
+		out, err := cli(cmd, "--json", "antigravity", "--bin", exe)
+		var res setup.Result
+		if err != nil || json.Unmarshal([]byte(out), &res) != nil || !res.Changed {
+			t.Fatalf("%s: %s %v", cmd, out, err)
+		}
+		raw, err := os.ReadFile(manifest)
+		if err != nil || !strings.Contains(string(raw), `"version": "`+version[1:]+`"`) {
+			t.Fatalf("manifest %s %v", raw, err)
+		}
+	}
+	if out, err := cli("disable", "--bin", exe, "all", "--json"); err != nil || !json.Valid([]byte(out)) || !strings.Contains(out, `"changed":true`) {
+		t.Fatalf("disable %s %v", out, err)
+	}
+	if out, err := cli("enable", "antigravity"); err != nil || !strings.Contains(out, "config.json") {
+		t.Fatalf("enable %s %v", out, err)
+	}
+	if out, err := cli("uninstall", "--bin", exe, "--purge", "--json"); err == nil || out != "" || !strings.Contains(err.Error(), "--yes") {
+		t.Fatalf("unconfirmed: %s %v", out, err)
+	}
+	out, err := cli("uninstall", "--bin", exe, "--dry-run", "--json")
+	var res setup.UninstallResult
+	if err != nil || json.Unmarshal([]byte(out), &res) != nil || !res.DryRun || res.Executable != exe || len(res.PreservedPaths) != 2 || len(res.Clients) != 3 || !res.Clients[2].Changed {
+		t.Fatalf("uninstall: %s %v", out, err)
+	}
+	if _, err := os.Stat(manifest); err != nil {
+		t.Fatal(err)
+	}
+	out, err = cli("uninstall", "--bin", exe, "--keep-configs")
+	for _, want := range []string{exe, paths.ConfigDir, paths.DataDir, "--purge"} {
+		if err != nil || !strings.Contains(out, want) {
+			t.Fatalf("uninstall: %s %v", out, err)
+		}
+	}
+	if _, err := os.Stat(exe); !os.IsNotExist(err) {
+		t.Fatalf("executable still present: %v", err)
+	}
+	if _, err := os.Stat(manifest); err != nil {
+		t.Fatal(err)
 	}
 	assertNoH8SDirsCreated(t, paths)
 }
