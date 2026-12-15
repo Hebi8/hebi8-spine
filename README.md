@@ -69,6 +69,12 @@ h8s setup antigravity
 
 Use `--bin PATH` to select a stable executable path. Setup saves a one-time `.bak` beside each existing file it changes. Restart active CLI sessions to load the integration.
 
+## Connect a Browser
+
+After initialization, run `h8s web` and open the printed loopback address. In a second terminal, run `h8s web --print-token` and paste the token into the inspector. Load [extension/](extension/) as an unpacked Chrome extension, then copy the pairing information from the inspector into the extension popup.
+
+The [browser guide](extension/README.md) covers Gemini, ChatGPT and Claude account routing, archive-only transcripts, the local HTTP API, packaging and tests. New accounts default to manual injection and normal compilation. Switching injection off still archives conversations. Choose `archive_only` to keep an account out of compilation.
+
 ## Pause, Resume or Uninstall
 
 ```sh

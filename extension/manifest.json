@@ -1,0 +1,26 @@
+{
+  "manifest_version": 3,
+  "name": "Spine · Web Bridge",
+  "description": "按账号选择开局透镜，将网页对话增量归档到本机 Spine。",
+  "version": "0.1.0",
+  "permissions": ["storage"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src http://127.0.0.1:*"
+  },
+  "action": {
+    "default_title": "Spine · 配对与连接",
+    "default_popup": "popup.html"
+  },
+  "background": {"service_worker": "background.js"},
+  "content_scripts": [
+    {
+      "matches": [
+        "https://gemini.google.com/*",
+        "https://chatgpt.com/*",
+        "https://claude.ai/*"
+      ],
+      "js": ["shared.js", "providers.js", "archive.js", "capsule.js", "content.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

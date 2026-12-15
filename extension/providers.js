@@ -1,0 +1,170 @@
+"use strict";
+
+(() => {
+  const sites = {
+    gemini: {
+      editor: 'rich-textarea [contenteditable="true"], .ql-editor[contenteditable="true"], textarea[aria-label*="prompt" i]',
+      send: 'button.send-button, .send-button-container button, button[data-test-id="send-button"]',
+      stop: '.stop-button, button[data-test-id="stop-button"], model-response .response-loading',
+      profile: 'a[href*="accounts.google.com/SignOutOptions"], [aria-label*="Google Account" i], [aria-label*="Google 账号"], [aria-label*="Google 帐号"], [aria-label*="Google アカウント"]',
+      user: 'user-query',
+      assistant: 'model-response',
+      userBody: '.query-text, .query-content',
+      assistantBody: 'message-content, .model-response-text',
+    },
+    chatgpt: {
+      editor: '#prompt-textarea, [data-testid="composer-text-input"] [contenteditable="true"], textarea[name="prompt-textarea"]',
+      send: 'button[data-testid="send-button"], button#composer-submit-button:not([data-testid="stop-button"])',
+      stop: 'button[data-testid="stop-button"], .result-streaming',
+      profile: '[data-testid="accounts-profile-button"], [data-testid="profile-button"], [data-testid="user-menu-button"], [data-testid="profile-menu-button"]',
+      user: '[data-message-author-role="user"]',
+      assistant: '[data-message-author-role="assistant"]',
+      userBody: '.whitespace-pre-wrap',
+      assistantBody: '.markdown',
+    },
+    claude: {
+      editor: '[data-testid="chat-input"][contenteditable="true"], .ProseMirror[contenteditable="true"], textarea[data-testid="chat-input"]',
+      send: 'button[data-testid="send-button"], button[aria-label="Send Message" i]',
+      stop: '[data-is-streaming="true"], button[data-testid="stop-button"]',
+      profile: '[data-testid="user-menu-button"], [data-testid="account-menu-button"], [data-testid="profile-button"], button[aria-label*="account menu" i]',
+      user: '[data-testid="user-message"]',
+      assistant: '[data-testid="assistant-message"], .font-claude-response, .font-claude-response-body',
+      userBody: '.whitespace-pre-wrap',
+      assistantBody: '.standard-markdown, .font-claude-response-body',
+    },
+  };
+  const commonSend = 'button[aria-label="Send" i], button[aria-label="Send prompt" i], button[aria-label="Send message" i], button[aria-label="发送"], button[aria-label="发送消息"], button[aria-label="发送提示"], button[aria-label="送信"]';
+  const commonStop = 'button[aria-label^="Stop" i], button[aria-label^="停止"], button[aria-label="中断"]';
+  const visible = node => !node.hidden && node.getClientRects().length > 0;
+  const text = node => (node.innerText ?? node.textContent).trim();
+  const firstVisible = (root, selector) => [...root.querySelectorAll(selector)].find(visible);
+
+  // Read only profile controls. Never inspect cookies, page storage or network data.
+  function accountSignal(provider, path, root = document) {
+    const site = sites[provider];
+    const button = root.querySelector(site.profile);
+    const menu = root.querySelector('[data-testid="user-menu"], [data-testid="account-menu"], [data-testid="profile-menu"]');
+    const slot = provider === "gemini" && path.match(/^\/u\/(\d+)(?:\/|$)/);
+    const fallback = slot ? "u" + slot[1] : "default";
+    let name = "";
+    for (const el of [button, menu]) {
+      if (!el) continue;
+      const label = el.getAttribute("aria-label") || el.getAttribute("title") || "";
+      const lines = text(el).split("\n").map(line => line.trim()).filter(Boolean);
+      const email = [label, ...lines].join(" ").match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/i)?.[0];
+      if (email) {
+        const short = email.split("@")[0];
+        return {fallback, id: email.toLowerCase(), label: short};
+      }
+      const user = el.getAttribute("data-account-id") || el.getAttribute("data-user-id");
+      const display = lines.find(line => line.length <= 64 && !/^(open |profile|account|settings|menu|用户菜单|打开|设置|(?:free|plus|pro|team)(?: plan)?$|[A-Z]{1,2}$)/i.test(line));
+      if (user) return {fallback, id: user, label: display || fallback};
+      if (el === button) name = display || "";
+    }
+    return {fallback, id: name, label: name || fallback};
+  }
+
+  async function identity(provider, signal) {
+    const key = signal.id ? await Spine.digest(signal.id) : signal.fallback;
+    return {account_key: provider + ":" + key, label: signal.label};
+  }
+
+  function conversation(provider, path) {
+    const patterns = {
+      gemini: /^\/(?:u\/\d+\/)?(?:app|gem\/[^/]+)\/([^/]+)/,
+      chatgpt: /\/c\/([^/]+)/,
+      claude: /^\/chat\/([^/]+)/,
+    };
+    return path.match(patterns[provider])?.[1] || "";
+  }
+
+  // A routed history page isn't new, even while its transcript is hydrating.
+  function firstTurn(provider, path, history, sent) {
+    if (history || sent || conversation(provider, path)) return false;
+    switch (provider) {
+      case "gemini": return /^\/(?:u\/\d+\/)?(?:app|gem\/[^/]+)?\/?$/.test(path);
+      case "chatgpt": return /^\/(?:g\/[^/]+(?:\/project)?)?\/?$/.test(path);
+      case "claude": return /^\/(?:new|project\/[^/]+)?\/?$/.test(path);
+      default: return false;
+    }
+  }
+
+  function turns(provider, root = document) {
+    const site = sites[provider];
+    const selector = site.user + ", " + site.assistant;
+    const nodes = [...root.querySelectorAll(selector)];
+    const messages = [];
+    for (const node of nodes) {
+      if (node.parentElement?.closest(selector) || node.closest('[aria-hidden="true"]')) continue;
+      const user = node.matches(site.user);
+      // Some responses have several Markdown sections separated by controls.
+      // Keep every outer section once, without copying nested renderers twice.
+      const parts = [...node.querySelectorAll(user ? site.userBody : site.assistantBody)];
+      const content = parts.length ? parts.filter(part => !parts.some(p => p !== part && p.contains(part)))
+        .map(text).filter(Boolean).join("\n\n") : text(node);
+      if (!content) continue;
+      const role = user ? "user" : "assistant";
+      const seq = messages.length;
+      const parent = node.closest("[data-message-id], [data-turn-id]");
+      const id = parent?.dataset.messageId || parent?.dataset.turnId || "seq-" + seq;
+      const timestamp = node.querySelector("time[datetime]")?.dateTime;
+      const at = Date.parse(timestamp);
+      messages.push({
+        turn_key: role + ":" + id, role, seq, text: content,
+        time_ms: Number.isFinite(at) ? at : 0,
+      });
+    }
+    return messages;
+  }
+
+  function readEditor(editor) {
+    if (editor.tagName === "TEXTAREA") return editor.value;
+    return editor.innerText;
+  }
+
+  function hasOpening(value) {
+    return /^\s*<spine_context\b[^>]*>[\s\S]*?<\/spine_context>/i.test(value);
+  }
+
+  function prepend(editor, xml) {
+    const value = readEditor(editor);
+    if (!xml || hasOpening(value)) return false;
+    const prefix = xml + "\n\n";
+    editor.focus();
+    if (editor.tagName === "TEXTAREA") {
+      // Use the prototype setter to notify controlled React textareas.
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(editor, prefix + value);
+      editor.setSelectionRange(editor.value.length, editor.value.length);
+    } else {
+      // Insert at the start; never replace the user's rich text or attachments.
+      const doc = editor.ownerDocument;
+      const fragment = doc.createDocumentFragment();
+      // Quill represents every line as a block and discards inline breaks.
+      const paragraphs = editor.classList.contains("ql-editor") && editor.firstElementChild?.matches("p");
+      for (const line of prefix.split("\n").slice(0, -1)) {
+        if (paragraphs) {
+          const p = doc.createElement("p");
+          p.append(line || doc.createElement("br"));
+          fragment.append(p);
+        } else {
+          fragment.append(line, doc.createElement("br"));
+        }
+      }
+      const block = !paragraphs && editor.firstElementChild?.matches("p,div") ? editor.firstElementChild : editor;
+      block.prepend(fragment);
+      doc.getSelection().collapse(editor, editor.childNodes.length);
+    }
+    editor.dispatchEvent(new InputEvent("input", {bubbles: true, inputType: "insertText", data: prefix}));
+    return true;
+  }
+
+  Object.assign(Spine, {
+    accountSignal, identity, conversation, firstTurn, turns, readEditor, hasOpening, prepend,
+    editor: provider => firstVisible(document, sites[provider].editor),
+    sendSelector: provider => sites[provider].send + ", " + commonSend,
+    streaming: provider => !!firstVisible(document, sites[provider].stop + ", " + commonStop),
+    firstMessage: provider => document.querySelector(sites[provider].user + ", " + sites[provider].assistant),
+    sendButton: provider => firstVisible(document, Spine.sendSelector(provider)),
+  });
+})();
