@@ -236,14 +236,6 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 		return out, err
 	}
 
-	onlineStatus := "local"
-	if cfg.Topology == config.TopologyHubEdge {
-		onlineStatus = "offline-cache"
-		if syncSt, ok, _ := syncer.ReadState(paths.SyncStateFile()); ok && nowMs-syncSt.LastSyncedAt <= syncer.SyncStaleIntervalMs {
-			onlineStatus = "online"
-		}
-	}
-
 	rendered := opening.Render(cfg, st, opening.Options{
 		Mode:         personaMode,
 		Scope:        scopeInfo.Scope,
@@ -251,7 +243,7 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 		StackTokens:  scopeInfo.StackTokens,
 		MatchedFiles: scopeInfo.MatchedFiles,
 		NodeName:     node.NodeName,
-		OnlineStatus: onlineStatus,
+		OnlineStatus: syncer.OnlineStatus(paths, cfg, nowMs),
 		Now:          now,
 	})
 

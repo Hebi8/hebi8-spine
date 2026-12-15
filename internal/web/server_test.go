@@ -19,6 +19,7 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/guard"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/store"
+	"github.com/Hebi8/hebi8-spine/internal/syncer"
 )
 
 const extension = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -155,6 +156,54 @@ func TestPairingAndOrigins(t *testing.T) {
 	f.request(t, "GET", "state", "", 200)
 	if _, err := os.Stat(f.paths.DataDir); !os.IsNotExist(err) {
 		t.Fatalf("unexpected reads with side effects: %v", err)
+	}
+}
+
+func TestWebOpeningSyncStatus(t *testing.T) {
+	f := bridge(t)
+	check := func(want string) {
+		t.Helper()
+		if got := string(f.request(t, "GET", "open", "", 200)); !strings.Contains(got, "("+want+", snapshot rev=") {
+			t.Fatalf("want %s in %s", want, got)
+		}
+	}
+	f.cfg.Topology = config.TopologyHubEdge
+	check("offline-cache")
+	now := time.Now().UnixMilli()
+	for _, tc := range []struct {
+		at   int64
+		want string
+	}{{now, "online"}, {now - syncer.SyncStaleIntervalMs - 1, "offline-cache"}} {
+		if err := syncer.WriteState(f.paths.SyncStateFile(), syncer.SyncState{LastSyncedAt: tc.at}); err != nil {
+			t.Fatal(err)
+		}
+		check(tc.want)
+	}
+	f.cfg.Topology = config.TopologyLocal
+	check("local")
+}
+
+func TestDiscoveryFillsOnlyMissingLabels(t *testing.T) {
+	f := bridge(t)
+	put := func(label string, discovered bool) config.WebAccount {
+		t.Helper()
+		body := fmt.Sprintf(`{"provider":"chatgpt","account_key":"one","label":%q,"discovered":%t}`, label, discovered)
+		var route config.WebAccount
+		if err := json.Unmarshal(f.request(t, "PUT", "accounts", body, 200), &route); err != nil {
+			t.Fatal(err)
+		}
+		return route
+	}
+	put("", true)
+	if r := put("Art", true); r.Label != "Art" || !r.Discovered {
+		t.Fatal(r)
+	}
+	if r := put("Other", true); r.Label != "Art" {
+		t.Fatal(r)
+	}
+	put("Manual", false)
+	if r := put("Other", true); r.Label != "Manual" || r.Discovered {
+		t.Fatal(r)
 	}
 }
 

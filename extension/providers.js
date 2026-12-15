@@ -10,21 +10,27 @@
       user: 'user-query',
       assistant: 'model-response',
       userBody: '.query-text, .query-content',
-      assistantBody: 'message-content, .model-response-text',
+      assistantBody: 'message-content',
+      assistantFallback: '.model-response-text',
+      model: '[data-test-id="bard-mode-menu-button"]',
     },
     chatgpt: {
-      editor: '#prompt-textarea, [data-testid="composer-text-input"] [contenteditable="true"], textarea[name="prompt-textarea"]',
-      send: 'button[data-testid="send-button"], button#composer-submit-button:not([data-testid="stop-button"])',
-      stop: 'button[data-testid="stop-button"], .result-streaming',
-      profile: '[data-testid="accounts-profile-button"], [data-testid="profile-button"], [data-testid="user-menu-button"], [data-testid="profile-menu-button"]',
-      user: '[data-message-author-role="user"]',
-      assistant: '[data-message-author-role="assistant"]',
-      userBody: '.whitespace-pre-wrap',
-      assistantBody: '.markdown',
+      editor: '[data-composer-input][contenteditable="true"], [data-chatgpt-composer] .ProseMirror[contenteditable="true"], #prompt-textarea, [data-testid="composer-text-input"] [contenteditable="true"], textarea[name="prompt-textarea"]',
+      send: '[data-chatgpt-composer] button[type="submit"], form:has([data-composer-input]) button[type="submit"], button[data-testid="send-button"], button#composer-submit-button:not([data-testid="stop-button"])',
+      stop: '[data-talvt-turn-state]:not([data-talvt-turn-state="complete"]), button[data-testid="stop-button"], .result-streaming',
+      profile: 'button[aria-label*="profile menu" i], button[aria-label*="个人资料菜单"], [data-testid="accounts-profile-button"], [data-testid="profile-button"], [data-testid="user-menu-button"], [data-testid="profile-menu-button"]',
+      user: '[data-accepted-prompt-id], [data-message-author-role="user"]',
+      assistant: '[data-chatgpt-assistant-response], [data-message-author-role="assistant"]',
+      userBody: '[data-user-message-bubble] .whitespace-pre-wrap',
+      userFallback: '[data-user-message-bubble], .whitespace-pre-wrap',
+      assistantBody: '[data-response-body]',
+      assistantFallback: '[data-dil-response], [data-dil-message-id], .markdown',
+      model: '[data-composer-model-picker]',
     },
     claude: {
       editor: '[data-testid="chat-input"][contenteditable="true"], .ProseMirror[contenteditable="true"], textarea[data-testid="chat-input"]',
-      send: 'button[data-testid="send-button"], button[aria-label="Send Message" i]',
+      send: 'button[data-testid="chat-input-send"], button[data-testid="send-button"], button[aria-label="Send Message" i]',
+      model: '[data-testid="model-selector"]',
       stop: '[data-is-streaming="true"], button[data-testid="stop-button"]',
       profile: '[data-testid="user-menu-button"], [data-testid="account-menu-button"], [data-testid="profile-button"], button[aria-label*="account menu" i]',
       user: '[data-testid="user-message"]',
@@ -35,8 +41,9 @@
   };
   const commonSend = 'button[aria-label="Send" i], button[aria-label="Send prompt" i], button[aria-label="Send message" i], button[aria-label="发送"], button[aria-label="发送消息"], button[aria-label="发送提示"], button[aria-label="送信"]';
   const commonStop = 'button[aria-label^="Stop" i], button[aria-label^="停止"], button[aria-label="中断"]';
-  const visible = node => !node.hidden && node.getClientRects().length > 0;
-  const text = node => (node.innerText ?? node.textContent).trim();
+  const visible = node => !node.hidden && node.checkVisibility({visibilityProperty:true, opacityProperty:true});
+  // Chromium may skip layout for off-screen content-visibility:auto turns.
+  const text = node => node.innerText?.trim() || (node.textContent || "").trim();
   const firstVisible = (root, selector) => [...root.querySelectorAll(selector)].find(visible);
 
   // Read only profile controls. Never inspect cookies, page storage or network data.
@@ -58,10 +65,10 @@
       }
       const user = el.getAttribute("data-account-id") || el.getAttribute("data-user-id");
       const display = lines.find(line => line.length <= 64 && !/^(open |profile|account|settings|menu|用户菜单|打开|设置|(?:free|plus|pro|team)(?: plan)?$|[A-Z]{1,2}$)/i.test(line));
-      if (user) return {fallback, id: user, label: display || fallback};
+      if (user) return {fallback, id: user, label: display || ""};
       if (el === button) name = display || "";
     }
-    return {fallback, id: name, label: name || fallback};
+    return {fallback, id: name, label: name};
   }
 
   async function identity(provider, signal) {
@@ -89,6 +96,41 @@
     }
   }
 
+  function model(provider) {
+    const label = document.querySelector("[data-model-selection-label]");
+    if (label) return text(label) || label.dataset.modelSelectionLabel;
+    const button = document.querySelector(sites[provider].model + ', [data-testid="model-switcher-dropdown-button"], [data-testid="model-selector-dropdown"], .model-selector');
+    return button ? text(button) : "";
+  }
+
+  function completionOpen(editor) {
+    return !!editor.closest("[aria-activedescendant]")?.getAttribute("aria-activedescendant").trim() ||
+      !!firstVisible(document, '[role="listbox"], [role="menu"], .ql-mention-list-container, [data-tippy-root]');
+  }
+
+  function turnInfo(provider, node, user) {
+    const parent = node.closest("[data-message-id], [data-turn-id]");
+    const commonID = parent?.dataset.messageId || parent?.dataset.turnId;
+    if (provider === "chatgpt") {
+      const id = user ? node.dataset.acceptedPromptId :
+        node.dataset.responseBody || node.querySelector("[data-response-body]")?.dataset.responseBody ||
+        node.querySelector("[data-dil-message-id]")?.dataset.dilMessageId || node.dataset.dilMessageId;
+      const unit = node.closest("[data-chatgpt-search-unit-key]") || node.querySelector("[data-chatgpt-search-unit-key]");
+      const index = unit?.dataset.chatgptSearchUnitKey.match(/:(\d+):(user|assistant)$/)?.[1];
+      return {id: id || commonID || node.closest("[data-turn-key]")?.dataset.turnKey, index};
+    }
+    if (provider === "gemini") {
+      const turn = node.closest(".conversation-container[id]");
+      const query = (user ? node : turn)?.querySelector(".query-content[id]");
+      const body = user ? query : node.querySelector("message-content[id]");
+      const child = node.querySelector("[data-message-id], [data-turn-id]");
+      const id = node.dataset.messageId || node.dataset.turnId || child?.dataset.messageId || child?.dataset.turnId ||
+        body?.id || commonID || turn?.id || node.id;
+      return {id, index: query?.id.match(/^user-query-content-(\d+)$/)?.[1]};
+    }
+    return {id: commonID};
+  }
+
   function turns(provider, root = document) {
     const site = sites[provider];
     const selector = site.user + ", " + site.assistant;
@@ -99,21 +141,29 @@
       const user = node.matches(site.user);
       // Some responses have several Markdown sections separated by controls.
       // Keep every outer section once, without copying nested renderers twice.
-      const parts = [...node.querySelectorAll(user ? site.userBody : site.assistantBody)];
+      let parts = [...node.querySelectorAll(user ? site.userBody : site.assistantBody)];
+      const fallback = user ? site.userFallback : site.assistantFallback;
+      if (!parts.length && fallback) parts = [...node.querySelectorAll(fallback)];
       const content = parts.length ? parts.filter(part => !parts.some(p => p !== part && p.contains(part)))
         .map(text).filter(Boolean).join("\n\n") : text(node);
       if (!content) continue;
       const role = user ? "user" : "assistant";
-      const seq = messages.length;
-      const parent = node.closest("[data-message-id], [data-turn-id]");
-      const id = parent?.dataset.messageId || parent?.dataset.turnId || "seq-" + seq;
+      const {id, index} = turnInfo(provider, node, user);
+      // A provider turn can contain both roles. Reserve a slot for each.
+      const seq = index === undefined ? undefined : Number(index) * 2 + (user ? 0 : 1);
       const timestamp = node.querySelector("time[datetime]")?.dateTime;
       const at = Date.parse(timestamp);
       messages.push({
-        turn_key: role + ":" + id, role, seq, text: content,
+        turn_key: role + ":" + (id || "seq-" + (seq ?? messages.length)), role, seq, text: content,
         time_ms: Number.isFinite(at) ? at : 0,
       });
     }
+    // Never mix viewport positions and absolute indices in one window.
+    const global = messages.every((m, i) => Number.isSafeInteger(m.seq) && (!i || m.seq > messages[i-1].seq));
+    messages.forEach((m, i) => {
+      if (global) m.global_seq = true;
+      else m.seq = i;
+    });
     return messages;
   }
 
@@ -160,7 +210,7 @@
   }
 
   Object.assign(Spine, {
-    accountSignal, identity, conversation, firstTurn, turns, readEditor, hasOpening, prepend,
+    accountSignal, identity, conversation, firstTurn, turns, model, completionOpen, readEditor, hasOpening, prepend,
     editor: provider => firstVisible(document, sites[provider].editor),
     sendSelector: provider => sites[provider].send + ", " + commonSend,
     streaming: provider => !!firstVisible(document, sites[provider].stop + ", " + commonStop),

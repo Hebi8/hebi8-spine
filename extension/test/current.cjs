@@ -1,0 +1,191 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const {setTimeout: wait} = require("node:timers/promises");
+
+// Current composer controls intentionally have no localized send label.
+// The host records Enter presses it receives instead of sending on selection.
+function composer(claude) {
+  return `<!doctype html><meta charset="utf-8">
+    <style>form{position:fixed;top:50%;left:10%;width:80%}[contenteditable]{white-space:pre-wrap;min-height:60px}</style>
+    ${claude ? '<button data-testid="user-menu-button">Projects</button><button data-testid="model-selector-dropdown">Studio</button>' :
+      '<button aria-label="打开个人资料菜单" data-user-id="app-shell"></button><button data-composer-model-picker><span data-model-selection-label>Canvas</span></button>'}
+    <main></main>
+    <form ${claude ? "" : "data-chatgpt-composer"}>
+      <div class="ProseMirror" role="textbox" contenteditable="true" ${claude ? "" : "data-composer-input"}></div>
+      <button type="submit" ${claude ? 'data-testid="chat-input-send"' : ""}>↑</button>
+    </form>
+    <script>
+      window.sent = [];
+      window.keys = [];
+      document.onkeydown = e => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          keys.push(e.repeat ? "repeat" : e.ctrlKey ? "ctrl" : e.metaKey ? "meta" : "enter");
+        }
+      };
+      document.querySelector("form").onsubmit = e => {
+        e.preventDefault();
+        const editor = document.querySelector("[contenteditable]");
+        sent.push(editor.innerText);
+        editor.replaceChildren();
+      };
+    </script>`;
+}
+
+async function checkEnter(page, editor) {
+  // Replace the SSR node and start composing before the observer's first scan.
+  await editor.evaluate(el => {
+    const live = el.cloneNode();
+    el.replaceWith(live);
+    live.textContent = "@Git";
+    live.focus();
+    live.dispatchEvent(new CompositionEvent("compositionstart", {bubbles:true}));
+  });
+  await page.keyboard.press("Enter");
+  await wait(180);
+  await page.keyboard.press("Enter");
+  await editor.dispatchEvent("compositionend");
+  await page.keyboard.press("Enter");
+  await wait(100);
+  await page.keyboard.press("Control+Enter");
+  await page.keyboard.press("Meta+Enter");
+  await editor.evaluate(el => el.setAttribute("aria-activedescendant", "option"));
+  await page.keyboard.down("Enter");
+  await editor.evaluate(el => el.removeAttribute("aria-activedescendant"));
+  await page.keyboard.down("Enter");
+  await page.keyboard.up("Enter");
+  for (const attr of ['role="listbox"', 'role="menu" data-state="open"', 'class="ql-mention-list-container"', 'data-tippy-root']) {
+    await page.locator("main").evaluate((el, attr) => { el.innerHTML = '<div '+attr+'>option</div>'; }, attr);
+    await page.keyboard.press("Enter");
+  }
+  await page.locator("main").evaluate(el => { el.firstChild.style.visibility = "hidden"; });
+  assert.deepEqual(await page.evaluate(() => keys),
+    ["enter","enter","enter","ctrl","meta","enter","repeat","enter","enter","enter","enter"]);
+  assert.deepEqual(await page.evaluate(() => sent), []);
+  assert.equal(await editor.innerText(), "@Git");
+}
+
+module.exports = async function currentSites({ctx, archive, state, until, shadow}) {
+  const page = await ctx.newPage();
+  const rows = id => archive().filter(m => m.conversation_id === id);
+  await page.route("https://**/*", route => {
+    const host = new URL(route.request().url()).hostname;
+    return route.fulfill({contentType:"text/html", body:host === "gemini.google.com" ?
+      '<!doctype html><meta charset="utf-8"><button data-test-id="bard-mode-menu-button">Reason</button><main></main>' :
+      composer(host === "claude.ai")});
+  });
+  for (const url of ["https://claude.ai/new?incognito=true", "https://chatgpt.com/?temporary-chat=true"]) {
+    const claude = url.includes("claude.ai");
+    await page.goto(url);
+    await until(async () => (await shadow(page))?.includes("general"), url + " capsule");
+    const editor = page.locator("[contenteditable]");
+    if (!claude) {
+      const account = (await state()).accounts.find(a => a.provider === "chatgpt" && !a.label);
+      assert.ok(account && account.account_key !== "chatgpt:default");
+      await page.locator("[data-user-id]").evaluate(el => { el.textContent = "Canvas Lab"; });
+      await until(async () => (await state()).accounts.some(a =>
+        a.account_key === account.account_key && a.label === "Canvas Lab"), "late profile label");
+      await checkEnter(page, editor);
+    }
+    await editor.fill("temporary");
+    await editor.press("Enter");
+    await page.waitForFunction(() => sent.length === 1);
+    // Both routes can stay on the composer URL without a canonical thread.
+    // Let the extension assign a temporary ID before each navigation.
+    const temporaryRows = () => archive().filter(m => m.conversation_id.startsWith("temporary-"));
+    if (!claude) {
+      await page.locator("main").evaluate(el => {
+        el.innerHTML = '<div data-accepted-prompt-id="temporary">temporary</div>';
+      });
+      await until(() => temporaryRows().length === 1, "temporary thread", 14000);
+    }
+    await page.evaluate(() => {
+      document.querySelector("main").replaceChildren();
+      history.pushState({}, "", location.pathname);
+      dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await wait(200);
+    await editor.fill("normal");
+    await page.click('button[type="submit"]');
+    await page.waitForFunction(() => sent.length === 2);
+    const sent = await page.evaluate(() => window.sent);
+    assert.match(sent[0], /^<spine_context [\s\S]*<\/spine_context>\n\ntemporary$/);
+    assert.match(sent[1], /^<spine_context [\s\S]*<\/spine_context>\n\nnormal$/);
+    if (claude) {
+      await page.evaluate(() => {
+        history.pushState({}, "", "/chat/current");
+        document.querySelector("main").innerHTML = '<div data-testid="user-message" data-message-id="msg">normal</div>';
+      });
+      await until(() => rows("current").length === 1, "Claude archive");
+      assert.equal(rows("current")[0].model, "Studio");
+    } else {
+      await page.locator("main").evaluate(el => {
+        el.innerHTML = '<div data-accepted-prompt-id="normal">normal</div>';
+      });
+      await until(() => temporaryRows().length === 2, "second temporary thread", 14000);
+      assert.notEqual(temporaryRows()[0].conversation_id, temporaryRows()[1].conversation_id);
+    }
+  }
+  console.log("Hydration, IME commit, modified/repeated Enter, menus, temporary routes and current send buttons OK");
+
+  await page.evaluate(() => {
+    history.pushState({}, "", "/c/shell");
+    document.querySelector("main").innerHTML = `
+      <article data-turn-key="outer" data-virtualized-turn>
+        <div data-accepted-prompt-id="00000000-0000-4000-8000-000000000001" data-chatgpt-search-unit-key="outer:12:user">
+          <h4 data-conversation-role="user">You said</h4>
+          <div data-user-message-bubble="true"><div class="whitespace-pre-wrap">question</div><button>edit</button></div>
+        </div>
+        <div data-chatgpt-assistant-response data-talvt-turn-state="streaming" data-chatgpt-search-unit-key="outer:12:assistant">
+          <div data-response-body="00000000-0000-4000-8000-000000000002">answer</div><button>copy</button>
+        </div>
+      </article>`;
+  });
+  await wait(2000);
+  assert.equal(rows("shell").length, 0);
+  await page.locator("[data-talvt-turn-state]").evaluate(el => el.dataset.talvtTurnState = "complete");
+  await until(() => rows("shell").length === 2, "ChatGPT shell settled", 3500);
+  assert.deepEqual(rows("shell").map(m => [m.turn_key,m.seq,m.text,m.model]), [
+    ["user:00000000-0000-4000-8000-000000000001",24,"question","Canvas"],
+    ["assistant:00000000-0000-4000-8000-000000000002",25,"answer","Canvas"],
+  ]);
+  await page.locator("main").evaluate(el => {
+    el.innerHTML = '<article data-turn-key="earlier" data-chatgpt-search-unit-key="earlier:4:assistant"><div data-chatgpt-assistant-response><div data-dil-message-id="early">earlier</div></div></article>';
+  });
+  await until(() => rows("shell").length === 3, "ChatGPT earlier window");
+  assert.deepEqual(rows("shell").map(m => [m.id,m.seq]), [[1,24],[2,25],[3,9]]);
+  assert.equal(rows("shell")[2].turn_key, "assistant:early");
+  console.log("App shell message IDs, body selection, streaming and global order OK");
+
+  await page.goto("https://gemini.google.com/u/2/app/offscreen");
+  await page.locator("main").evaluate(el => {
+    el.innerHTML = `
+      <div style="height:20000px"></div>
+      <div class="conversation-container" id="pair" style="content-visibility:auto;contain-intrinsic-size:100px">
+        <user-query><div data-turn-id="prompt"><div class="query-content" id="user-query-content-7">question</div></div></user-query>
+        <model-response><structured-content-container class="model-response-text has-thoughts">
+          <button>thoughts</button><message-content id="reply">answer</message-content>
+        </structured-content-container></model-response>
+      </div>`;
+  });
+  await until(() => rows("offscreen").length === 2, "Gemini skipped layout");
+  assert.deepEqual(rows("offscreen").map(m => [m.turn_key,m.seq,m.text,m.model]), [
+    ["user:prompt",14,"question","Reason"], ["assistant:reply",15,"answer","Reason"],
+  ]);
+  await page.locator("main").evaluate(el => {
+    el.innerHTML = `<div class="conversation-container" id="image">
+      <user-query><div class="query-content"><img alt=""></div></user-query>
+      <model-response><div class="model-response-text">image reply</div></model-response></div>`;
+  });
+  await until(() => rows("offscreen").length === 3, "Gemini attachment window");
+  await page.locator("main").evaluate(el => {
+    el.insertAdjacentHTML("afterbegin", '<div class="conversation-container" id="middle"><user-query>more</user-query><model-response>between</model-response></div>');
+  });
+  await until(() => rows("offscreen").length === 5, "Gemini overlapping window");
+  const history = rows("offscreen").sort((a,b) => a.seq - b.seq);
+  assert.deepEqual(history.map(m => m.turn_key), ["user:prompt","assistant:reply","user:middle","assistant:middle","assistant:image"]);
+  assert.equal(new Set(history.map(m => m.seq)).size, 5);
+  console.log("Gemini off-screen text, thought controls, attachments and overlapping windows OK");
+  await page.close();
+};

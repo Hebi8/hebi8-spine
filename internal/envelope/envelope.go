@@ -26,7 +26,7 @@ const (
 var (
 	// Rendered openings end on their own line. An inline example of the
 	// closing tag in a note must not turn later notes into human evidence.
-	reOpeningContext     = regexp.MustCompile(`(?is)^[\s\x{feff}]*<spine_context\b[^>]*>\s*\n.*?\n[ \t]*</spine_context>`)
+	reOpeningContext     = regexp.MustCompile(`(?is)^[\s\x{feff}]*<spine_context\b[^>]*>\s*\n.*?\n[ \t]*</spine_context>[ \t]*(?:\r?\n|$)`)
 	reSpineContext       = regexp.MustCompile(`(?is)<spine_context\b[^>]*>.*?</spine_context>`)
 	reUserRequest        = regexp.MustCompile(`(?is)<USER_REQUEST\b[^>]*>(.*?)</USER_REQUEST>`)
 	reSystemBlock        = regexp.MustCompile(`(?is)<(?:SYSTEM_MESSAGE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b[^>]*>.*?</(?:SYSTEM_MESSAGE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>`)

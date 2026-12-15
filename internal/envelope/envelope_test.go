@@ -441,3 +441,17 @@ func TestWebOpeningIsNotHumanEvidence(t *testing.T) {
 		t.Fatal(next)
 	}
 }
+
+func TestIndentedClosingExampleDoesNotEndOpening(t *testing.T) {
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	for _, newline := range []string{"\n", "\r\n"} {
+		raw := strings.Join([]string{
+			"<spine_context>", "示例", "  </spine_context> 闭合标签说明",
+			"决定了，保留旧方案。", "</spine_context> \t", "", "我决定了，这次改用新方案。",
+		}, newline)
+		got := envelope.CleanMessages([]source.RawMessage{{Role: "user", Text: raw}}, cfg.EnvelopeRules, cfg.ScopeExtractRegexes)[0]
+		if got.CleanText != "我决定了，这次改用新方案。" || got.AuthorKind != envelope.AuthorHuman || got.QuotedContext != "" {
+			t.Fatalf("leaked opening for %q: %+v", newline, got)
+		}
+	}
+}

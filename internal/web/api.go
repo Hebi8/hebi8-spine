@@ -13,6 +13,7 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/record"
 	"github.com/Hebi8/hebi8-spine/internal/source"
+	"github.com/Hebi8/hebi8-spine/internal/syncer"
 	"github.com/Hebi8/hebi8-spine/pkg/opening"
 	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
@@ -103,7 +104,10 @@ func (s *server) open(w http.ResponseWriter, r *http.Request) {
 	}
 	rendered := opening.Rendered{Scope: scope, Domain: domain, Mode: "off", SnapshotRev: st.Rev}
 	if a.InjectMode != "off" {
-		rendered = opening.Render(&lens, st, opening.Options{Scope: scope, Domain: domain, Mode: mode, NodeName: s.node.NodeName, Now: now})
+		rendered = opening.Render(&lens, st, opening.Options{
+			Scope: scope, Domain: domain, Mode: mode, NodeName: s.node.NodeName,
+			OnlineStatus: syncer.OnlineStatus(s.paths, cfg, now.UnixMilli()), Now: now,
+		})
 	}
 	reply(w, struct {
 		opening.Rendered
@@ -117,7 +121,7 @@ func (s *server) update(a config.WebAccount) (*config.Config, error) {
 	defer s.mu.Unlock()
 	if a.Discovered {
 		for _, old := range s.cfg.WebAccounts {
-			if old.Provider == a.Provider && old.AccountKey == a.AccountKey {
+			if old.Provider == a.Provider && old.AccountKey == a.AccountKey && !old.CanFillLabel(a) {
 				return s.cfg, nil
 			}
 		}

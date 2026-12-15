@@ -129,3 +129,40 @@ test("navigation cancels pending sync and drops stale acknowledgements", async (
   await previous;
   assert.deepEqual(errors, []);
 });
+
+test("hydrated profile menus fill a label without changing the account key", async () => {
+  for (const selector of ["profile menu", "个人资料菜单"]) {
+    const button = {innerText:"", getAttribute: name => name === "data-user-id" ? "stable" : null};
+    const root = {querySelector: query => query.includes(selector) ? button : null};
+    const identify = () => Spine.identity("chatgpt", Spine.accountSignal("chatgpt", "/", root));
+    const first = await identify();
+    assert.equal(first.label, "");
+    assert.notEqual(first.account_key, "chatgpt:default");
+    button.innerText = "Sketchbook";
+    assert.deepEqual(await identify(), {...first, label:"Sketchbook"});
+  }
+});
+
+test("incremental local windows retain adjacent anchors and skip acknowledged history", async () => {
+  const calls = [];
+  const archive = Spine.archive(async chat => calls.push(chat.messages.map(m => m.turn_key)), assert.fail);
+  async function upload(keys, global = false) {
+    archive.observe({
+      provider:"chatgpt", account_key:"main", conversation_id:"one",
+      messages:Array.from(keys, (turn_key, seq) => ({turn_key, seq, global_seq:global})),
+    }, false);
+    await archive.flush();
+  }
+  await upload("ab");
+  await upload("abcd");
+  await upload("abcd");
+  await upload("abcdef", true);
+  await upload("abcdefg", true);
+  assert.deepEqual(calls, [["a","b"], ["b","c","d"], ["a","b","c","d","e","f"], ["g"]]);
+  archive.reset();
+  await upload("cd");
+  await upload("ab");
+  await upload("abcd");
+  await upload("abcd");
+  assert.deepEqual(calls.slice(4), [["c","d"], ["a","b"], ["a","b","c","d"]]);
+});

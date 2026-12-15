@@ -37,6 +37,7 @@
 扩展在当前网页上观察消息，生成结束并静置 1.6 秒后提交增量。重开历史会话会补报已渲染的回合。只在手机上存在、从未打开或尚未加载到网页的内容无法采集。离线时不会把原片另存到浏览器，恢复连接后可在原页面重试或重新打开历史会话。未提供消息时间的页面采用本次采集时间。站点更新 DOM 后可能需要调整 `providers.js`。
 
 - 每个会话是 `$H8S_DATA_DIR/webchats/<provider>/<safe_account>/<safe_conversation>.jsonl` 下的明文原片，保留注入块和原始元数据。路径段中不适合作文件名的键会转为摘要。`id` 对应物理行，`turn_key` 用来去重，`seq` 记录显示顺序。纯追加保留旧字节，定稿修订按原行号原子替换。`jsonl://...#L<n>` 锚点相对于 `webchats/`。
+- 长会话分段加载时，扩展优先使用页面提供的全局回合序号。只有局部序号时，扩展会随增量附上相邻的已知消息，服务端按重叠的 `turn_key` 对齐。没有重叠且缺少更早时间证据时，整段按采集顺序追加，无法推断真实先后。
 - `archive_only` 跳过整个会话，保留原片。改回 `compile` 后，未编译的历史可在下次扫描进入原有静置窗口、提取门控和折叠流程。切换策略不会抹去以前已编译的结论。编译前会剥离注入块。
 - 默认 `h8c` 主源继续使用 `control.sock`，并在 Stage 1 追加本地网页源。主源不可用时仍会报告主源错误。无 `h8c` 的单机可将 `source.driver` 设为 `jsonl` 并将 `source.jsonl_dir` 指向该网页原片目录。完整编译沿用已配置的冷路径模型。现有边缘同步只传操作与快照，网页原片和账号表留在本机。
 
@@ -49,7 +50,7 @@
 | `GET /api/v1/state` | 有效账号路由、可选域、当前修订、待批提案、可编辑心核及配额 |
 | `GET /api/v1/open` | 用 `provider` 与 `account_key` 选择账号，或传 `scope`、`domain` 自定义透镜。`mode` 可为 `interactive` 或 `worker`。返回 `xml`、`characters`、`estimated_tokens` 和 `snapshot_rev` |
 | `PUT /api/v1/accounts` | 每次提交一条完整账号规则。仅发现时传身份、标签及 `discovered: true`，保留已有设置 |
-| `POST /api/v1/webchats/sync` | `provider`、`account_key`、`account_label`、`conversation_id`、`title`、`model`、`updated_at_ms` 和 `messages`。每条含 `id` 或 `turn_key`，以及 `seq`、`role`、`text`、`time_ms` |
+| `POST /api/v1/webchats/sync` | `provider`、`account_key`、`account_label`、`conversation_id`、`title`、`model`、`updated_at_ms` 和 `messages`。每条含 `id` 或 `turn_key`，以及 `seq`、`role`、`text`、`time_ms`。全局序号另标 `global_seq: true`，省略时按局部序号合并 |
 | `PUT /api/v1/core` | `target_file` 仅允许 `self.md` 或 `counterpart.md`，另传 `content` 和可选的 `expected_updated_at` |
 | `POST /api/v1/proposals/verdict` | `target_id`、`expected_created_at`、`verdict`（`approve` 或 `reject`）和可选的 `reason` |
 

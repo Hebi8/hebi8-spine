@@ -364,14 +364,6 @@ func runOpen(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	}
 
 	node := config.ResolveNodeIdentity(cfg)
-	onlineStatus := "local"
-	if cfg.Topology == config.TopologyHubEdge {
-		onlineStatus = "offline-cache"
-		if syncSt, ok, _ := syncer.ReadState(paths.SyncStateFile()); ok && now.UnixMilli()-syncSt.LastSyncedAt <= syncer.SyncStaleIntervalMs {
-			onlineStatus = "online"
-		}
-	}
-
 	rendered := opening.Render(cfg, st, opening.Options{
 		Mode:         mode,
 		Scope:        scopeInfo.Scope,
@@ -379,7 +371,7 @@ func runOpen(ctx context.Context, paths config.Paths, args []string, stdout io.W
 		StackTokens:  scopeInfo.StackTokens,
 		MatchedFiles: scopeInfo.MatchedFiles,
 		NodeName:     node.NodeName,
-		OnlineStatus: onlineStatus,
+		OnlineStatus: syncer.OnlineStatus(paths, cfg, now.UnixMilli()),
 		Now:          now,
 	})
 

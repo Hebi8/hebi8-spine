@@ -270,6 +270,7 @@ async function smoke(dir) {
       console.log(host, "first and second turns + archive OK");
     }
     assert.equal((await state()).accounts.length,4);
+    await require("./current.cjs")({ctx, archive, state, until, shadow});
 
     await chat.goto("https://chatgpt.com/c/mobile");
     await chat.evaluate(() => {

@@ -140,6 +140,11 @@ func (c *Config) WebRoute(provider, key string) WebAccount {
 	return route
 }
 
+// CanFillLabel lets a hydrated profile complete a previously anonymous discovery.
+func (a WebAccount) CanFillLabel(next WebAccount) bool {
+	return a.Discovered && next.Discovered && a.Label == "" && next.Label != ""
+}
+
 // UpsertWebAccount patches only the relevant route in the on-disk JSON. Keep
 // unrelated keys (including fields from newer clients) and never persist flags.
 func UpsertWebAccount(path string, a WebAccount) (*Config, error) {
@@ -172,7 +177,7 @@ func UpsertWebAccount(path string, a WebAccount) (*Config, error) {
 	for ; i < len(cfg.WebAccounts); i++ {
 		existing := cfg.WebAccounts[i]
 		if existing.Provider == a.Provider && existing.AccountKey == a.AccountKey {
-			if a.Discovered || a == existing {
+			if a == existing || (a.Discovered && !existing.CanFillLabel(a)) {
 				return cfg, nil
 			}
 			if a.Label == "" {

@@ -12,6 +12,27 @@ import (
 	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
 
+func TestWebRevisionWithoutNewMessages(t *testing.T) {
+	paths, cfg := setupTestEnv(t)
+	const now int64 = 1796400000000
+	const key = "jsonl:chatgpt/main/thread.jsonl"
+	fs := newFakeSource()
+	fs.sourceID = "jsonl"
+	fs.messages[key] = []source.RawMessage{{ID: 1, Seq: 0, Role: "user", Text: "看看", Time: now - 3600000}}
+	web := &source.WebLens{Scope: "workspace:general", Domain: "work"}
+	fs.candidates = []source.SessionCandidate{{Ref: source.SessionRef{NodeID: "local", SessionKey: key}, MessageCount: 1, UpdatedAtMs: now - 3600000, Web: web}}
+	for i, rev := range []int64{10, 11, 11} {
+		web.Revision = rev
+		fs.revByKey[key] = rev
+		if _, err := compile.Run(t.Context(), paths, cfg, compile.Options{Reader: fs, Generator: &fakeGenerator{}, NowMs: now}); err != nil {
+			t.Fatal(err)
+		}
+		if got := fs.countLoads(key); got != min(i+1, 2) {
+			t.Fatalf("run %d: loaded %d times", i+1, got)
+		}
+	}
+}
+
 func TestWebChatIncrementalCompile(t *testing.T) {
 	paths, cfg := setupTestEnv(t)
 	const now int64 = 1796400000000

@@ -3,12 +3,13 @@
 (() => {
   const provider = Spine.providers[location.hostname];
   const send = Spine.message;
-  let editor, hint, account, signal, path;
+  const currentRoute = () => location.pathname + location.search;
+  let editor, hint, account, signal, path, routeURL;
   let head, staleHead;
   let generation = 0;
   let sent = false;
   let pending = false;
-  let composing = false;
+  let composing, lastCompositionEnd = -Infinity;
   let fallbackID, firstSeen;
   let offline = "连接中";
   let schedule;
@@ -74,11 +75,12 @@
 
   async function manual() {
     const target = editor;
+    const start = currentRoute();
     const id = generation;
     const original = Spine.readEditor(target);
     try {
       const result = await send("open", {key: account.route.account_key});
-      if (id !== generation || !sameUser() || !target.isConnected || original !== Spine.readEditor(target)) return;
+      if (id !== generation || start !== currentRoute() || !sameUser() || !target.isConnected || original !== Spine.readEditor(target)) return;
       if (!result.xml) return capsule.status("已关闭注入");
       if (Spine.prepend(target, result.xml)) capsule.close();
       else capsule.status("已注入");
@@ -90,12 +92,13 @@
   // Only delay a trusted first send when auto is armed. Re-check the account,
   // editor and route after the asynchronous read before touching the draft.
   async function submit(event) {
-    if (!event.isTrusted || composing || event.isComposing || event.keyCode === 229) return;
+    if (!event.isTrusted || event.isComposing || event.keyCode === 229) return;
     const target = Spine.editor(provider);
-    if (!target) return;
+    if (!target || target === composing) return;
     let button;
     if (event.type === "keydown") {
-      if (event.key !== "Enter" || event.shiftKey || event.altKey || !target.contains(event.target)) return;
+      if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey || event.repeat ||
+          performance.now() - lastCompositionEnd < 80 || !target.contains(event.target) || Spine.completionOpen(target)) return;
       button = Spine.sendButton(provider);
     } else {
       button = event.target.closest(Spine.sendSelector(provider));
@@ -107,8 +110,8 @@
       return;
     }
     const original = Spine.readEditor(target);
-    const start = location.pathname;
-    if (!original.trim() || !Spine.firstTurn(provider, start, Spine.firstMessage(provider), sent)) return;
+    const start = currentRoute();
+    if (!original.trim() || !Spine.firstTurn(provider, location.pathname, Spine.firstMessage(provider), sent)) return;
     if (account?.route.inject_mode !== "auto" || !sameUser() || Spine.hasOpening(original)) {
       sent = true;
       if (!account) capsule.status(offline);
@@ -129,8 +132,8 @@
         }),
       ]);
       if (id === generation && result.account.inject_mode === "auto" && result.account.account_key === key &&
-          start === location.pathname && sameUser() && target.isConnected && !Spine.firstMessage(provider) &&
-          original === Spine.readEditor(target) && !composing) {
+          start === currentRoute() && sameUser() && target.isConnected && !Spine.firstMessage(provider) &&
+          original === Spine.readEditor(target) && target !== composing) {
         Spine.prepend(target, result.xml);
         // Let rich editors reconcile the DOM with their transaction state.
         await new Promise(resolve => setTimeout(resolve, 0));
@@ -141,7 +144,7 @@
       clearTimeout(timeout);
       pending = false;
     }
-    if (!target.isConnected || start !== location.pathname || composing || Spine.firstMessage(provider)) return;
+    if (!target.isConnected || start !== currentRoute() || target === composing || Spine.firstMessage(provider)) return;
     if (!sameUser() || key !== account?.route.account_key) return capsule.status("账号已切换，请重新发送");
     const draft = Spine.readEditor(target);
     if (draft !== original && !Spine.hasOpening(draft)) return;
@@ -151,7 +154,7 @@
   }
 
   function collect() {
-    if (!account || staleHead || !document.body || location.pathname !== path) return;
+    if (!account || staleHead || !document.body || currentRoute() !== routeURL) return;
     const streaming = Spine.streaming(provider);
     const messages = streaming ? [] : Spine.turns(provider);
     let conversation = Spine.conversation(provider, path);
@@ -164,10 +167,9 @@
     }
     if (!conversation) return;
     const {account_key, label} = account.route;
-    const model = document.querySelector('[data-testid="model-switcher-dropdown-button"], [data-testid="model-selector-dropdown"], .model-selector');
     archive.observe({
       provider, account_key, account_label: label || "", conversation_id: conversation,
-      title: document.title, model: model?.innerText.trim() || "", messages,
+      title: document.title, model: Spine.model(provider), messages,
     }, streaming);
   }
 
@@ -178,8 +180,8 @@
     const accountChanged = signal?.id !== next.id || signal?.fallback !== next.fallback;
     // History navigation and user switches can leave the old transcript
     // mounted under the new URL/profile until the next view finishes loading.
-    const navigated = path !== location.pathname;
-    const leavingThread = navigated && path && Spine.conversation(provider, path);
+    const navigated = routeURL !== currentRoute();
+    const leavingThread = path && path !== location.pathname && Spine.conversation(provider, path);
     if (leavingThread || (accountChanged && signal && (signal.id || signal.fallback !== next.fallback))) {
       staleHead = head;
     }
@@ -187,6 +189,7 @@
     head = first && {node: first, text: first.textContent};
     if (navigated) {
       path = location.pathname;
+      routeURL = currentRoute();
       sent = !!Spine.conversation(provider, path);
       fallbackID = firstSeen = null;
       archive.reset();
@@ -195,13 +198,12 @@
     const found = Spine.editor(provider);
     if (found !== editor) {
       editor = found;
-      composing = false;
       resize.disconnect();
       if (editor) resize.observe(editor);
     }
     capsule.position(editor);
     if (!editor && !first) return;
-    if (accountChanged) identify(next);
+    if (accountChanged || (!signal.label && next.label)) identify(next);
     else if (navigated && !sent) configure("route");
     else collect();
   }
@@ -213,12 +215,21 @@
   });
   observer.observe(document, {
     childList: true, subtree: true, characterData: true, attributes: true,
-    attributeFilter: ["aria-label", "data-is-streaming", "data-user-id", "data-account-id", "data-message-id"],
+    attributeFilter: [
+      "aria-label", "data-is-streaming", "data-user-id", "data-account-id", "data-message-id", "data-turn-id",
+      "data-talvt-turn-state", "data-response-body", "data-dil-message-id", "data-accepted-prompt-id", "data-chatgpt-search-unit-key",
+    ],
   });
   window.addEventListener("compositionstart", event => {
-    if (editor?.contains(event.target)) composing = true;
+    const target = Spine.editor(provider);
+    if (target?.contains(event.target)) composing = target;
   }, true);
-  window.addEventListener("compositionend", () => { composing = false; }, true);
+  window.addEventListener("compositionend", event => {
+    if (!composing?.contains(event.target) && !Spine.editor(provider)?.contains(event.target)) return;
+    composing = null;
+    // Some IMEs commit before dispatching a non-composing Enter.
+    lastCompositionEnd = performance.now();
+  }, true);
   window.addEventListener("keydown", event => {
     if (event.key === "Enter") submit(event);
   }, true);

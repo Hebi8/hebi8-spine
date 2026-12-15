@@ -34,6 +34,7 @@ func TestWebRouteDiscoveryAndDefaults(t *testing.T) {
 		}
 		return c.WebRoute(a.Provider, a.AccountKey)
 	}
+	set(config.WebAccount{Provider: a.Provider, AccountKey: a.AccountKey, Discovered: true})
 	set(a)
 	if r := set(config.WebAccount{Provider: "*", AccountKey: "*", InjectMode: "auto"}); r.InjectMode != "auto" || r.Label != "Art" || !r.Discovered {
 		t.Fatal(r)

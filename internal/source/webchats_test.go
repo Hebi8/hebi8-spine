@@ -125,7 +125,9 @@ func TestWebChatPathsAndConcurrentSync(t *testing.T) {
 	for i := range 10 {
 		wg.Go(func() {
 			c := chat
-			c.Messages = []source.WebMessage{{TurnKey: fmt.Sprint(i % 5), Role: "user", Text: "duplicate", Seq: int64(i % 5)}}
+			// Each independent upload has the provider's absolute position.
+			key := fmt.Sprint(i % 5)
+			c.Messages = []source.WebMessage{{TurnKey: key, Role: "user", Text: key, Seq: int64(i % 5), GlobalSeq: true}}
 			if _, err := source.SyncWebChat(paths, cfg, c); err != nil {
 				t.Error(err)
 			}
@@ -142,8 +144,61 @@ func TestWebChatPathsAndConcurrentSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, m := range b.Messages {
-		if m.Seq != int64(i) || guard.ValidateAuthorityAnchor(m.Anchor, false) != nil {
+		if m.Seq != int64(i) || m.Text != fmt.Sprint(i) || guard.ValidateAuthorityAnchor(m.Anchor, false) != nil {
 			t.Fatal(m)
 		}
 	}
+}
+
+func TestWebChatVirtualWindows(t *testing.T) {
+	paths := config.Paths{DataDir: t.TempDir()}
+	cfg := config.DefaultConfig("companion")
+	chat := source.WebChat{WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "main", ConversationID: "windows"}}
+	syncWindow := func(keys, want string, global bool) {
+		t.Helper()
+		chat.Messages = nil
+		for i, k := range keys {
+			chat.Messages = append(chat.Messages, source.WebMessage{TurnKey: string(k), Role: "user", Text: string(k), Seq: int64(i), GlobalSeq: global})
+		}
+		if _, err := source.SyncWebChat(paths, cfg, chat); err != nil {
+			t.Fatal(err)
+		}
+		reader := source.NewJSONLReader(paths.WebChatsDir()).WithWebRoutes(cfg)
+		cs, err := reader.ScanCandidates(t.Context(), 0)
+		if err != nil || len(cs) != 1 {
+			t.Fatal(cs, err)
+		}
+		batch, err := reader.LoadMessages(t.Context(), cs[0].Ref, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		for i, m := range batch.Messages {
+			if m.Seq != int64(i) {
+				t.Fatalf("window %s: seq %d at %d", keys, m.Seq, i)
+			}
+			got += m.Text
+			if m.Text == "c" && m.Anchor != "jsonl://chatgpt/main/windows.jsonl#L1" {
+				t.Fatal("moved physical line", m)
+			}
+		}
+		if got != want {
+			t.Fatalf("window %s: got %s, want %s", keys, got, want)
+		}
+		if n, err := source.SyncWebChat(paths, cfg, chat); n != 0 || err != nil {
+			t.Fatalf("repeat %s: changed %d, %v", keys, n, err)
+		}
+	}
+	syncWindow("cd", "cd", false)
+	syncWindow("gh", "cdgh", false)
+	syncWindow("abc", "abcdgh", false)
+	syncWindow("defg", "abcdefgh", false)
+	syncWindow("hi", "abcdefghi", false)
+	syncWindow("ef", "abcdefghi", false)
+	// A previously unindexed viewport can already occupy the positions
+	// reported by a later, fully hydrated but non-overlapping window.
+	syncWindow("jk", "abcdefghijk", true)
+	// Once the whole transcript is loaded, its relative order supersedes
+	// the provisional append order of disjoint local windows.
+	syncWindow("jkabcdefghi", "jkabcdefghi", false)
 }

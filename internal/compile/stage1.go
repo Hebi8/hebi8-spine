@@ -579,10 +579,10 @@ func processCandidateSession(
 				}
 			} else {
 				if len(newerMsgs) == 0 {
-					// B2: Confirmed zero new messages despite list metadata change -> advance observed watermark.
+					// A metadata-only rewrite can change the file revision without advancing time.
 					if !dryRun {
-						if cand.UpdatedAtMs > prev.LastMsgTime {
-							if err := advanceEpisodeLastMsgTime(ctx, w, reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey, prev.FirstSeq, cand.UpdatedAtMs); err != nil {
+						if cand.UpdatedAtMs > prev.LastMsgTime || fullBatch.Rev != prev.ContentRev {
+							if err := advanceEpisodeMetadata(ctx, w, reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey, prev.FirstSeq, cand.UpdatedAtMs, fullBatch.Rev); err != nil {
 								return false, err
 							}
 						}
@@ -1403,12 +1403,12 @@ func upsertSkippedEpisode(
 	return sourceRewritten, nil
 }
 
-func advanceEpisodeLastMsgTime(ctx context.Context, w *store.Writer, sourceID, nodeID, sessionKey string, firstSeq, newLastMsgTime int64) error {
+func advanceEpisodeMetadata(ctx context.Context, w *store.Writer, sourceID, nodeID, sessionKey string, firstSeq, newLastMsgTime, rev int64) error {
 	_, err := w.DB().ExecContext(ctx, `
 UPDATE episodes
-SET last_msg_time = max(last_msg_time, ?)
+SET last_msg_time = max(last_msg_time, ?), content_rev = ?
 WHERE source_id = ? AND node_id = ? AND session_key = ? AND first_seq = ?;`,
-		newLastMsgTime, sourceID, nodeID, sessionKey, firstSeq)
+		newLastMsgTime, rev, sourceID, nodeID, sessionKey, firstSeq)
 	return err
 }
 

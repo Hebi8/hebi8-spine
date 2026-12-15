@@ -39,12 +39,19 @@ Spine.archive = function archive(send, failed, delay = 1600) {
     if (!chat || session.sending) return;
     clearTimeout(timer);
     session.pending = null;
-    const messages = chat.messages.filter(m => session.receipts.get(m.turn_key) !== JSON.stringify(m));
+    // Keep an unchanged neighbor beside a new local run so the bridge can
+    // place it even when the viewport contains only part of the transcript.
+    const newLocal = m => m && !m.global_seq && !session.receipts.has(m.turn_key);
+    // A complete view can establish the order of previously disjoint fragments.
+    const reordered = chat.messages.length >= session.receipts.size && chat.messages.some(m =>
+      !m.global_seq && session.receipts.has(m.turn_key) && session.receipts.get(m.turn_key).seq !== m.seq);
+    const messages = reordered ? chat.messages : chat.messages.filter((m, i, all) =>
+      session.receipts.get(m.turn_key)?.signature !== JSON.stringify(m) || newLocal(all[i-1]) || newLocal(all[i+1]));
     if (!messages.length) return;
     session.sending = true;
     try {
       await send({...chat, messages, updated_at_ms: Date.now()});
-      for (const m of messages) session.receipts.set(m.turn_key, JSON.stringify(m));
+      for (const m of messages) session.receipts.set(m.turn_key, {seq:m.seq, signature:JSON.stringify(m)});
     } catch (error) {
       if (session === current) {
         session.signature = null;

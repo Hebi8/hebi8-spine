@@ -79,6 +79,17 @@ func ReadState(path string) (SyncState, bool, error) {
 	return st, true, nil
 }
 
+// OnlineStatus derives the opening coordinate from local sync state only.
+func OnlineStatus(paths config.Paths, cfg *config.Config, nowMs int64) string {
+	if cfg.Topology != config.TopologyHubEdge {
+		return "local"
+	}
+	if st, ok, _ := ReadState(paths.SyncStateFile()); ok && nowMs-st.LastSyncedAt <= SyncStaleIntervalMs {
+		return "online"
+	}
+	return "offline-cache"
+}
+
 // WriteState atomically persists sync.state.json with 0600 permissions.
 func WriteState(path string, st SyncState) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
