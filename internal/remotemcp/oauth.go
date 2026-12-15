@@ -88,7 +88,7 @@ func (a *authorization) register(w http.ResponseWriter, r *http.Request) {
 // A resource indicator is optional, but never names a different audience.
 func (a *authorization) resourceOK(values url.Values) bool {
 	v, ok := values["resource"]
-	return !ok || (len(v) == 1 && v[0] == a.state.Issuer+"/mcp")
+	return !ok || len(v) == 1 && (v[0] == "" || strings.TrimSuffix(v[0], "/") == a.state.Issuer+"/mcp")
 }
 
 func (a *authorization) start(w http.ResponseWriter, r *http.Request) {
@@ -114,9 +114,13 @@ func (a *authorization) start(w http.ResponseWriter, r *http.Request) {
 	}
 	maps.DeleteFunc(a.forms, func(_ string, f approval) bool { return !now.Before(f.until) })
 	if len(a.forms) >= 256 {
-		a.mu.Unlock()
-		oauthError(w, 429, "temporarily_unavailable")
-		return
+		var oldest string
+		for id, pending := range a.forms {
+			if oldest == "" || pending.until.Before(a.forms[oldest].until) {
+				oldest = id
+			}
+		}
+		delete(a.forms, oldest)
 	}
 	a.forms[csrf] = form
 	secure := strings.HasPrefix(a.state.Issuer, "https://")

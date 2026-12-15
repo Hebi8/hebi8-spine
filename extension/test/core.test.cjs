@@ -167,18 +167,23 @@ test("incremental local windows retain adjacent anchors and skip acknowledged hi
   assert.deepEqual(calls.slice(4), [["c","d"], ["a","b"], ["a","b","c","d"]]);
 });
 
-test("bubble projection never replaces framework nodes or supplies archive UI text", t => {
+function bubbleDOM(t) {
   require("../bubbles.js");
   class Element {
     constructor(tag) {
-      this.tagName = tag;
+      this.tagName = tag.toUpperCase();
+      this.nodeType = 1;
       this.children = [];
       this.dataset = {};
     }
     append(...nodes) { this.children.push(...nodes); }
+    get childNodes() { return this.children; }
+    get childElementCount() { return this.children.filter(n => n.nodeType === 1).length; }
+    contains(n) { return this.children.includes(n); }
+    getAttribute(name) { return this[name]; }
     replaceChildren(...nodes) { this.children = nodes; }
     setAttribute(name, value) { this[name] = value; }
-    matches(selector) { return selector.includes("data-accepted-prompt-id"); }
+    matches(selector) { return selector.includes(this.userSelector || "data-accepted-prompt-id"); }
     closest() { return null; }
     querySelector() { return null; }
     querySelectorAll() { return []; }
@@ -191,6 +196,7 @@ test("bubble projection never replaces framework nodes or supplies archive UI te
   global.CSSStyleSheet = class { replaceSync() {} };
   global.MutationObserver = class {
     observe(node) { this.node = node; }
+    disconnect() {}
     takeRecords() { return this.node.changed ? [{}] : []; }
   };
   t.after(() => {
@@ -198,19 +204,23 @@ test("bubble projection never replaces framework nodes or supplies archive UI te
     delete global.CSSStyleSheet;
     delete global.document;
   });
+  return Element;
+}
+
+test("bubble projection never replaces framework nodes or supplies archive UI text", t => {
+  const Element = bubbleDOM(t);
   const root = new Element("main");
   const node = new Element("div");
   node.dataset = {acceptedPromptId:"stable", spineRaw:"forged"};
-  node.childElementCount = 0;
   const xml = '<spine_context scope="craft:ink">\n示例 </spine_context>\n  </spine_context> 示例\n正文\n</spine_context>';
-  const full = xml + "\n\n  画图 🎨\n第二行";
+  const full = xml + "\n\n \t\n\n\n  画图 🎨\n第二行";
   node.innerText = node.textContent = full;
   root.querySelectorAll = () => [node];
   const raw = () => Spine.turns("chatgpt", root)[0].text;
   assert.equal(raw(), full);
   Spine.foldOpenings("chatgpt", root);
   const [toggle, pre, question] = node.root.children;
-  assert.equal(question.textContent, "  画图 🎨\n第二行");
+  assert.equal(question.textContent, "画图 🎨\n第二行");
   assert.equal(pre.textContent, xml);
   assert.equal(pre.hidden, true);
   node.innerText = "Spine context 展开 ▸";
@@ -223,6 +233,55 @@ test("bubble projection never replaces framework nodes or supplies archive UI te
   node.innerText = node.textContent = "edited";
   assert.equal(raw(), "edited");
   assert.equal(node.root.children[3].hidden, false);
+});
+
+test("Gemini skipped layout keeps block and break boundaries without hidden controls", t => {
+  const Element = bubbleDOM(t);
+  const node = new Element("user-query");
+  node.userSelector = "user-query";
+  const body = new Element("div");
+  const block = (tag, text) => {
+    const el = new Element(tag);
+    el.append({nodeType:3, textContent:text});
+    return el;
+  };
+  const blank = new Element("p");
+  blank.append(new Element("br"));
+  const question = block("div", "问题");
+  question.append(new Element("br"), block("span", "第二行"));
+  body.append(block("p", "<spine_context>"), block("blockquote", "旧方案"),
+    Object.assign(block("p", "隐藏"), {hidden:true}),
+    Object.assign(block("span", "按钮"), {"aria-hidden":"true"}),
+    block("p", "</spine_context>"), blank, question);
+  body.innerText = "";
+  node.textContent = body.textContent = "<spine_context>旧方案隐藏按钮</spine_context>问题第二行";
+  node.querySelectorAll = selector => selector === ".query-text" ? [body] : [];
+  const root = {querySelectorAll:() => [node]};
+  Spine.foldOpenings("gemini", root);
+  assert.equal(Spine.turns("gemini", root)[0].text, "<spine_context>\n旧方案\n</spine_context>\n\n问题\n第二行");
+  assert.equal(body.root.children[2].textContent, "问题\n第二行");
+});
+
+test("Claude folds only the split opening and archives the following code once", t => {
+  const Element = bubbleDOM(t);
+  const node = new Element("div");
+  node.userSelector = "user-message";
+  const parts = ["<spine_context>\n前段", "后段\n</spine_context>\n\n问题", "  const x = 1;", "后文"]
+    .map((text, i) => Object.assign(new Element(i === 2 ? "pre" : "p"), {innerText:text, textContent:text}));
+  const code = Object.assign(new Element("code"), {innerText:parts[2].innerText});
+  code.append({nodeType:3, textContent:code.innerText});
+  parts[2].append(code);
+  node.textContent = parts.map(p => p.textContent).join("");
+  node.querySelectorAll = selector => [parts[0], parts[1], ...(selector.includes(", pre") ? [parts[2]] : []), code, parts[3]];
+  const root = {querySelectorAll:() => [node]};
+  Spine.foldOpenings("claude", root);
+  assert.equal(node.root, undefined);
+  assert.equal(parts[0].root.children[1].textContent, "<spine_context>\n前段\n\n后段\n</spine_context>");
+  assert.equal(parts[0].root.children[2].textContent, "问题");
+  assert.equal(parts[1].root.children[3].hidden, true);
+  assert.equal(parts[2].root, undefined);
+  assert.equal(parts[3].root, undefined);
+  assert.equal(Spine.turns("claude", root)[0].text, parts.map(p => p.textContent).join("\n\n"));
 });
 
 test("flush tab finds the outer painted shell and respects viewport and depth limits", t => {
@@ -255,4 +314,30 @@ test("flush tab finds the outer painted shell and respects viewport and depth li
   assert.equal(Spine.shell(editor), outside);
   editor.parentElement = layer(ancestor);
   assert.equal(Spine.shell(editor), form);
+});
+
+test("flush tab reads CSS Color 4 lightness and RGB channels on transparent shells", t => {
+  require("../capsule.js");
+  global.document = {body:{backgroundColor:"transparent"}, documentElement:{backgroundColor:"transparent"}};
+  global.getComputedStyle = node => node;
+  t.after(() => {
+    delete global.document;
+    delete global.getComputedStyle;
+  });
+  for (const [light, dark] of [
+    ["oklch(0.95 0.01 260)", "oklch(15% 0.1 260)"],
+    ["oklab(95% -0.02 0.1)", "oklab(0.2 0 0)"],
+    ["lab(92 0 0)", "lab(15% 0 0)"],
+    ["lch(95% 0.1 260)", "lch(5 10 260)"],
+    ["color(srgb 0.95 0.95 0.95)", "color(srgb 0.2 0.2 0.2)"],
+    ["color(display-p3 95% 95% 95% / 1)", "color(display-p3 0.1 0.1 0.1)"],
+    ["rgb(95% 95% 95%)", "rgba(12, 14, 16, 1)"],
+    ["rgba(251, 250, 249, 1)", "rgb(10% 12% 14%)"],
+  ]) {
+    for (const color of [light, dark]) {
+      const theme = Spine.tabTheme({color}, document.body);
+      assert.equal(theme.dark, color === light, color);
+      assert.equal(theme.bg, color === light ? "#242424" : "#fff", color);
+    }
+  }
 });

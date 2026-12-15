@@ -134,6 +134,18 @@ async function shadow(page, control, option) {
   }
 }
 
+async function bubbleNodes(client) {
+  const {root} = await client.send("DOM.getDocument", {depth:-1, pierce:true});
+  function find(n) {
+    if (n.shadowRoots?.[0].children?.[0]?.nodeName === "BUTTON") return n.shadowRoots[0];
+    for (const child of n.children || []) {
+      const found = find(child);
+      if (found) return found;
+    }
+  }
+  return find(root)?.children;
+}
+
 async function checkBubble(page, provider, original) {
   const client = await page.context().newCDPSession(page);
   const worlds = [];
@@ -150,20 +162,9 @@ async function checkBubble(page, provider, original) {
       expression:`Spine.turns("${provider}")[0].text`,returnByValue:true});
     return result.value;
   }
-  async function inspect() {
-    const {root} = await client.send("DOM.getDocument", {depth:-1, pierce:true});
-    function find(n) {
-      if (n.shadowRoots?.[0].children?.[0]?.nodeName === "BUTTON") return n.shadowRoots[0];
-      for (const child of n.children || []) {
-        const found = find(child);
-        if (found) return found;
-      }
-    }
-    return find(root)?.children;
-  }
   try {
     for (const expanded of [false,true,false]) {
-      const [button, pre, body] = await inspect();
+      const [button, pre, body] = await bubbleNodes(client);
       assert.match(button.children[0].children[0].nodeValue, /Spine context · workspace:general \(\d+字\)/);
       assert.equal(button.children[1].children[0].nodeValue, expanded ? "收起 ▾" : "展开 ▸");
       assert.equal(pre.attributes.includes("hidden"), !expanded);
@@ -407,7 +408,7 @@ async function smoke(dir) {
       console.log(host, "first and second turns + archive + Trusted Types folding OK");
     }
     assert.equal((await state()).accounts.length,4);
-    await require("./current.cjs")({ctx, archive, state, until, shadow});
+    await require("./current.cjs")({ctx, archive, state, until, shadow, bubbleNodes});
 
     await chat.goto("https://chatgpt.com/c/mobile");
     await chat.evaluate(() => {

@@ -13,13 +13,23 @@
     return shell || editor.closest("fieldset, form") || editor;
   };
 
+  function lightInk(color) {
+    const [space, ...values] = color.slice(0, -1).split(/[(,\s/]+/);
+    const channel = (v, scale) => parseFloat(v) / (v.endsWith("%") ? 100 : scale);
+    if (space === "oklch" || space === "oklab") return channel(values[0], 1) > .6;
+    if (space === "lch" || space === "lab") return channel(values[0], 100) > .6;
+    // color() starts with a color space name (possibly containing digits).
+    if (space === "color") values.shift();
+    const [r,g,b] = values.slice(0, 3).map(v => channel(v, space === "color" ? 1 : 255));
+    return .2126*r + .7152*g + .0722*b > 145/255;
+  }
+
   Spine.tabTheme = (editor, shell) => {
     const frame = getComputedStyle(shell);
     const input = getComputedStyle(editor);
     const body = getComputedStyle(document.body);
     const ink = opaque(input.color) ? input.color : body.color;
-    const [r,g,b] = ink.match(/[\d.]+/g).map(Number);
-    const dark = .2126*r + .7152*g + .0722*b > 145;
+    const dark = lightInk(ink);
     const bg = [frame.backgroundColor, body.backgroundColor, getComputedStyle(document.documentElement).backgroundColor]
       .find(opaque) || (dark ? "#242424" : "#fff");
     return {bg, ink, dark, font:input.fontFamily || body.fontFamily, radius:parseFloat(frame.borderTopLeftRadius) || 0};

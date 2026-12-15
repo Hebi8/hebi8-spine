@@ -203,6 +203,45 @@ func TestDiscoveryAndRedirectURIs(t *testing.T) {
 	}
 }
 
+func TestApprovalFormCapacity(t *testing.T) {
+	f := setup(t)
+	c := f.registerClient(t, "none")
+	first, headers := f.consentForm(t, c)
+	path := "/oauth/authorize?" + authorizeQuery(c).Encode()
+	for i := 1; i < 256; i++ {
+		f.request(t, "GET", path, "", nil, 200)
+	}
+	last, h := f.consentForm(t, c)
+	if len(f.auth.forms) != 256 {
+		t.Fatal("wrong pending form count")
+	}
+	f.request(t, "POST", "/oauth/authorize", first.Encode(), headers, 403)
+	f.request(t, "POST", "/oauth/authorize", last.Encode(), h, 303)
+}
+
+func TestResourceAndEndpointAliases(t *testing.T) {
+	f := setup(t)
+	c := f.registerClient(t, "none")
+	q := authorizeQuery(c)
+	for _, invalid := range []string{"https://other.example/mcp/", issuer + "/mcp/other", issuer + "/mcp//", issuer + "/mcp?x"} {
+		q.Set("resource", invalid)
+		f.request(t, "GET", "/oauth/authorize?"+q.Encode(), "", nil, 400)
+	}
+	q.Set("resource", "")
+	q.Add("resource", issuer+"/mcp")
+	f.request(t, "GET", "/oauth/authorize?"+q.Encode(), "", nil, 400)
+	f.request(t, "POST", "/mcp/other", "", nil, 404)
+	f.request(t, "POST", "/mcp/", "", nil, 401)
+	for _, resource := range []string{"", issuer + "/mcp/"} {
+		q.Set("resource", resource)
+		f.request(t, "GET", "/oauth/authorize?"+q.Encode(), "", nil, 200)
+		args := f.approvalCode(t, c, "work")
+		args.Set("resource", resource)
+		pair := f.exchange(t, c, args, 200)
+		f.request(t, "POST", "/mcp/", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, bearer(pair.Access), 200)
+	}
+}
+
 func TestApprovalBindsClientRedirectProofAndResource(t *testing.T) {
 	f := setup(t)
 	c := f.registerClient(t, "none")

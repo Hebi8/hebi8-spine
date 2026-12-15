@@ -66,8 +66,39 @@ async function checkEnter(page, editor) {
   assert.equal(await editor.innerText(), "@Git");
 }
 
-module.exports = async function currentSites({ctx, archive, state, until, shadow}) {
+async function checkTheme(page, editor) {
+  for (const [light, dark] of [
+    ["oklch(95% .01 260)", "oklch(.15 .01 260)"],
+    ["color(srgb .95 .95 .95)", "color(srgb .1 .1 .1)"],
+    ["color(display-p3 .95 .95 .95)", "color(display-p3 .1 .1 .1)"],
+  ]) {
+    for (const color of [light, dark]) {
+      await editor.evaluate((el, ink) => {
+        el.style.color = ink;
+        window.dispatchEvent(new Event("resize"));
+      }, color);
+      const theme = await page.locator("#h8s-capsule").evaluate(el =>
+        ["--scheme","--bg"].map(key => el.style.getPropertyValue(key)));
+      assert.deepEqual(theme, color === light ? ["dark","#242424"] : ["light","#fff"], color);
+    }
+  }
+}
+
+module.exports = async function currentSites({ctx, archive, state, until, shadow, bubbleNodes}) {
   const page = await ctx.newPage();
+  const xml = '<spine_context profile="craft">\n  </spine_context> 示例\n旧方案\n</spine_context>';
+  async function checkFold(expected, question) {
+    const client = await ctx.newCDPSession(page);
+    try {
+      const [button, pre, body, slot] = await bubbleNodes(client);
+      assert.equal(button.attributes.includes("hidden"), false);
+      assert.ok(pre.attributes.includes("hidden") && slot.attributes.includes("hidden"));
+      assert.equal(pre.children[0].nodeValue, expected);
+      assert.equal(body.children[0].nodeValue, question);
+    } finally {
+      await client.detach();
+    }
+  }
   const rows = id => archive().filter(m => m.conversation_id === id);
   await page.route("https://**/*", route => {
     const host = new URL(route.request().url()).hostname;
@@ -88,6 +119,7 @@ module.exports = async function currentSites({ctx, archive, state, until, shadow
       await editor.focus();
       await page.waitForSelector("#h8s-capsule.active");
       assert.equal(await page.locator("#h8s-capsule").evaluate(el => el.style.getPropertyValue("--bg")), "#fff");
+      await checkTheme(page, editor);
     }
     if (!claude) {
       const account = (await state()).accounts.find(a => a.provider === "chatgpt" && !a.label);
@@ -122,12 +154,39 @@ module.exports = async function currentSites({ctx, archive, state, until, shadow
     assert.match(sent[0], /^<spine_context [\s\S]*<\/spine_context>\n\ntemporary$/);
     assert.match(sent[1], /^<spine_context [\s\S]*<\/spine_context>\n\nnormal$/);
     if (claude) {
-      await page.evaluate(() => {
-        history.pushState({}, "", "/chat/current");
-        document.querySelector("main").innerHTML = '<div data-testid="user-message" data-message-id="msg">normal</div>';
-      });
-      await until(() => rows("current").length === 1, "Claude archive");
-      assert.equal(rows("current")[0].model, "Studio");
+      const code = "  const x = 1;\n  print(x);";
+      for (const split of [false,true]) {
+        const id = split ? "split" : "current";
+        const opening = split ? xml.replace("示例\n", "示例\n\n") : xml;
+        const prefix = opening + "\n\n\n\n前文";
+        await page.evaluate(({id, split, prefix, code}) => {
+          history.pushState({}, "", "/chat/" + id);
+          const main = document.querySelector("main");
+          main.innerHTML = `<div data-testid="user-message" data-message-id="msg">
+            <p class="whitespace-pre-wrap" style="white-space:pre-wrap"></p>
+            <pre><code></code></pre>
+            <button><img width="24" height="24" alt="attachment"></button><p class="whitespace-pre-wrap">后文</p></div>`;
+          const first = main.querySelector("p");
+          first.textContent = prefix;
+          if (split) {
+            main.querySelector("code").className = "whitespace-pre-wrap";
+            const second = first.cloneNode();
+            const cut = prefix.indexOf("\n\n");
+            first.textContent = prefix.slice(0, cut);
+            second.textContent = prefix.slice(cut + 2);
+            first.after(second);
+          }
+          main.querySelector("code").textContent = code;
+        }, {id, split, prefix, code});
+        await until(() => rows(id).length === 1, "Claude archive " + id);
+        assert.equal(rows(id)[0].model, "Studio");
+        assert.equal(rows(id)[0].text, [prefix,code,"后文"].join("\n\n"));
+        await checkFold(opening, "前文");
+        for (const selector of ["pre code", "button img", "p:last-child"]) {
+          assert.ok(await page.locator("main " + selector).isVisible(), selector);
+        }
+      }
+      console.log("CSS Color 4 themes, Claude code, attachments and split openings OK");
     } else {
       await page.locator("main").evaluate(el => {
         el.innerHTML = '<div data-accepted-prompt-id="normal">normal</div>';
@@ -196,5 +255,42 @@ module.exports = async function currentSites({ctx, archive, state, until, shadow
   assert.deepEqual(history.map(m => m.turn_key), ["user:prompt","assistant:reply","user:middle","assistant:middle","assistant:image"]);
   assert.equal(new Set(history.map(m => m.seq)).size, 5);
   console.log("Gemini off-screen text, thought controls, attachments and overlapping windows OK");
+  await page.goto("https://gemini.google.com/u/2/app/paragraphs");
+  await page.locator("main").evaluate((el, xml) => {
+    const holder = document.createElement("div");
+    holder.className = "conversation-container";
+    holder.style.cssText = "content-visibility:auto;contain-intrinsic-size:100px";
+    holder.innerHTML = `<user-query><div class="query-content">
+      <span class="user-query-bubble-with-background" style="display:block" data-turn-id="visible">
+        <div class="query-text"></div>
+      </span><button>编辑提示</button></div></user-query>`;
+    for (const line of (xml + "\n\n提问").split("\n")) {
+      const p = document.createElement("p");
+      p.className = "query-text-line";
+      p.append(line || document.createElement("br"));
+      holder.querySelector(".query-text").append(p);
+    }
+    const spacer = document.createElement("div");
+    spacer.style.height = "20000px";
+    const skipped = holder.cloneNode(true);
+    skipped.querySelector("span").dataset.turnId = "skipped";
+    el.replaceChildren(holder, spacer, skipped);
+  }, xml);
+  await page.waitForFunction(() => {
+    const [shown, skipped] = document.querySelectorAll(".query-text");
+    return shown.innerText.includes("提问") && skipped.innerText === "";
+  });
+  await until(() => rows("paragraphs").length === 2, "Gemini paragraph archive");
+  assert.deepEqual(rows("paragraphs").map(m => [m.turn_key,m.text]), [
+    ["user:visible",xml + "\n\n提问"], ["user:skipped",xml + "\n\n提问"],
+  ]);
+  await checkFold(xml, "提问");
+  for (const bubble of await page.locator(".user-query-bubble-with-background").all()) {
+    await bubble.scrollIntoViewIfNeeded();
+    assert.ok(await bubble.isVisible());
+    assert.ok(await bubble.locator("..").locator("button").isVisible());
+    assert.ok(!await bubble.locator("p").first().isVisible());
+  }
+  console.log("Gemini nested on-screen and skipped paragraphs preserve bubbles, controls and archive OK");
   await page.close();
 };

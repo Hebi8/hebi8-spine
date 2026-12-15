@@ -9,7 +9,8 @@
       profile: 'a[href*="accounts.google.com/SignOutOptions"], [aria-label*="Google Account" i], [aria-label*="Google 账号"], [aria-label*="Google 帐号"], [aria-label*="Google アカウント"]',
       user: 'user-query',
       assistant: 'model-response',
-      userBody: '.query-text, .query-content',
+      userBody: '.query-text',
+      userFallback: '.query-content',
       assistantBody: 'message-content',
       assistantFallback: '.model-response-text',
       model: '[data-test-id="bard-mode-menu-button"]',
@@ -35,15 +36,40 @@
       profile: '[data-testid="user-menu-button"], [data-testid="account-menu-button"], [data-testid="profile-button"], button[aria-label*="account menu" i]',
       user: '[data-testid="user-message"]',
       assistant: '[data-testid="assistant-message"], .font-claude-response, .font-claude-response-body',
-      userBody: '.whitespace-pre-wrap',
+      userBody: '.whitespace-pre-wrap, pre',
       assistantBody: '.standard-markdown, .font-claude-response-body',
     },
   };
   const commonSend = 'button[aria-label="Send" i], button[aria-label="Send prompt" i], button[aria-label="Send message" i], button[aria-label="发送"], button[aria-label="发送消息"], button[aria-label="发送提示"], button[aria-label="送信"]';
   const commonStop = 'button[aria-label^="Stop" i], button[aria-label^="停止"], button[aria-label="中断"]';
   const visible = node => !node.hidden && node.checkVisibility({visibilityProperty:true, opacityProperty:true});
-  // Chromium may skip layout for off-screen content-visibility:auto turns.
-  const text = node => node.innerText?.trim() || (node.textContent || "").trim();
+  // Chromium skips layout for off-screen content-visibility:auto turns.
+  // Keep line boundaries even when the host supplies no literal newlines.
+  function blockText(node) {
+    let value = "", afterBlock = false;
+    for (const child of node.childNodes) {
+      if (child.nodeType === 1) {
+        if (child.hidden || child.getAttribute("aria-hidden") === "true") continue;
+        if (child.tagName === "BR") {
+          value += "\n";
+          afterBlock = false;
+          continue;
+        }
+      } else if (child.nodeType !== 3) continue;
+      const block = /^(P|DIV|PRE|LI|UL|OL|BLOCKQUOTE|H[1-6])$/.test(child.tagName);
+      if ((block || afterBlock) && value && !value.endsWith("\n")) value += "\n";
+      value += child.nodeType === 3 ? child.textContent : blockText(child);
+      afterBlock = block;
+    }
+    return value;
+  }
+
+  function text(node) {
+    // Gemini encodes individual lines as paragraphs. Use the same breaks
+    // in both layouts instead of innerText's extra paragraph spacing.
+    if (node.firstElementChild?.classList.contains("query-text-line")) return blockText(node).trim();
+    return node.innerText?.trim() || (node.childElementCount ? blockText(node) : node.textContent || "").trim();
+  }
   const firstVisible = (root, selector) => [...root.querySelectorAll(selector)].find(visible);
 
   // Read only profile controls. Never inspect cookies, page storage or network data.
@@ -138,14 +164,13 @@
     // Keep every outer section once, without copying nested renderers twice.
     parts = parts.filter(part => !parts.some(p => p !== part && p.contains(part)));
     if (!parts.length) parts = [node];
-    const read = () => parts.map(part => {
+    if (!user) return parts.map(text).filter(Boolean).join("\n\n");
+    return Spine.bubble(node, parts, part => {
+      if (part.tagName === "PRE") return blockText(part);
       // A single text node can contain literal newlines collapsed by host CSS.
-      if (user && part.childElementCount === 0 && /^\s*<spine_context\b/i.test(part.textContent)) return part.textContent;
+      if (part.childElementCount === 0 && /^\s*<spine_context\b/i.test(part.textContent)) return part.textContent;
       return text(part);
-    }).filter(Boolean).join("\n\n");
-    if (!user) return read();
-    const body = parts.length === 1 ? parts[0] : node;
-    return Spine.bubble(body, read, render);
+    }, render);
   }
 
   function foldOpenings(provider, root = document) {

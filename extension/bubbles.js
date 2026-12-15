@@ -4,7 +4,8 @@
   // A closed root projects a visual copy. Framework-owned light DOM is never
   // moved or annotated. Only this isolated world can supply an archive entry.
   const folds = new WeakMap();
-  const opening = /^\s*(<spine_context\b[^>]*>(?:[^\r\n]*|[\s\S]*?\n[ \t]*)<\/spine_context>)[ \t]*(?:\r?\n){1,2}([\s\S]*)$/i;
+  const views = new WeakMap();
+  const opening = /^\s*(<spine_context\b[^>]*>(?:[^\r\n]*|[\s\S]*?\n[ \t]*)<\/spine_context>)[ \t]*(?:\r?\n[ \t]*)+/i;
 
   function mount(node) {
     const root = node.attachShadow({mode:"closed"});
@@ -42,40 +43,61 @@
     const slot = document.createElement("slot");
     root.append(button, pre, body, slot);
     function restore() {
-      entry.raw = null;
       button.hidden = pre.hidden = body.hidden = true;
       slot.hidden = false;
     }
-    function display([,xml,question]) {
+    function display(xml, question) {
       const scope = xml.match(/｜场域：([^｜\n]+)/)?.[1] ||
         xml.match(/^<spine_context\b[^>]*\bscope=["']([^"']+)/i)?.[1] || "general";
       label.textContent = "● Spine context · " + scope + " (" + Array.from(xml).length + "字)";
       pre.textContent = xml;
       body.textContent = question;
-      slot.hidden = true;
       button.hidden = body.hidden = false;
       expand(false);
     }
-    const observer = new MutationObserver(restore);
-    const entry = {observer, restore, display};
-    observer.observe(node, {subtree:true, childList:true, characterData:true});
-    folds.set(node, entry);
-    return entry;
+    restore();
+    const view = {slot, restore, display};
+    views.set(node, view);
+    return view;
   }
 
-  Spine.bubble = (node, read, render) => {
-    let entry = folds.get(node);
-    if (entry?.raw) {
+  Spine.bubble = (node, parts, read, render) => {
+    const entry = folds.get(node);
+    if (entry) {
       if (!entry.observer.takeRecords().length) return entry.raw;
       entry.restore();
     }
-    const raw = read();
+    const texts = parts.map(read);
+    const raw = texts.filter(Boolean).join("\n\n");
     if (!render) return raw;
     const match = raw.match(opening);
     if (!match) return raw;
-    entry ??= mount(node);
-    entry.raw = raw;
-    entry.display(match);
+
+    // Only project through the block containing the closing tag. Later
+    // paragraphs, code and attachments stay in the host's own layout.
+    const [header,xml] = match;
+    const xmlEnd = header.trimEnd().length;
+    const prefix = [];
+    let end = 0;
+    for (const [i, part] of parts.entries()) {
+      if (!texts[i]) continue;
+      if (part.tagName === "PRE") return raw;
+      end += (end ? 2 : 0) + texts[i].length;
+      prefix.push(part);
+      if (end >= xmlEnd) break;
+    }
+    const projected = prefix.map(part => views.get(part) || mount(part));
+    for (const view of projected) view.slot.hidden = true;
+    projected[0].display(xml, raw.slice(header.length, end));
+
+    function restore() {
+      observer.disconnect();
+      folds.delete(node);
+      for (const view of projected) view.restore();
+    }
+    const observer = new MutationObserver(restore);
+    observer.observe(node, {subtree:true, childList:true, characterData:true});
+    folds.set(node, {raw, observer, restore});
     return raw;
   };
 })();
