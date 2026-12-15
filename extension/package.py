@@ -20,7 +20,19 @@ for script in manifest["content_scripts"]:
 if args.firefox:
     manifest["background"] = {"scripts": ["shared.js", worker]}
     manifest["browser_specific_settings"] = {
-        "gecko": {"id": "{9ed17e21-becd-4e16-8a22-d29909f05488}"}
+        "gecko": {
+            "id": "{9ed17e21-becd-4e16-8a22-d29909f05488}",
+            "strict_min_version": "140.0",
+            "data_collection_permissions": {
+                "required": [
+                    "personallyIdentifyingInfo",
+                    "personalCommunications",
+                    "websiteContent",
+                    "browsingActivity",
+                ]
+            },
+        },
+        "gecko_android": {"strict_min_version": "142.0"},
     }
 
 assets = {name: (root / name).read_bytes() for name in sorted(files)}

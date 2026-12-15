@@ -55,7 +55,7 @@
 
 ## 打包与验证
 
-从仓库根目录执行以下命令。扩展运行时无第三方依赖，打包仅用 Python 标准库，Firefox 包将后台入口转换为脚本列表。
+从仓库根目录执行以下命令。扩展运行时无第三方依赖，打包仅用 Python 标准库。Firefox 桌面包面向 140 及以上版本，使用后台脚本列表，并按 [Mozilla 内置数据授权分类](https://extensionworkshop.com/documentation/develop/firefox-builtin-data-consent/)声明会传给本机服务的账号标识、对话、页面内容和会话访问记录。
 
 ```sh
 python3 extension/package.py /tmp/spine-chromium.zip

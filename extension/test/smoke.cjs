@@ -175,16 +175,32 @@ async function smoke(dir) {
     const worker = ctx.serviceWorkers()[0] || await ctx.waitForEvent("serviceworker");
     const popup = await ctx.newPage();
     await popup.goto(worker.url().replace("background.js","popup.html"));
-    await popup.fill("#endpoint",endpoint);
-    await popup.fill("#token",token);
-    await popup.click("#save");
-    await popup.waitForSelector("#state.online");
     const ui = await ctx.newPage();
+    // Keep the pairing clipboard entirely inside the disposable context.
+    await ui.addInitScript(() => {
+      Object.defineProperty(navigator, "clipboard", {value: {writeText: async value => { window.copied = value; }}});
+    });
     await ui.goto(endpoint);
     await ui.fill("#token",token);
     await ui.click("#pair button");
     await ui.waitForSelector("#xml:not(:empty)");
     assert.equal(await ui.locator("main h2").count(),3);
+    await ui.click("#copyPair");
+    const copied = await ui.evaluate(() => window.copied);
+    await popup.evaluate(value => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", value);
+      document.querySelector("#token").dispatchEvent(new ClipboardEvent("paste",{clipboardData}));
+    }, copied);
+    assert.equal(await popup.inputValue("#endpoint"),endpoint);
+    await popup.click("#save");
+    await popup.waitForSelector("#state.online");
+    const opened = ctx.waitForEvent("page");
+    await popup.click("#inspect");
+    const inspector = await opened;
+    await inspector.waitForSelector("#xml:not(:empty)");
+    assert.equal(inspector.url(),endpoint + "/");
+    await inspector.close();
     await ui.selectOption('[name="inject_mode"]',"auto");
     await until(async () => (await state()).accounts[0].inject_mode === "auto","default route");
     await ui.fill("#scope","craft:ink");
