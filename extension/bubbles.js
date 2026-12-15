@@ -4,7 +4,7 @@
   // A closed root projects a visual copy. Framework-owned light DOM is never
   // moved or annotated. Only this isolated world can supply an archive entry.
   const folds = new WeakMap();
-  const opening = /^\s*(<spine_context\b[^>]*>[\s\S]*?<\/spine_context>)[ \t]*(?:\r?\n){1,2}([\s\S]*)$/i;
+  const opening = /^\s*(<spine_context\b[^>]*>(?:[^\r\n]*|[\s\S]*?\n[ \t]*)<\/spine_context>)[ \t]*(?:\r?\n){1,2}([\s\S]*)$/i;
 
   function mount(node) {
     const root = node.attachShadow({mode:"closed"});

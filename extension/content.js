@@ -146,8 +146,8 @@
           start === currentRoute() && sameUser() && target.isConnected && !Spine.firstMessage(provider) &&
           original === Spine.readEditor(target) && target !== composing) {
         Spine.prepend(target, result.xml);
-        // Let rich editors reconcile the DOM with their transaction state.
-        await new Promise(resolve => setTimeout(resolve, 0));
+        // Let editor mutation observers reconcile before the next paint.
+        await Promise.resolve();
       }
     } catch (error) {
       capsule.status(error.message);

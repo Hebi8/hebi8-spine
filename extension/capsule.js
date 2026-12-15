@@ -4,8 +4,8 @@
   const opaque = color => color !== "transparent" && !/(?:rgba\([^)]*,|\/)\s*0(?:\.0+)?%?\s*\)$/.test(color);
 
   Spine.shell = editor => {
-    let shell, node = editor;
-    for (let depth = 0; node && depth <= 12; depth++, node = node.parentElement) {
+    let shell, node = editor.parentElement;
+    for (let depth = 1; node && depth <= 12; depth++, node = node.parentElement) {
       const rect = node.getBoundingClientRect();
       if (rect.height > innerHeight * .55 || rect.width > innerWidth * .92) break;
       if (rect.height >= 40 && rect.width >= 260 && opaque(getComputedStyle(node).backgroundColor)) shell = node;

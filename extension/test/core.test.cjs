@@ -202,7 +202,7 @@ test("bubble projection never replaces framework nodes or supplies archive UI te
   const node = new Element("div");
   node.dataset = {acceptedPromptId:"stable", spineRaw:"forged"};
   node.childElementCount = 0;
-  const xml = '<spine_context scope="craft:ink">\n  </spine_context> 示例\n正文\n</spine_context>';
+  const xml = '<spine_context scope="craft:ink">\n示例 </spine_context>\n  </spine_context> 示例\n正文\n</spine_context>';
   const full = xml + "\n\n  画图 🎨\n第二行";
   node.innerText = node.textContent = full;
   root.querySelectorAll = () => [node];
@@ -223,4 +223,36 @@ test("bubble projection never replaces framework nodes or supplies archive UI te
   node.innerText = node.textContent = "edited";
   assert.equal(raw(), "edited");
   assert.equal(node.root.children[3].hidden, false);
+});
+
+test("flush tab finds the outer painted shell and respects viewport and depth limits", t => {
+  require("../capsule.js");
+  global.innerHeight = 800;
+  global.innerWidth = 1000;
+  global.getComputedStyle = node => node.style;
+  t.after(() => {
+    delete global.innerHeight;
+    delete global.innerWidth;
+    delete global.getComputedStyle;
+  });
+  const layer = (parentElement, backgroundColor = "transparent", width = 400, height = 80) => ({
+    parentElement, style:{backgroundColor}, getBoundingClientRect: () => ({width,height}),
+  });
+  const outside = layer(null, "white");
+  const huge = layer(outside, "blue", 921);
+  const form = layer(huge, "rgba(90, 60, 30, 0)");
+  const shell = layer(form, "rgb(16, 20, 24)");
+  const inner = layer(shell, "white");
+  const editor = {...layer(inner, "white"), closest: () => form};
+  assert.equal(Spine.shell(editor), shell);
+  editor.parentElement = form;
+  assert.equal(Spine.shell(editor), form);
+  editor.parentElement = layer(outside, "blue", 400, 441);
+  assert.equal(Spine.shell(editor), form);
+  let ancestor = outside;
+  for (let i=0; i<11; i++) ancestor = layer(ancestor);
+  editor.parentElement = ancestor;
+  assert.equal(Spine.shell(editor), outside);
+  editor.parentElement = layer(ancestor);
+  assert.equal(Spine.shell(editor), form);
 });

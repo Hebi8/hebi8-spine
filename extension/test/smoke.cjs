@@ -44,6 +44,12 @@ function fixture(s) {
     const editor = document.querySelector("textarea,[contenteditable]");
     const button = document.querySelector("#submit");
     window.sent = [];
+    window.openingFrames = 0;
+    function inspectDraft() {
+      if ((editor.value ?? editor.innerText).includes("<spine_context")) openingFrames++;
+      requestAnimationFrame(inspectDraft);
+    }
+    requestAnimationFrame(inspectDraft);
     window.turn = (user, value) => {
       const t = document.getElementById(user ? "user" : "assistant");
       const n = t.content.firstChild.cloneNode();
@@ -394,6 +400,7 @@ async function smoke(dir) {
       const thread = site.thread.split("/").at(-1);
       await until(() => archive().filter(m => m.conversation_id === thread).length === 2, host + " archive");
       const provider = host.split(".")[0];
+      assert.equal(await chat.evaluate(() => openingFrames), 0);
       assert.equal(archive().find(m => m.conversation_id === thread).text, first);
       await checkBubble(chat, provider, first);
       assert.deepEqual(await chat.evaluate(() => violations), []);
@@ -483,6 +490,7 @@ async function smoke(dir) {
     await chat.press("textarea","Enter");
     await chat.waitForFunction(() => sent.length === 1);
     const manual = await chat.evaluate(() => sent[0]);
+    assert.equal(await chat.evaluate(() => openingFrames), 0);
     assert.equal(manual.match(/<spine_context/g).length,1);
     assert.ok(manual.endsWith("\n\n手动提问"));
     assert.ok(manual.includes("craft:sculpt"));
