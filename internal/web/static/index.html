@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spine · 本地工作台</title>
+  <link rel="icon" href="/mark.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="brand"><img src="/mark.svg" alt="" width="34" height="34"><b>Spine</b><span>本地工作台</span></div>
+    <div class="actions" id="actions" hidden>
+      <span class="online" id="status"></span>
+      <button id="refresh" class="quiet">刷新</button>
+      <button id="copyPair">复制扩展配对信息</button>
+      <button id="unpair" class="quiet">断开</button>
+    </div>
+  </header>
+  <form id="pair" hidden>
+    <div class="eyebrow">LOCAL BRIDGE</div>
+    <h1>连接本机 Spine</h1>
+    <p>在终端运行 <code>h8s web --print-token</code>，将配对令牌粘贴到下方。</p>
+    <label>配对令牌<input id="token" type="password" required autocomplete="off" placeholder="Token" spellcheck="false"></label>
+    <button class="primary" type="submit">连接工作台</button>
+    <output id="pairError" role="alert"></output>
+  </form>
+  <main hidden>
+    <section id="routing">
+      <div class="section-title">
+        <h2><i>01</i>账号路由</h2>
+        <span class="caption">Account routing</span>
+        <span id="routeStatus" class="subtle" role="status"></span>
+      </div>
+      <div class="row heading" aria-hidden="true">
+        <span>平台与账号</span><span>首轮注入</span><span>场域 · Scope</span><span>域 · Domain</span><span>对话回流</span><span></span>
+      </div>
+      <div id="accounts"></div>
+      <template id="route">
+        <div class="row account">
+          <div class="identity"><b class="provider"></b><div><strong></strong><small></small></div></div>
+          <label><span>首轮注入</span><select name="inject_mode">
+            <option value="auto">自动注入</option><option value="manual">手动注入</option><option value="off">关闭注入</option>
+          </select></label>
+          <label><span>场域</span><input name="scope" placeholder="workspace:general" spellcheck="false"></label>
+          <label><span>域</span><select name="domain"></select></label>
+          <label><span>回流</span><select name="compile_policy">
+            <option value="compile">归档并编译</option><option value="archive_only">仅归档</option>
+          </select></label>
+          <button class="preview quiet">预览 <span aria-hidden="true">↘</span></button>
+        </div>
+      </template>
+    </section>
+    <div class="split">
+      <section id="lens">
+        <div class="section-title"><h2><i>02</i>透镜预览</h2><span class="caption">Lens preview</span>
+          <button id="copyXML" class="quiet">复制原文</button>
+        </div>
+        <div class="controls">
+          <label>场域<input id="scope" value="workspace:general" placeholder="workspace:general" spellcheck="false"></label>
+          <label>域<select id="domain"></select></label>
+          <label>模式<select id="mode"><option>interactive</option><option>worker</option></select></label>
+        </div>
+        <div class="paper">
+          <div class="stats"><span id="view">自定义透镜</span><span id="cost"></span></div>
+          <pre id="xml" tabindex="0" aria-label="开局原文"></pre>
+        </div>
+      </section>
+      <section id="subject">
+        <div class="section-title"><h2><i>03</i>提案与心核</h2><span class="caption">Proposals &amp; core</span></div>
+        <div id="proposals"></div>
+        <template id="proposal">
+          <article>
+            <div class="meta"></div>
+            <p></p>
+            <details><summary>变更内容</summary><pre></pre></details>
+            <div class="actions"><button value="approve" class="primary">同意</button><button value="reject">驳回</button></div>
+          </article>
+        </template>
+        <div id="core"></div>
+        <template id="file">
+          <div class="file">
+            <div class="file-head"><label></label><output></output><button>保存</button></div>
+            <textarea rows="5" spellcheck="false"></textarea>
+          </div>
+        </template>
+        <small id="queue"></small>
+      </section>
+    </div>
+  </main>
+  <output id="toast" role="status" hidden></output>
+</body>
+</html>

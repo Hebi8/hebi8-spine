@@ -91,6 +91,8 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runSync(ctx, paths, rest, stdout)
 	case "serve-sync":
 		return runServeSync(ctx, paths, rest, stdout)
+	case "web":
+		return runWeb(ctx, paths, rest, stdout)
 	case "stdio-sync":
 		return runStdioSync(ctx, paths, rest, stdin, stdout)
 	case "mcp":
@@ -116,6 +118,7 @@ Usage:
   h8s compile    [--stage0-only] [--dry-run] [--ignore-quiet-window] [--json]
   h8s sync       [--quiet]
   h8s serve-sync [--listen ADDR] [--token-file PATH]
+  h8s web        [--listen 127.0.0.1:PORT] [--token-file PATH] [--print-token]
   h8s stdio-sync
   h8s mcp        [--scope S] [--domain D] [--session-key K] [--cwd DIR]
   h8s status     [--json]
@@ -727,19 +730,13 @@ func runCore(ctx context.Context, paths config.Paths, args []string, stdout io.W
 			content = strings.TrimSpace(edited)
 		}
 
-		if err := guard.ValidateCoreFile(*target, content, cfg.Quotas); err != nil {
-			return err
-		}
-
 		nowMs := time.Now().UnixMilli()
 		node := config.ResolveNodeIdentity(cfg)
-		nodeAnchor := node.NodeName
-		if nodeAnchor == "" {
-			nodeAnchor = node.NodeID
-		}
-		anchor := fmt.Sprintf("cli://%s@t%d", nodeAnchor, nowMs)
-
 		if cfg.Topology == config.TopologyLocal || *applyNow {
+			if err := guard.ValidateCoreFile(*target, content, cfg.Quotas); err != nil {
+				return err
+			}
+			anchor := fmt.Sprintf("cli://%s@t%d", node.NodeName, nowMs)
 			w, err := store.OpenWriter(ctx, paths)
 			if err != nil {
 				return err
@@ -774,32 +771,14 @@ func runCore(ctx context.Context, paths config.Paths, args []string, stdout io.W
 			return nil
 		}
 
-		payload, err := outbox.MarshalPayload(outbox.CoreEditPayload{
-			TargetFile:      *target,
-			Content:         content,
-			EvidenceAnchors: []string{anchor},
-			AuthorModel:     "human",
-			UpdatedAt:       nowMs,
-		})
+		opID, err := record.QueueCoreEdit(paths, cfg, node, *target, content, nowMs)
 		if err != nil {
-			return err
-		}
-		op := outbox.Op{
-			V:         outbox.EnvelopeVersion,
-			OpID:      outbox.NewOpID("op"),
-			Kind:      outbox.KindCoreEdit,
-			Origin:    outbox.OriginCLI,
-			NodeID:    node.NodeID,
-			CreatedAt: nowMs,
-			Payload:   payload,
-		}
-		if err := outbox.Append(paths.OutboxLock(), paths.OutboxFile(), op, true); err != nil {
 			return err
 		}
 		if syncer.ShouldSpawnBackgroundSync(paths, cfg, os.Getenv("H8S_SYNC_URL"), true, nowMs) {
 			_ = syncer.SpawnBackgroundSync()
 		}
-		fmt.Fprintf(stdout, "queued core_edit for %s (op_id=%s)\n", *target, op.OpID)
+		fmt.Fprintf(stdout, "queued core_edit for %s (op_id=%s)\n", *target, opID)
 		return nil
 
 	default:
