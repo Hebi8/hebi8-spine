@@ -95,6 +95,7 @@ func newServer(opts Options) (*server, error) {
 	s.mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.resourceMetadata)
 	s.mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", s.resourceMetadata)
 	s.mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.authorizationMetadata)
+	s.mux.HandleFunc("GET /.well-known/oauth-authorization-server/mcp", s.authorizationMetadata)
 	s.mux.HandleFunc("POST /oauth/register", auth.register)
 	s.mux.HandleFunc("GET /oauth/authorize", auth.start)
 	s.mux.HandleFunc("POST /oauth/authorize", auth.approve)
@@ -104,10 +105,48 @@ func newServer(opts Options) (*server, error) {
 	return s, nil
 }
 
+func isCORSEndpoint(path string) bool {
+	switch path {
+	case "/mcp", "/mcp/",
+		"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
+		"/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp",
+		"/oauth/register", "/oauth/token":
+		return true
+	default:
+		return false
+	}
+}
+
+func validOrigin(origins []string) bool {
+	if len(origins) == 0 {
+		return true
+	}
+	if len(origins) != 1 {
+		return false
+	}
+	u, err := url.Parse(origins[0])
+	return err == nil && allowedURL(u) && u.Path == "" && u.RawQuery == "" && !u.ForceQuery && !strings.Contains(origins[0], "#")
+}
+
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
+	if isCORSEndpoint(r.URL.Path) {
+		if !validOrigin(r.Header.Values("Origin")) {
+			http.Error(w, "invalid origin", 403)
+			return
+		}
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate")
+		if r.Method == http.MethodOptions {
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID")
+			w.Header().Set("Access-Control-Max-Age", "86400")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	s.mux.ServeHTTP(w, r)
 }

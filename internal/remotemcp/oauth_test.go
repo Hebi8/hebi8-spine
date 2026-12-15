@@ -173,15 +173,17 @@ func TestDiscoveryAndRedirectURIs(t *testing.T) {
 			t.Fatal(m, err)
 		}
 	}
-	meta := decode[map[string]any](t, f.request(t, "GET", "/.well-known/oauth-authorization-server", "", nil, 200))
-	for key, suffix := range map[string]string{"issuer": "", "authorization_endpoint": "/oauth/authorize", "token_endpoint": "/oauth/token", "registration_endpoint": "/oauth/register"} {
-		if meta[key] != issuer+suffix {
-			t.Fatal(key)
+	for _, path := range []string{"/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp"} {
+		meta := decode[map[string]any](t, f.request(t, "GET", path, "", nil, 200))
+		for key, suffix := range map[string]string{"issuer": "", "authorization_endpoint": "/oauth/authorize", "token_endpoint": "/oauth/token", "registration_endpoint": "/oauth/register"} {
+			if meta[key] != issuer+suffix {
+				t.Fatal(path, key)
+			}
 		}
-	}
-	for key, expected := range map[string]string{"response_types_supported": "[code]", "code_challenge_methods_supported": "[S256]", "token_endpoint_auth_methods_supported": "[none client_secret_post client_secret_basic]", "grant_types_supported": "[authorization_code refresh_token]"} {
-		if fmt.Sprint(meta[key]) != expected {
-			t.Fatal(key)
+		for key, expected := range map[string]string{"response_types_supported": "[code]", "code_challenge_methods_supported": "[S256]", "token_endpoint_auth_methods_supported": "[none client_secret_post client_secret_basic]", "grant_types_supported": "[authorization_code refresh_token]"} {
+			if fmt.Sprint(meta[key]) != expected {
+				t.Fatal(path, key)
+			}
 		}
 	}
 	for _, tc := range []struct {

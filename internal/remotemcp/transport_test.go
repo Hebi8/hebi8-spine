@@ -42,14 +42,26 @@ func TestMCPTransportAndTools(t *testing.T) {
 	first := f.authorize(t, c, "work")
 	second := f.authorize(t, c, "life")
 	var id string
-	for _, version := range []string{"2024-11-05", "2025-03-26", "2025-06-18", "future"} {
+	for _, version := range []string{"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "future"} {
 		id = f.initialize(t, first.Access, version)
+	}
+	if pre := f.request(t, "OPTIONS", "/mcp", "", map[string]string{"Origin": "https://gemini.google.com"}, 204); pre.Header().Get("Access-Control-Allow-Origin") != "*" || !strings.Contains(pre.Header().Get("Access-Control-Allow-Headers"), "Mcp-Protocol-Version") {
+		t.Fatal("missing CORS preflight headers")
+	}
+	f.request(t, "OPTIONS", "/mcp", "", map[string]string{"Origin": "http://insecure.example"}, 403)
+	if consent := f.request(t, "GET", "/oauth/authorize?"+authorizeQuery(c).Encode(), "", nil, 200); consent.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatal("consent endpoint must not expose CORS")
 	}
 	h := bearer(first.Access)
 	const ping = `{"jsonrpc":"2.0","id":1,"method":"ping"}`
 	f.request(t, "POST", "/mcp", ping, h, 200)
-	h["Origin"] = "https://another.example"
-	f.request(t, "POST", "/mcp", ping, h, 403)
+	for _, badOrigin := range []string{"http://insecure.example", "null", "https://gemini.google.com/path"} {
+		h["Origin"] = badOrigin
+		f.request(t, "POST", "/mcp", ping, h, 403)
+	}
+	h["Origin"] = "https://gemini.google.com"
+	h["MCP-Protocol-Version"] = "2025-11-25"
+	f.request(t, "POST", "/mcp", ping, h, 200)
 	h["Origin"] = issuer
 	h["MCP-Protocol-Version"] = "unknown"
 	f.request(t, "POST", "/mcp", ping, h, 400)

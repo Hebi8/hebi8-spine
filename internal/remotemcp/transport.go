@@ -16,7 +16,7 @@ const (
 	sessionHeader = "Mcp-Session-Id"
 )
 
-var protocols = []string{"2025-06-18", "2025-03-26", "2024-11-05"}
+var protocols = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
 
 type session struct {
 	subject string
@@ -72,7 +72,7 @@ func (ss *sessions) use(id, subject string, terminate bool) (<-chan struct{}, bo
 }
 
 func (s *server) mcp(w http.ResponseWriter, r *http.Request) {
-	if origins := r.Header.Values("Origin"); len(origins) > 0 && (len(origins) != 1 || origins[0] != s.issuer) {
+	if !validOrigin(r.Header.Values("Origin")) {
 		http.Error(w, "invalid origin", 403)
 		return
 	}
@@ -107,7 +107,7 @@ func (s *server) mcp(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		s.rpc(w, r, g)
 	default:
-		w.Header().Set("Allow", "POST, GET, DELETE")
+		w.Header().Set("Allow", "POST, GET, DELETE, OPTIONS")
 		http.Error(w, "method not allowed", 405)
 	}
 }
