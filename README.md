@@ -75,6 +75,19 @@ After initialization, run `h8s web` and open the printed loopback address. In a 
 
 The [browser guide](extension/README.md) covers Gemini, ChatGPT and Claude account routing, archive-only transcripts, the local HTTP API, packaging and tests. New accounts default to manual injection and normal compilation. Switching injection off still archives conversations. Choose `archive_only` to keep an account out of compilation.
 
+## Serve a Read-Only MCP Snapshot
+
+Point a single server process at an exported snapshot and a private OAuth directory. Use an HTTPS reverse proxy for the public origin. Forward `/mcp`, `/oauth/*`, `/.well-known/*` and `/healthz`, preserving authorization and session headers and streaming responses without buffering.
+
+```sh
+h8s serve-mcp --listen 127.0.0.1:17881 --db ./snapshot.db \
+  --public-url https://spine.example --state-dir ./oauth-state
+```
+
+Connect a Streamable HTTP client to `https://spine.example/mcp`. Confirm the client and callback on the consent page, choose the visible domain, and enter the generated `oauth-state/admin.key` there. Keep this key private. The client receives separate, rotating credentials. Only `h8s_open` and `h8s_recall` are available. Single-domain grants omit untagged core files and marks.
+
+Publish each new snapshot by renaming a complete file into place on the same filesystem. The next request picks it up. The reader never runs sync, reads local CLI credentials or overlays an outbox. [Remote MCP details](docs/design/03-opening-and-interfaces.md#remote-mcp) cover grants, session lifetime and health checks.
+
 ## Pause, Resume or Uninstall
 
 ```sh

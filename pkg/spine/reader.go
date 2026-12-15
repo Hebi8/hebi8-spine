@@ -22,7 +22,6 @@ import (
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/guard"
-	"github.com/Hebi8/hebi8-spine/internal/lock"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 )
 
@@ -186,28 +185,37 @@ type State struct {
 	ProcessedOps       map[string]outbox.ProcessedEntry
 }
 
-// Reader provides linearizable read-only access to snapshot.db (10 contract tables) + outbox.jsonl.
-// It strictly executes the 3-step read order (doc 03 §IV.2.C):
+// Reader provides read-only access to the snapshot contract. A local reader
+// includes the outbox and uses the 3-step read order (doc 03 §IV.2.C):
 //  1. Read outbox.jsonl into memory
-//  2. os.Stat(snapshot.db) and reopen read-only handle if (dev, ino) changed
+//  2. Reopen the read-only handle on changes to device, inode, mtime or size
 //  3. Query snapshot.db and deduplicate/merge outbox ops against processed_ops
 type Reader struct {
-	paths config.Paths
-	cfg   *config.Config
+	snapshotPath string
+	outboxPath   string
+	cfg          *config.Config
 
-	mu      sync.RWMutex
-	db      *sql.DB
-	dev     uint64
-	ino     uint64
-	hasFile bool
+	mu   sync.RWMutex
+	db   *sql.DB
+	file os.FileInfo
 }
 
-// NewReader creates a read-only Reader backed by snapshot.db (mode=ro&immutable=1) + outbox.jsonl.
+// NewReader creates a local reader with pending operations layered over the snapshot.
 func NewReader(paths config.Paths, cfg *config.Config) *Reader {
-	return &Reader{
-		paths: paths,
-		cfg:   cfg,
+	return &Reader{snapshotPath: paths.SnapshotDB(), outboxPath: paths.OutboxFile(), cfg: cfg}
+}
+
+// NewSnapshotReader reads only the named immutable snapshot. Unlike NewReader,
+// it requires the file to exist and never discovers or loads a local outbox.
+func NewSnapshotReader(path string, cfg *config.Config) *Reader {
+	return &Reader{snapshotPath: path, cfg: cfg}
+}
+
+func (r *Reader) readOutbox() ([]outbox.Op, error) {
+	if r.outboxPath == "" {
+		return nil, nil
 	}
+	return outbox.ReadAll(r.outboxPath)
 }
 
 // Close closes the cached snapshot.db handle if open.
@@ -217,7 +225,7 @@ func (r *Reader) Close() error {
 	if r.db != nil {
 		err := r.db.Close()
 		r.db = nil
-		r.hasFile = false
+		r.file = nil
 		return err
 	}
 	return nil
@@ -233,60 +241,75 @@ func SnapshotReadOnlyDSN(snapshotPath string) string {
 	return u.String()
 }
 
-// refreshHandle checks os.Stat(snapshot.db) (dev, ino) and swaps the cached *sql.DB only if changed.
+// SameFile compares device and inode on Unix. Also detect an in-place
+// refresh of a snapshot with a changed timestamp or length.
+func (r *Reader) unchanged(file os.FileInfo) bool {
+	return r.file != nil && os.SameFile(file, r.file) &&
+		file.ModTime().Equal(r.file.ModTime()) && file.Size() == r.file.Size()
+}
+
 func (r *Reader) refreshHandle() error {
-	info, err := os.Stat(r.paths.SnapshotDB())
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			r.mu.Lock()
-			if r.db != nil {
-				_ = r.db.Close()
-				r.db = nil
-			}
-			r.hasFile = false
-			r.dev = 0
-			r.ino = 0
-			r.mu.Unlock()
+	info, err := os.Stat(r.snapshotPath)
+	if err == nil {
+		r.mu.RLock()
+		same := r.unchanged(info)
+		r.mu.RUnlock()
+		if same {
 			return nil
 		}
-		return fmt.Errorf("stat snapshot.db: %w", err)
 	}
-	dev, ino, ok := lock.FileIdentity(info)
 
-	r.mu.RLock()
-	same := r.hasFile && ok && r.dev == dev && r.ino == ino && r.db != nil
-	r.mu.RUnlock()
-	if same {
+	// A concurrent reader may have installed the new inode while we waited.
+	// Re-stat under the exclusive lock before retiring a handle.
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	info, err = os.Stat(r.snapshotPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) || r.outboxPath == "" {
+			return fmt.Errorf("stat snapshot.db: %w", err)
+		}
+		info = nil
+	} else if r.unchanged(info) {
 		return nil
 	}
-
-	newDB, err := sql.Open("sqlite", SnapshotReadOnlyDSN(r.paths.SnapshotDB()))
+	if r.db != nil {
+		_ = r.db.Close()
+		r.db, r.file = nil, nil
+	}
+	if info == nil {
+		return nil
+	}
+	db, err := sql.Open("sqlite", SnapshotReadOnlyDSN(r.snapshotPath))
 	if err != nil {
 		return fmt.Errorf("open snapshot.db read-only: %w", err)
 	}
-	// Pin pool to a single read-only connection so every query within a read pass shares the same inode.
-	newDB.SetMaxOpenConns(1)
-	newDB.SetMaxIdleConns(1)
-
-	r.mu.Lock()
-	oldDB := r.db
-	r.db = newDB
-	r.dev = dev
-	r.ino = ino
-	r.hasFile = true
-	r.mu.Unlock()
-
-	if oldDB != nil {
-		_ = oldDB.Close()
-	}
+	// Pin one connection for all queries in a read pass.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	r.db, r.file = db, info
 	return nil
+}
+
+// SnapshotRevision checks the current file without loading any subject content.
+func (r *Reader) SnapshotRevision(ctx context.Context) (int64, error) {
+	if err := r.refreshHandle(); err != nil {
+		return 0, err
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.db == nil {
+		return 0, os.ErrNotExist
+	}
+	var rev int64
+	err := r.db.QueryRowContext(ctx, `SELECT v FROM meta WHERE k='rev'`).Scan(&rev)
+	return rev, err
 }
 
 // HasOpIDLockFree checks if opID is already present in outbox.jsonl or snapshot.db(processed_ops)
 // using the 3-step linearizable read order without acquiring any file lock.
 func (r *Reader) HasOpIDLockFree(ctx context.Context, opID string) (bool, error) {
 	// Step 1: Read outbox.jsonl into memory.
-	ops, err := outbox.ReadAll(r.paths.OutboxFile())
+	ops, err := r.readOutbox()
 	if err != nil {
 		return false, err
 	}
@@ -337,7 +360,7 @@ func (r *Reader) loadState(ctx context.Context, nowMs int64, openingScope string
 	}
 
 	// Step 1: Read outbox.jsonl into memory FIRST (reverse order of sync's Rename -> Prune).
-	ops, err := outbox.ReadAll(r.paths.OutboxFile())
+	ops, err := r.readOutbox()
 	if err != nil {
 		return nil, err
 	}

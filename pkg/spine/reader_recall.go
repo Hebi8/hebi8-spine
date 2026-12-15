@@ -46,7 +46,7 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 	}
 
 	// Step 1: Read outbox.jsonl into memory FIRST.
-	ops, err := outbox.ReadAll(r.paths.OutboxFile())
+	ops, err := r.readOutbox()
 	if err != nil {
 		return RecallResult{}, err
 	}
@@ -64,13 +64,14 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 		ProcessedOps: make(map[string]outbox.ProcessedEntry),
 	}
 
+	// Keep the lexicon, supersession graph and text matches on one inode.
 	r.mu.RLock()
+	defer r.mu.RUnlock()
 	db := r.db
 	if db != nil {
 		st.HasSnapshot = true
 		err = r.querySnapshotForRecall(ctx, db, st, nowMs)
 	}
-	r.mu.RUnlock()
 	if err != nil {
 		return RecallResult{}, err
 	}
@@ -89,13 +90,7 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 	// while still seamlessly merging un-reconciled outbox overlay notes.
 	var matchedNotes []EventNote
 	if len(termGroups) > 0 && db != nil {
-		r.mu.RLock()
-		curDB := r.db
-		var sqlMatchedIDs map[string]bool
-		if curDB != nil {
-			sqlMatchedIDs, err = queryMatchingNoteIDsSQL(ctx, curDB, termGroups, visibleDomains, req)
-		}
-		r.mu.RUnlock()
+		sqlMatchedIDs, err := queryMatchingNoteIDsSQL(ctx, db, termGroups, visibleDomains, req)
 		if err != nil {
 			return RecallResult{}, err
 		}
@@ -312,6 +307,10 @@ FROM marks ORDER BY last_hit_at DESC, trigger_key ASC`); err == nil {
 		rows.Close()
 	} else {
 		return err
+	}
+	// A snapshot-only reader has no receipts to reconcile.
+	if r.outboxPath == "" {
+		return nil
 	}
 	// processed_ops
 	if rows, err := db.QueryContext(ctx, `SELECT op_id, kind, status, reason, processed_at FROM processed_ops`); err == nil {

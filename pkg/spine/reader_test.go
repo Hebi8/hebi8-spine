@@ -1,10 +1,14 @@
 package spine
 
 import (
+	"database/sql"
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
 )
@@ -51,4 +55,72 @@ func TestReaderRejectsInvalidSnapshot(t *testing.T) {
 	if _, err := r.HasOpIDLockFree(t.Context(), "sample"); err == nil {
 		t.Error("HasOpIDLockFree accepted a corrupt snapshot")
 	}
+}
+
+func TestSnapshotReaderFileIdentity(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "standalone.db")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r := NewSnapshotReader(path, config.DefaultConfig(config.ProfileCompanion))
+	defer r.Close()
+	check := func(changed bool) {
+		t.Helper()
+		prev := r.db
+		if err := r.refreshHandle(); err != nil {
+			t.Fatal(err)
+		}
+		if (prev != r.db) != changed {
+			t.Fatalf("expected changed=%v", changed)
+		}
+	}
+	check(true)
+	check(false)
+	stamp := r.file.ModTime().Add(-time.Hour)
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	if err := os.WriteFile(path, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	tmp := path + ".next"
+	if err := os.WriteFile(tmp, []byte("y"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmp, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		t.Fatal(err)
+	}
+	previous := r.db
+	var wg sync.WaitGroup
+	handles := make(chan *sql.DB, 12)
+	for range cap(handles) {
+		wg.Go(func() {
+			if err := r.refreshHandle(); err != nil {
+				t.Error(err)
+				return
+			}
+			r.mu.RLock()
+			handles <- r.db
+			r.mu.RUnlock()
+		})
+	}
+	wg.Wait()
+	close(handles)
+	if r.db == previous {
+		t.Fatal("new inode with identical size and timestamp retained the old handle")
+	}
+	for db := range handles {
+		if db != r.db {
+			t.Fatal("duplicate refresh retired a fresh handle")
+		}
+	}
+	check(false)
 }

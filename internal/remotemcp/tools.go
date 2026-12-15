@@ -1,0 +1,91 @@
+package remotemcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/Hebi8/hebi8-spine/pkg/opening"
+	"github.com/Hebi8/hebi8-spine/pkg/spine"
+)
+
+var readOnly = map[string]bool{"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false}
+
+var tools = []map[string]any{
+	{"name": "h8s_open", "description": "Read the current opening context for a scope from the authorized snapshot.",
+		"annotations": readOnly,
+		"inputSchema": json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string"},"domain":{"type":"string","enum":["all","work","life"]},"mode":{"type":"string","enum":["interactive","worker"]}}}`)},
+	{"name": "h8s_recall", "description": "Search snapshot rules, open works, marks and notes in the authorized domains.",
+		"annotations": readOnly,
+		"inputSchema": json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"scope":{"type":"string"},"domain":{"type":"string","enum":["all","work","life"]},"include_retracted":{"type":"boolean"},"include_superseded":{"type":"boolean"}}}`)},
+}
+
+type arguments struct {
+	Scope             string `json:"scope"`
+	Domain            string `json:"domain"`
+	Mode              string `json:"mode"`
+	Query             string `json:"query"`
+	IncludeRetracted  bool   `json:"include_retracted"`
+	IncludeSuperseded bool   `json:"include_superseded"`
+}
+
+var unavailable = errors.New("snapshot unavailable")
+
+func (s *server) call(ctx context.Context, bound, name string, args arguments) (any, error) {
+	// "all" means all domains permitted by this grant and scope. Never pass
+	// the literal "all" through to Recall, where it overrides visibility.
+	domain := args.Domain
+	if domain == "all" {
+		domain = ""
+	}
+	if bound != "all" {
+		if domain != "" && domain != bound {
+			return nil, errors.New("domain not authorized")
+		}
+		domain = bound
+	}
+	scope := strings.TrimSpace(args.Scope)
+	if domain != "" && !s.cfg.IsDomainVisible(scope, domain) {
+		return nil, errors.New("domain not visible in this scope")
+	}
+	if name == "h8s_recall" {
+		res, err := s.reader.Recall(ctx, spine.RecallRequest{
+			Query: args.Query, Scope: scope, Domain: domain, IncludeRetracted: args.IncludeRetracted, IncludeSuperseded: args.IncludeSuperseded,
+		})
+		if err != nil {
+			return nil, unavailable
+		}
+		if bound != "all" {
+			res.Marks = []spine.Mark{}
+		}
+		return res, nil
+	}
+	if scope == "" {
+		scope = "workspace:general"
+	}
+	if args.Mode != "" && args.Mode != "interactive" && args.Mode != "worker" {
+		return nil, errors.New("invalid opening mode")
+	}
+	cfg := *s.cfg
+	if domain != "" {
+		cfg.ScopeVisibility = map[string][]string{scope: {domain}}
+	}
+	domain, err := cfg.ResolveDomain(scope, domain)
+	if err != nil {
+		return nil, errors.New("invalid opening domain")
+	}
+	now := time.Now()
+	st, err := s.reader.LoadOpeningState(ctx, now.UnixMilli(), scope)
+	if err != nil {
+		return nil, unavailable
+	}
+	// Core files and marks have no domain tags. Only an unrestricted grant
+	// can authorize their contents.
+	if bound != "all" {
+		st.CoreFiles = nil
+		st.Marks = nil
+	}
+	return opening.Render(&cfg, st, opening.Options{Mode: args.Mode, Scope: scope, Domain: domain, NodeName: "snapshot", Now: now}), nil
+}

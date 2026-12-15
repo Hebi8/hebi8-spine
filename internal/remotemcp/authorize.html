@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spine · 只读授权</title>
+<style>
+:root { color-scheme:dark; font:15px/1.6 system-ui,sans-serif; background:#17181b; color:#f1f0eb }
+body { margin:0 auto; max-width:27rem; padding:clamp(2rem,10vh,6rem) 1.5rem }
+header { display:flex; align-items:center; gap:9px; font-size:14px; letter-spacing:.03em }
+header::before { content:""; width:9px; height:9px; border-radius:50%; background:#abc2b6 }
+small { color:#b8bdc6; margin-left:auto }
+h1 { font-size:1.55rem; margin:2rem 0 .4rem; letter-spacing:.02em; overflow-wrap:anywhere }
+p { color:#bcbec4; margin:.45rem 0 }
+code { display:block; font-size:.82rem; padding:10px 0 20px; border-bottom:1px solid #ffffff20; overflow-wrap:anywhere; direction:ltr; unicode-bidi:isolate }
+label { display:block; margin-top:1.3rem }
+input,select,button { width:100%; box-sizing:border-box; font:inherit; border:1px solid #ffffff24; border-radius:8px; background:#232429; padding:10px 12px; margin-top:6px }
+:focus-visible { outline:2px solid #c1d8ce; outline-offset:2px }
+button { margin-top:1.8rem; cursor:pointer; font-weight:600; background:#e9e9e6; color:#212224 }
+button:hover { background:white }
+</style>
+<header>Spine <small>只读 MCP</small></header>
+<h1>允许 <bdi>{{.Name}}</bdi> 读取快照？</h1>
+<p>客户端可获取开局上下文、检索记录并续期。请核对回调地址后再授权。</p>
+<code>{{.Redirect}}</code>
+<form method="post" action="/oauth/authorize">
+  <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <label>可见域
+    <select name="domain">
+      <option value="all">全部域</option>
+      <option value="work">仅 work</option>
+      <option value="life">仅 life</option>
+    </select>
+  </label>
+  <label>管理员密钥
+    <input type="password" name="admin_key" autocomplete="off" required>
+  </label>
+  <button type="submit">允许只读访问</button>
+</form>
+</html>

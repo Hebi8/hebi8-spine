@@ -262,6 +262,7 @@
 
 | 命令 | 耗时与网络 | 用途 |
 |---|---|---|
+| `h8s serve-mcp --db PATH --public-url URL --state-dir DIR [--listen ADDR]` | 只读本地快照，零外联、零 LLM | [远程 MCP](#remote-mcp) 只提供 `h8s_open` 和 `h8s_recall`。授权状态独立保存 |
 | `h8s web [--listen 127.0.0.1:PORT] [--token-file PATH] [--print-token]` | 仅 IPv4 回环，渲染零外联、零 LLM | [本地工作台与扩展接口](../../extension/README.md)按平台和账号选透镜、同步网页原片。心核编辑和提案批复经本机 outbox 等待单写者处理。`--print-token` 只打印配对令牌并退出 |
 | `h8s init [--type companion\|craft\|custom] [--preset <slug>] [--list-presets] [--root TEXT] [--root-file PATH]` | 零副作用列举或参数式初始化 | `--list-presets` 打印内置去个人化中性示例起点（`explorer` / `sparring` / `craftsman`）并零副作用退出；否则初始化 XDG 目录、`config.json`、空 `spine.db`（14 张表、7 宪法触发器）及初始 10 表 `snapshot.db`。`--preset` 与 `--root`/`--root-file` 互斥，未显式传 `--type` 时自动采用该 preset 推荐 `profile`；仅在显式提供非空 `root`/`preset` 时写入不可变 `root.md` 行与 `meta['root_sha256']`，均未传时默认不插入 `root.md` 行以保留日后一次性写入权 |
 | `h8s open [--scope S] [--mode M] [--format xml\|json]` | `< 20ms`，**0 网络** | 从本地 `snapshot.db (mode=ro&immutable=1)` + `outbox.jsonl` 确定性拼装开场 |
@@ -333,7 +334,7 @@
 #### C. 常驻进程无锁线性一致读序（`h8s mcp` 与嵌入式 `pkg/spine` 强制遵循）
 因为后台 `h8s sync` 的操作顺序是「① `os.Rename` 换入含新 `op` 的 `snapshot.db` → ② 原子清理 `outbox.jsonl` 中对应的 `op`」，常驻进程每次读请求必须按**严格反序**执行三步读取，无需与后台 `sync` 争锁即可彻底消除切换瞬间的短暂失忆：
 1. **先读 `outbox.jsonl`** 拷入内存；
-2. **`os.Stat(snapshot.db)` 核对 `(dev, ino)`**：若与当前已打开只读句柄的 `(dev, ino)` 不一致，关闭旧句柄并重新以 `mode=ro&immutable=1` 打开最新 `snapshot.db`；
+2. **`os.Stat(snapshot.db)` 核对设备号、inode、修改时间与大小**。发现变化时，先在写锁内重新核对文件，再用 `mode=ro&immutable=1` 重开最新快照。单次 `Recall` 的词表和正文查询在同一读锁内使用同一个句柄。
 3. **查询 `snapshot.db` 并按 `processed_ops` 去重合并**：凡已被步骤 2/3 新快照 `processed_ops` 收录的 `op_id` 自动去重忽略，未收录者叠加在视图顶部（任何交错瞬间都只会“两者皆见并去重”或“恰见其一”，绝不漏见）。
 
 ### 3. 极简本地 MCP 服务（`h8s mcp`，共 2 个工具，Schema `< 450 tokens`）
@@ -358,5 +359,17 @@
 - **Claude Code / Codex / Google Antigravity**：`h8s setup` 为 Claude Code 和 Codex 挂载 `SessionStart` 与 `SubagentStart`，为 Antigravity 启用原生插件的 `SessionStart`，统一调用本地 `h8s hook <host>`，**不挂任何 `Stop` / `PostToolUse` 结束钩子**，零回合尾延迟。
 - **嵌入式 Go 包（严守单写者与两平面契约边界）**：仓库导出 `github.com/Hebi8/hebi8-spine/pkg/spine` 与 `pkg/opening`，供上层 Go 工作台进程内零子进程调用。
   - `pkg/spine` **仅读取 `snapshot.db` 的 10 张只读快照契约表**（`meta`、`core_files`、`slot_rules`、`open_works`、`trunk_nodes`、`event_notes`、`marks`、`threads`、`proposals`、`processed_ops`），**不耦合也不向外暴露** `core_diffs`、`session_bindings`、`episodes`、`tombstones` 四张编译器内部表；
-  - 读路径严格执行三步线性一致读序（`outbox` → `Stat(dev, ino)` → `snapshot.db`）；
+  - 本地 `NewReader` 严格执行三步线性一致读序（`outbox` → `Stat` → `snapshot.db`），独立的 `NewSnapshotReader` 仅执行后两步。
   - 严禁任何上层进程直接打开写入 `spine.db`，所有持久化变更一律在 `outbox.lock` 保护下幂等追加至 `outbox.jsonl` 汇入单写者 `h8s compile`。
+
+<a id="remote-mcp"></a>
+
+### 5. 独立只读远程 MCP
+
+`h8s serve-mcp` 以独立进程提供 [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) 服务。默认监听 `127.0.0.1:17881`，由外部代理终止 TLS。`--public-url` 填 HTTPS 来源，省略路径和查询参数，回环测试可用 HTTP。
+
+- **快照**　发布方在同一文件系统内将完整的快照原子替换到 `--db` 指定路径。`spine.NewSnapshotReader` 每次读取都会检查文件变化。服务使用内置 companion 默认配置，跳过本地 CLI 配置、outbox 和同步流程。`GET /healthz` 只返回 `ok` 和可读取的 `snapshot_rev`。快照缺失或无法读取修订时返回 503。
+- **域**　授权页可选 `all`、`work`、`life`。两个工具都以 Token 和场域可见集的交集为上限。省略域或传 `all` 不扩大权限。显式越域或请求与授权无交集的场域会返回工具错误，例如 `life` 访问仅允许 `work` 的 `repo:*`。单域授权省略无域标签的心核与印记。全域授权保留共享内容。
+- **授权**　[MCP 授权发现](https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization) 的资源标识为 `<public-url>/mcp`。动态注册接受 HTTPS 和回环 HTTP 回调，授权码要求 S256，2 分钟内只能兑换一次。访问令牌有效 1 小时，刷新令牌有效 30 天。刷新时两者一起轮换，重放已用过的刷新令牌会撤销该授权。
+- **状态**　每个 `--state-dir` 由一个服务进程使用。首次启动生成 `admin.key`，注册信息与授权摘要原子写入 `oauth.json`，两个文件权限均为 `0600`。管理员密钥仅在核对客户端和回调地址后输入授权页。注册上限为 128，满时优先淘汰最早的未授权客户端。重启保留已签发的授权，临时表单、授权码和 MCP 会话需重新建立。
+- **会话**　`POST /mcp` 的 `initialize` 协商 `2025-06-18`、`2025-03-26` 或 `2024-11-05` 并下发 `Mcp-Session-Id`。后续可携带该 ID 或使用已鉴权的无状态请求。会话上限 128，空闲 30 分钟后失效。跨授权、未知和已失效的 ID 返回 404。`GET /mcp` 提供 SSE 保活，`DELETE /mcp` 终止对应会话及其流。
