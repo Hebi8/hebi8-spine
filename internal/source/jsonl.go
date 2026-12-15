@@ -14,12 +14,15 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/Hebi8/hebi8-spine/internal/config"
 )
 
 // JSONLReader reads standard JSONL transcript files from a local directory,
 // emitting provenance anchors of the form jsonl://<rel_path>#L<1-based-line>.
 type JSONLReader struct {
 	dir      string
+	routes   *config.Config
 	mu       sync.Mutex
 	warnings []string
 }
@@ -27,6 +30,12 @@ type JSONLReader struct {
 // NewJSONLReader constructs a JSONL directory transcript adapter.
 func NewJSONLReader(dir string) *JSONLReader {
 	return &JSONLReader{dir: filepath.Clean(dir)}
+}
+
+// WithWebRoutes enables compile-time routing. A plain JSONL reader can still
+// read archive-only transcripts for local search and indexing.
+func (r *JSONLReader) WithWebRoutes(cfg *config.Config) *JSONLReader {
+	return &JSONLReader{dir: r.dir, routes: cfg}
 }
 
 // SourceID returns "jsonl".
@@ -51,6 +60,7 @@ func (r *JSONLReader) recordWarning(msg string) {
 }
 
 type jsonlRecord struct {
+	WebChatMeta
 	ID           int64      `json:"id,omitempty"`
 	Seq          *int64     `json:"seq,omitempty"`
 	Role         string     `json:"role"`
@@ -64,8 +74,8 @@ type jsonlRecord struct {
 	Calls        []ToolCall `json:"calls,omitempty"`
 	Truncated    bool       `json:"truncated,omitempty"`
 	CallsDropped int        `json:"calls_dropped,omitempty"`
-	Model        string     `json:"model,omitempty"`
 	Scope        string     `json:"scope,omitempty"`
+	ScopeHint    string     `json:"scope_hint,omitempty"`
 	App          string     `json:"app,omitempty"`
 	ProjectPath  string     `json:"project_path,omitempty"`
 	NodeID       string     `json:"node_id,omitempty"`
@@ -97,7 +107,7 @@ func (r *JSONLReader) ScanCandidates(ctx context.Context, sinceUnixMs int64) ([]
 		if d.IsDir() {
 			return nil
 		}
-		if strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
+		if d.Type().IsRegular() && strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
 			rel, rerr := filepath.Rel(r.dir, path)
 			if rerr != nil {
 				r.recordWarning(fmt.Sprintf("jsonl: skip path %s: %v", path, rerr))
@@ -177,6 +187,10 @@ func (r *JSONLReader) LoadMessages(ctx context.Context, ref SessionRef, afterMsg
 	if err != nil {
 		return MessageBatch{}, err
 	}
+	rev := info.ModTime().UnixMilli()
+	if cand.Web != nil {
+		rev = cand.Web.Revision
+	}
 	filtered := make([]RawMessage, 0, len(msgs))
 	for _, m := range msgs {
 		if afterMsgID > 0 && m.ID <= afterMsgID {
@@ -189,7 +203,7 @@ func (r *JSONLReader) LoadMessages(ctx context.Context, ref SessionRef, afterMsg
 	}
 	return MessageBatch{
 		Messages: filtered,
-		Rev:      info.ModTime().UnixMilli(),
+		Rev:      rev,
 		Session:  &cand,
 	}, nil
 }
@@ -217,11 +231,13 @@ func (r *JSONLReader) readFile(relPath, fullPath string) (SessionCandidate, []Ra
 	nodeName := "local"
 	sessionKey := "jsonl:" + relPath
 	var app, projectPath string
+	var web *WebLens
+	var title, model string
 
 	lineNum := int64(0)
 	seqCounter := int64(0)
 
-	escapedLocator := escapeJSONLLocator(relPath)
+	prefix := JSONLAnchorPrefix(relPath)
 
 	for {
 		rawLine, rerr := br.ReadBytes('\n')
@@ -243,6 +259,29 @@ func (r *JSONLReader) readFile(relPath, fullPath string) (SessionCandidate, []Ra
 						return SessionCandidate{}, nil, fmt.Errorf("read %s: %w", relPath, rerr)
 					}
 					continue
+				}
+				if rec.AccountKey != "" && rec.ConversationID != "" && rec.Provider != "" {
+					if r.routes != nil && web == nil {
+						route := r.routes.WebRoute(rec.Provider, rec.AccountKey)
+						if route.CompilePolicy == "archive_only" {
+							return SessionCandidate{}, nil, nil
+						}
+						scope, domain, err := route.Lens(r.routes)
+						if err != nil {
+							return SessionCandidate{}, nil, err
+						}
+						web = &WebLens{Scope: scope, Domain: domain, Revision: info.ModTime().UnixNano()}
+					}
+					app = rec.Provider
+					if rec.UpdatedAtMs >= updatedMs {
+						title, model, updatedMs = rec.Title, rec.Model, rec.UpdatedAtMs
+					}
+				}
+				if rec.Scope == "" {
+					rec.Scope = rec.ScopeHint
+				}
+				if web != nil {
+					rec.Scope = web.Scope
 				}
 				if rec.NodeID != "" && nodeID == "local" {
 					nodeID = rec.NodeID
@@ -300,7 +339,7 @@ func (r *JSONLReader) readFile(relPath, fullPath string) (SessionCandidate, []Ra
 					Truncated:    rec.Truncated,
 					CallsDropped: rec.CallsDropped,
 					Model:        rec.Model,
-					Anchor:       fmt.Sprintf("jsonl://%s#L%d", escapedLocator, lineNum),
+					Anchor:       fmt.Sprintf("%s#L%d", prefix, lineNum),
 					ScopeHint:    rec.Scope,
 				})
 			}
@@ -321,7 +360,13 @@ func (r *JSONLReader) readFile(relPath, fullPath string) (SessionCandidate, []Ra
 		updatedMs = mtimeMs
 	}
 
+	if web != nil {
+		orderWebMessages(msgs)
+	}
 	cand := SessionCandidate{
+		Web:   web,
+		Title: title,
+		Model: model,
 		Ref: SessionRef{
 			SourceID:   "jsonl",
 			NodeID:     nodeID,
@@ -340,14 +385,14 @@ func (r *JSONLReader) readFile(relPath, fullPath string) (SessionCandidate, []Ra
 	return cand, msgs, nil
 }
 
-// escapeJSONLLocator URL-path-escapes each slash-separated segment of relPath and escapes commas
+// JSONLAnchorPrefix URL-path-escapes each slash-separated segment of relPath and escapes commas
 // so filenames containing spaces, brackets, or commas always produce valid no-whitespace anchors.
-func escapeJSONLLocator(relPath string) string {
+func JSONLAnchorPrefix(relPath string) string {
 	parts := strings.Split(filepath.ToSlash(relPath), "/")
 	for i, p := range parts {
 		escaped := url.PathEscape(p)
 		escaped = strings.ReplaceAll(escaped, ",", "%2C")
 		parts[i] = escaped
 	}
-	return strings.Join(parts, "/")
+	return "jsonl://" + strings.Join(parts, "/")
 }

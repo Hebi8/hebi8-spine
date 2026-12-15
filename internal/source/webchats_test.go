@@ -1,0 +1,149 @@
+package source_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+
+	"github.com/Hebi8/hebi8-spine/internal/config"
+	"github.com/Hebi8/hebi8-spine/internal/guard"
+	"github.com/Hebi8/hebi8-spine/internal/source"
+)
+
+func TestWebChatMergeAndRouting(t *testing.T) {
+	paths := config.Paths{DataDir: t.TempDir()}
+	cfg := config.DefaultConfig("companion")
+	cfg.WebAccounts = []config.WebAccount{{Provider: "gemini", AccountKey: "art", Scope: "craft:art", CompilePolicy: "archive_only"}}
+	var chat source.WebChat
+	err := json.Unmarshal([]byte(`{"provider":"gemini","account_key":"art","account_label":"Gallery","conversation_id":"thread","model":"small","title":"Draft","updated_at_ms":42,"messages":[{"id":9007199254740993,"seq":1,"role":"user","text":"draw\nthis","time_ms":40},{"turn_key":"r","seq":2,"role":"assistant","text":"partial"}]}`), &chat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write := func(n int) {
+		t.Helper()
+		if got, err := source.SyncWebChat(paths, cfg, chat); err != nil || got != n {
+			t.Fatalf("sync = %d, %v, want %d", got, err, n)
+		}
+	}
+	write(2)
+	path := filepath.Join(paths.WebChatsDir(), "gemini", "art", "thread.jsonl")
+	read := func() []byte {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	before := read()
+	if !bytes.Contains(before, []byte(`"turn_key":"9007199254740993"`)) {
+		t.Fatal(string(before))
+	}
+	write(0)
+	if !bytes.Equal(before, read()) {
+		t.Fatal("duplicate changed archive")
+	}
+	chat.Messages[1].Text = "final"
+	chat.UpdatedAtMs++
+	write(1)
+	final := read()
+	if bytes.Count(final, []byte{'\n'}) != 2 || bytes.Contains(final, []byte("partial")) {
+		t.Fatal(string(final))
+	}
+	chat.UpdatedAtMs--
+	chat.Messages[1].Text = "late partial"
+	write(0)
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal(info, err)
+	}
+	chat.Messages = []source.WebMessage{{ID: "earlier", Seq: 0, Role: "assistant", Text: "before", TimeMs: 37}, {ID: "next", Seq: 3, Role: "user", Text: "next", TimeMs: 50}}
+	chat.UpdatedAtMs = 50
+	write(2)
+	info2, err := os.Stat(path)
+	if err != nil || !os.SameFile(info, info2) || !bytes.HasPrefix(read(), final) {
+		t.Fatal("append replaced prefix", err)
+	}
+
+	raw := source.NewJSONLReader(paths.WebChatsDir())
+	cands, err := raw.ScanCandidates(t.Context(), 0)
+	if err != nil || len(cands) != 1 || cands[0].Title != "Draft" || cands[0].Model != "small" || cands[0].MessageCount != 4 {
+		t.Fatal(cands, err)
+	}
+	b, err := raw.LoadMessages(t.Context(), cands[0].Ref, 0, 0)
+	if err != nil || b.Messages[0].ScopeHint != "craft:art" || b.Messages[0].Text != "draw\nthis" {
+		t.Fatal(b, err)
+	}
+	gated := raw.WithWebRoutes(cfg)
+	if got, err := gated.ScanCandidates(t.Context(), 0); err != nil || len(got) != 0 {
+		t.Fatal(got, err)
+	}
+	if got, err := gated.LoadMessages(t.Context(), cands[0].Ref, 0, 0); err != nil || len(got.Messages) != 0 {
+		t.Fatal(got, err)
+	}
+	cfg.WebAccounts[0] = config.WebAccount{Provider: "gemini", AccountKey: "art", Scope: "craft:3d", Domain: "work", InjectMode: "off"}
+	got, err := gated.ScanCandidates(t.Context(), 0)
+	if err != nil || len(got) != 1 || got[0].Web.Domain != "work" || got[0].Web.Scope != "craft:3d" {
+		t.Fatal(got, err)
+	}
+	b, err = gated.LoadMessages(t.Context(), got[0].Ref, 0, 0)
+	if err != nil || len(b.Messages) != 4 || b.Messages[0].Text != "before" || b.Messages[1].Anchor != "jsonl://gemini/art/thread.jsonl#L1" || b.Messages[2].Text != "final" || b.Messages[2].Time != 42 || b.Messages[3].ScopeHint != "craft:3d" {
+		t.Fatal(b, err)
+	}
+}
+
+func TestWebChatPathsAndConcurrentSync(t *testing.T) {
+	paths := config.Paths{DataDir: t.TempDir()}
+	cfg := config.DefaultConfig("craft")
+	chat := source.WebChat{WebChatMeta: source.WebChatMeta{Provider: "claude", AccountKey: "claude:default", ConversationID: "abc"}, Messages: []source.WebMessage{{ID: "a", Role: "user", Text: "first"}}}
+	for _, invalid := range []string{"", "..", ".", "*", "/tmp/x", "a/../b", `..\a`, "bad\nkey"} {
+		bad := chat
+		bad.AccountKey = invalid
+		if _, err := source.SyncWebChat(paths, cfg, bad); err == nil {
+			t.Errorf("account %q", invalid)
+		}
+		bad = chat
+		bad.ConversationID = invalid
+		if _, err := source.SyncWebChat(paths, cfg, bad); err == nil {
+			t.Errorf("conversation %q", invalid)
+		}
+	}
+	if err := os.MkdirAll(paths.WebChatsDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(paths.WebChatsDir(), "claude")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.SyncWebChat(paths, cfg, chat); err == nil {
+		t.Fatal("escaped webchats directory")
+	}
+	chat.Provider = "chatgpt"
+	var wg sync.WaitGroup
+	for i := range 10 {
+		wg.Go(func() {
+			c := chat
+			c.Messages = []source.WebMessage{{TurnKey: fmt.Sprint(i % 5), Role: "user", Text: "duplicate", Seq: int64(i % 5)}}
+			if _, err := source.SyncWebChat(paths, cfg, c); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	r := source.NewJSONLReader(paths.WebChatsDir()).WithWebRoutes(cfg)
+	cs, err := r.ScanCandidates(t.Context(), 0)
+	if err != nil || len(cs) != 1 || cs[0].MessageCount != 5 {
+		t.Fatal(cs, err)
+	}
+	b, err := r.LoadMessages(t.Context(), cs[0].Ref, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, m := range b.Messages {
+		if m.Seq != int64(i) || guard.ValidateAuthorityAnchor(m.Anchor, false) != nil {
+			t.Fatal(m)
+		}
+	}
+}

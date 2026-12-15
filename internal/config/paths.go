@@ -70,6 +70,8 @@ func (p Paths) CompileLock() string       { return filepath.Join(p.DataDir, "com
 func (p Paths) SecretsDir() string        { return filepath.Join(p.DataDir, "secrets") }
 func (p Paths) LLMKeyFile() string        { return filepath.Join(p.SecretsDir(), "llm.key") }
 func (p Paths) SyncTokenFile() string     { return filepath.Join(p.SecretsDir(), "sync.token") }
+func (p Paths) WebTokenFile() string      { return filepath.Join(p.ConfigDir, "web.token") }
+func (p Paths) WebChatsDir() string       { return filepath.Join(p.DataDir, "webchats") }
 func (p Paths) InboxDir() string          { return filepath.Join(p.DataDir, "inbox") }
 func (p Paths) SnapshotsDir() string      { return filepath.Join(p.DataDir, "snapshots") }
 func (p Paths) LatestSnapshotZst() string { return filepath.Join(p.SnapshotsDir(), "latest.db.zst") }

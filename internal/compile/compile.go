@@ -113,6 +113,9 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, opts Optio
 			readerInitErr = rerr
 		}
 	}
+	if local, ok := reader.(*source.JSONLReader); ok {
+		reader = local.WithWebRoutes(cfg)
+	}
 
 	// Stage 0: 0-LLM deterministic inbox/outbox ledger + late session_bind + MCP 6h back-binding + expiration.
 	// Always runs before Stage 1 even when source/LLM initialization fails so CLI records & handoffs commit cleanly.

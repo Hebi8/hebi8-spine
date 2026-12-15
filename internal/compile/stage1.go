@@ -86,7 +86,7 @@ func runStage1(
 	w *store.Writer,
 	paths config.Paths,
 	cfg *config.Config,
-	reader source.Reader,
+	primary source.Reader,
 	gen llm.Generator,
 	opts Options,
 	nowMs int64,
@@ -105,8 +105,9 @@ func runStage1(
 	}
 
 	// 1. Forgotten Tombstone In-Place Redaction via Reader.ScanForgotten.
-	if reader != nil {
-		redactedCount, err := processForgotten(ctx, w, paths, reader, watermarks, nowMs, opts.DryRun, res)
+	var readers []source.Reader
+	if primary != nil {
+		redactedCount, err := processForgotten(ctx, w, paths, primary, watermarks, nowMs, opts.DryRun, res)
 		if err != nil {
 			return stateChanged, err
 		}
@@ -114,10 +115,15 @@ func runStage1(
 			res.ForgottenRedacted += redactedCount
 			stateChanged = true
 		}
+		readers = append(readers, primary)
+		if primary.SourceID() == "h8c" {
+			readers = append(readers, source.NewJSONLReader(paths.WebChatsDir()).WithWebRoutes(cfg))
+		}
 	}
 
-	// 2. Scan incremental session candidates.
-	if reader != nil {
+	// 2. Keep independent episode/watermark keys and use only the primary
+	// reader for MCP authority back-binding during inter-unit Stage 0 yields.
+	for _, reader := range readers {
 		sinceMs := parseSinceMs(cfg.Source.Since)
 		candidates, err := reader.ScanCandidates(ctx, sinceMs)
 		drainReaderWarnings(reader, paths, nowMs, res)
@@ -157,12 +163,13 @@ func runStage1(
 				// Only a settled list watermark covers the whole session. A committed prefix
 				// can share its last timestamp with a suffix deferred by rate limiting.
 				wm, hasWM := watermarks.Get(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey)
-				if hasWM && cand.UpdatedAtMs <= wm.UpdatedAtMs && cand.MessageCount == wm.MessageCount {
+				if hasWM && cand.UpdatedAtMs <= wm.UpdatedAtMs && cand.MessageCount == wm.MessageCount &&
+					(cand.Web == nil || cand.Web.Revision == prev.ContentRev) {
 					continue
 				}
 			}
 
-			changed, err := processCandidateSession(ctx, w, paths, cfg, reader, gen, watermarks, cand, prev, hasPrev, sinceMs, opts.DryRun, nowMs, lastStage0FP, res)
+			changed, err := processCandidateSession(ctx, w, paths, cfg, reader, primary, gen, watermarks, cand, prev, hasPrev, sinceMs, opts.DryRun, nowMs, lastStage0FP, res)
 			drainReaderWarnings(reader, paths, nowMs, res)
 			stateChanged = stateChanged || changed
 			if err != nil {
@@ -310,7 +317,7 @@ func processCandidateSession(
 	w *store.Writer,
 	paths config.Paths,
 	cfg *config.Config,
-	reader source.Reader,
+	reader, primary source.Reader,
 	gen llm.Generator,
 	watermarks *sourceWatermarkStore,
 	cand source.SessionCandidate,
@@ -325,6 +332,10 @@ func processCandidateSession(
 	binding, hasBinding, err := loadSessionBinding(ctx, w.DB(), cand.Ref.NodeID, cand.Ref.SessionKey)
 	if err != nil {
 		return false, err
+	}
+	if cand.Web != nil {
+		binding = sessionBindingRow{Scope: cand.Web.Scope, Domain: cand.Web.Domain, PersonaMode: "interactive"}
+		hasBinding = true
 	}
 	personaMode := ""
 	if hasBinding {
@@ -513,7 +524,13 @@ func processCandidateSession(
 
 	default:
 		// Normal incremental fetch for compiled, skipped_quiet, or quarantined (resuming after quarantined.LastSeq).
-		batch, err := reader.LoadMessages(ctx, cand.Ref, prev.LastMsgID, 0)
+		after := prev.LastMsgID
+		// A backfill may amend a streamed answer and add turns in one batch.
+		// Verify the prefix of this local file even on a nonempty suffix.
+		if cand.Web != nil {
+			after = 0
+		}
+		batch, err := reader.LoadMessages(ctx, cand.Ref, after, 0)
 		if errors.Is(err, source.ErrSessionUnavailable) || errors.Is(err, source.ErrSessionIncomplete) {
 			return false, nil
 		}
@@ -525,14 +542,14 @@ func processCandidateSession(
 		}
 
 		var pendingRaw []source.RawMessage
-		needFallback := len(batch.Messages) == 0 || batch.Messages[0].Seq <= prev.LastSeq
+		needFallback := cand.Web != nil || len(batch.Messages) == 0 || batch.Messages[0].Seq <= prev.LastSeq
 		if needFallback {
-			fullBatch, ferr := reader.LoadMessages(ctx, cand.Ref, 0, 0)
-			if errors.Is(ferr, source.ErrSessionUnavailable) || errors.Is(ferr, source.ErrSessionIncomplete) {
-				return false, nil
-			}
-			if ferr != nil {
-				return false, nil
+			fullBatch := batch
+			if after > 0 {
+				fullBatch, err = reader.LoadMessages(ctx, cand.Ref, 0, 0)
+				if err != nil {
+					return false, nil
+				}
 			}
 			if len(fullBatch.Messages) == 0 {
 				return false, nil
@@ -703,7 +720,7 @@ func processCandidateSession(
 				if changed {
 					anyChanged = true
 				}
-				if yChanged, yerr := yieldStage0IfInputsChanged(ctx, w, paths, cfg, reader, nowMs, lastStage0FP, res); yerr != nil {
+				if yChanged, yerr := yieldStage0IfInputsChanged(ctx, w, paths, cfg, primary, nowMs, lastStage0FP, res); yerr != nil {
 					return anyChanged, yerr
 				} else if yChanged {
 					anyChanged = true
@@ -774,7 +791,7 @@ func processCandidateSession(
 		}
 
 		if chunkSourceRewritten {
-			prefixes := store.SessionAnchorPrefixes(cand.Ref.NodeID, cand.Ref.NodeName, cand.Ref.SessionKey)
+			prefixes := episodeAnchorPrefixes(cand.Ref)
 			if err := store.RetractUnreferencedSessionNotes(ctx, tx, prefixes, "source_rewritten"); err != nil {
 				_ = tx.Rollback()
 				return anyChanged, err
@@ -848,7 +865,7 @@ func processCandidateSession(
 		curPriorRaw = tailMessages(ch.Raw, 2)
 
 		// Inter-unit Stage 0 yield: only runs when new inbox/ files or outbox.jsonl changes are detected.
-		if yChanged, yerr := yieldStage0IfInputsChanged(ctx, w, paths, cfg, reader, nowMs, lastStage0FP, res); yerr != nil {
+		if yChanged, yerr := yieldStage0IfInputsChanged(ctx, w, paths, cfg, primary, nowMs, lastStage0FP, res); yerr != nil {
 			return anyChanged, yerr
 		} else if yChanged {
 			anyChanged = true
@@ -890,6 +907,9 @@ func applyExtractedEpisode(
 
 	visibleDomains := cfg.VisibleDomains(scope)
 	clampDomain := func(dom string) string {
+		if cand.Web != nil {
+			return sessionDomain
+		}
 		dom = strings.TrimSpace(dom)
 		if dom != "" && cfg.HasDomain(dom) && slices.Contains(visibleDomains, dom) {
 			return dom
@@ -1257,7 +1277,7 @@ func recordEpisodeFailure(
 	defer tx.Rollback()
 
 	if sourceRewritten {
-		prefixes := store.SessionAnchorPrefixes(ref.NodeID, ref.NodeName, ref.SessionKey)
+		prefixes := episodeAnchorPrefixes(ref)
 		if err := store.RetractUnreferencedSessionNotes(ctx, tx, prefixes, "source_rewritten"); err != nil {
 			return status, false, err
 		}
@@ -1358,7 +1378,7 @@ func upsertSkippedEpisode(
 	defer tx.Rollback()
 
 	if sourceRewritten {
-		prefixes := store.SessionAnchorPrefixes(ref.NodeID, ref.NodeName, ref.SessionKey)
+		prefixes := episodeAnchorPrefixes(ref)
 		if err := store.RetractUnreferencedSessionNotes(ctx, tx, prefixes, "source_rewritten"); err != nil {
 			return false, err
 		}
@@ -1685,6 +1705,13 @@ func resolveEpisodeAttribution(
 		}
 	}
 	return scope, domain, mode
+}
+
+func episodeAnchorPrefixes(ref source.SessionRef) []string {
+	if ref.SourceID == "jsonl" {
+		return []string{source.JSONLAnchorPrefix(ref.Locator)}
+	}
+	return store.SessionAnchorPrefixes(ref.NodeID, ref.NodeName, ref.SessionKey)
 }
 
 func isSessionTombstoned(ctx context.Context, db *sql.DB, nodeID, nodeName, sessionKey string) bool {

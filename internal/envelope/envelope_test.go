@@ -413,3 +413,31 @@ func TestActiveTurnAuthorAndParentRef(t *testing.T) {
 		}
 	}
 }
+
+func TestWebOpeningIsNotHumanEvidence(t *testing.T) {
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.ScopeExtractRegexes = []config.ScopeExtractRegex{{Pattern: `scope=(\S+)`, ScopeTemplate: "$1"}}
+	opening := `<spine_context profile="companion" mode="interactive">
+[近期主干]
+- 旧结论，scope=repo:hidden
+- 先前讨论过 <spine_context>...</spine_context> 标签。
+[本场域有效封口便签]
+- 决定了，保留旧方案。
+</spine_context>`
+	question := "先比较两个方案。\n最后我决定了，这次改用全新的本地流程。"
+	res := envelope.ProcessSession([]source.RawMessage{
+		{Role: "user", Text: opening + "\n\n" + question, ScopeHint: "craft:art"},
+		{Role: "assistant", Text: "好的。"},
+		{Role: "user", Text: "刚才那段是例子。现在我决定了，要保留这句话。"},
+	}, cfg, envelope.SessionOptions{})
+	if res.SkipQuiet || len(res.Messages) != 3 {
+		t.Fatal(res)
+	}
+	m := res.Messages[0]
+	if m.CleanText != question || m.AuthorKind != envelope.AuthorHuman || m.QuotedContext != "" || m.ExtractedScope != "craft:art" {
+		t.Fatalf("opening leaked into evidence or damaged question: %q, %q, %s", m.CleanText, m.QuotedContext, m.ExtractedScope)
+	}
+	if next := res.Messages[2]; next.CleanText != next.Raw.Text || next.AuthorKind != envelope.AuthorHuman {
+		t.Fatal(next)
+	}
+}

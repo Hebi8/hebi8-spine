@@ -246,6 +246,8 @@ type Config struct {
 	LLM           LLMConfig           `json:"llm,omitempty"`
 	EnvelopeRules EnvelopeRulesConfig `json:"envelope_rules,omitempty"`
 	Sync          SyncConfig          `json:"sync,omitempty"`
+	Web           WebConfig           `json:"web,omitempty"`
+	WebAccounts   []WebAccount        `json:"web_accounts,omitempty"`
 }
 
 // DefaultQuotas returns the specification v2 default quota table (doc 01 §III.1).
@@ -333,6 +335,7 @@ func DefaultConfig(profile string) *Config {
 		},
 		Quotas:  DefaultQuotas(),
 		Budgets: DefaultBudgets(),
+		Web:     WebConfig{Listen: DefaultWebListen},
 		Source: SourceConfig{
 			Driver:         "h8c",
 			QuietWindowMin: 45,
@@ -410,10 +413,14 @@ func Save(path string, cfg *Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
+	return saveJSON(path, cfg)
+}
+
+func saveJSON(path string, value any) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return fmt.Errorf("mkdir config dir: %w", err)
 	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
+	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
@@ -543,7 +550,7 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("scope_extract_regexes[%d].pattern: %w", i, err)
 		}
 	}
-	return nil
+	return c.validateWeb()
 }
 
 // Location returns the loaded IANA timezone, falling back to time.UTC.

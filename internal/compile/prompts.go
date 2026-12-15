@@ -200,8 +200,12 @@ func buildExtractEpisodeRequest(
 
 	var b strings.Builder
 	b.WriteString(llm.CompilerInternalSentinel + "\n")
+	allowed := cfg.VisibleDomains(scope)
+	if cand.Web != nil {
+		allowed = []string{domain}
+	}
 	fmt.Fprintf(&b, "## EPISODE METADATA\nscope: %s\ndomain: %s\nallowed_domains: %v\nmode: %s\nmarks_only: %v\n",
-		scope, domain, cfg.VisibleDomains(scope), mode, marksOnly)
+		scope, domain, allowed, mode, marksOnly)
 	fmt.Fprintf(&b, "friction_score: %.2f (uniq_err=%d, streaks=%d, human_redirects=%d, substantive_change=%v)\n",
 		gateResult.FrictionScore, gateResult.UniqueErrors, gateResult.ErrorStreaks, gateResult.HumanRedirects, gateResult.HasSubstantiveChange)
 	if len(cand.Files) > 0 {

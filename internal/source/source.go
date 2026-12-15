@@ -61,6 +61,7 @@ type SessionCandidate struct {
 	UpdatedAtMs  int64
 	MessageCount int64
 	Files        []string
+	Web          *WebLens // Present only on routed webchat transcripts.
 }
 
 // MessageBatch is the result of LoadMessages for a single session.
