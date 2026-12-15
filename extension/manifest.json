@@ -19,7 +19,7 @@
         "https://chatgpt.com/*",
         "https://claude.ai/*"
       ],
-      "js": ["shared.js", "providers.js", "archive.js", "capsule.js", "content.js"],
+      "js": ["shared.js", "bubbles.js", "providers.js", "archive.js", "capsule.js", "content.js"],
       "run_at": "document_start"
     }
   ]

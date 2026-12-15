@@ -5,16 +5,16 @@ header, footer { display: flex; justify-content: space-between; align-items: cen
 header { padding-bottom: 12px; border-bottom: 1px solid #35403e }
 b { font-size: 23px; letter-spacing: -.8px }
 #state { font-size: 12px; color: #f1bd8e; overflow-wrap: anywhere }
-#state.online { color: #adf0cc }
+#state.online { color: #e1e3e7 }
 #state::before { content: ""; width: 7px; height: 7px; border-radius: 50%; display: inline-block; margin-right: 7px; background: currentColor }
 label { display: block; margin-top: 16px; color: #bdc9c6 }
 input, button { font: inherit; border-radius: 7px; color: inherit; border: 0 }
 input { font: 12px Menlo,monospace; color: #eef4f1; width: 100%; background: #1b2223; padding: 10px; border: 1px solid #3a4745; margin-top: 6px }
-:focus-visible { outline: 2px solid #adf0cc; outline-offset: 2px }
+:focus-visible { outline: 2px solid #e1e3e7; outline-offset: 2px }
 p { font-size: 12px; color: #92a4a1; margin: 12px 0 16px }
 code { color: #d3dedc }
 button { cursor: pointer; background: none; padding: 6px 0 }
-button:hover { color: #adf0cc }
-#save { padding: 9px; width: 100%; background: #adf0cc; color: #102b22; font-weight: 600 }
+button:hover { color: #e1e3e7 }
+#save { padding: 9px; width: 100%; background: #e1e3e7; color: #212329; font-weight: 600 }
 #save:disabled { opacity: .6 }
 footer { margin-top: 10px; font-size: 12px; color: #bdc9c6 }

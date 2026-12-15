@@ -80,6 +80,15 @@ module.exports = async function currentSites({ctx, archive, state, until, shadow
     await page.goto(url);
     await until(async () => (await shadow(page))?.includes("general"), url + " capsule");
     const editor = page.locator("[contenteditable]");
+    if (claude) {
+      // The uncolored form falls back to a solid surface. Neither the tab
+      // nor the privacy banner should capture the pointer while reading.
+      await page.mouse.move(2, 2);
+      await page.waitForSelector("#h8s-capsule", {state:"hidden"});
+      await editor.focus();
+      await page.waitForSelector("#h8s-capsule.active");
+      assert.equal(await page.locator("#h8s-capsule").evaluate(el => el.style.getPropertyValue("--bg")), "#fff");
+    }
     if (!claude) {
       const account = (await state()).accounts.find(a => a.provider === "chatgpt" && !a.label);
       assert.ok(account && account.account_key !== "chatgpt:default");

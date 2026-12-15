@@ -4,7 +4,7 @@
   const provider = Spine.providers[location.hostname];
   const send = Spine.message;
   const currentRoute = () => location.pathname + location.search;
-  let editor, hint, account, signal, path, routeURL;
+  let hint, account, signal, path, routeURL, override;
   let head, staleHead;
   let generation = 0;
   let sent = false;
@@ -22,27 +22,48 @@
     change: (mode, scope) => configure("change", {mode, scope, key: account.route.account_key}, true),
     alias: label => configure("alias", {label}, true),
     inspect: () => send("inspect"),
-    inject: manual,
+    toggle: armed => {
+      override = armed;
+      updateRound();
+      capsule.close();
+    },
   });
+
+  function armed(mode) {
+    return mode === "auto" ? override !== false : mode === "manual" && override === true;
+  }
+
+  function updateRound() {
+    const first = Spine.firstTurn(provider, location.pathname, Spine.firstMessage(provider), sent);
+    const mode = account?.route.inject_mode;
+    capsule.round(first, first && armed(mode), mode);
+  }
 
   async function configure(type, fields = {}, preview = false) {
     if (!hint) return;
     const id = ++generation;
+    if (type !== "route") override = undefined;
     if (type === "alias") {
       account = null;
       archive.reset();
       capsule.render(null, "切换中");
+      updateRound();
     }
     try {
       const current = await send(type, {hint, ...fields});
       if (id !== generation) return;
-      if (account?.route.account_key !== current.route.account_key) archive.reset();
+      const old = account?.route;
+      const route = current.route;
+      const changed = !old || ["account_key", "inject_mode", "scope", "domain"].some(k => old[k] !== route[k]);
+      if (old?.account_key !== route.account_key) archive.reset();
+      if (changed) override = undefined;
       account = current;
-      capsule.render(account, offline, type === "route");
+      capsule.render(account, offline, type === "route" && !changed);
+      updateRound();
       collect();
-      if (preview && current.route.inject_mode !== "off") {
-        const result = await send("open", {key: current.route.account_key});
-        if (id === generation) capsule.preview(result.xml);
+      if ((changed || preview) && route.inject_mode !== "off") {
+        const result = await send("open", {key: route.account_key});
+        if (id === generation && result.account.account_key === route.account_key && result.xml) capsule.lens(result);
       }
     } catch (error) {
       if (id !== generation) return;
@@ -50,6 +71,7 @@
         account = null;
         offline = error.message;
         capsule.render(null, offline);
+        updateRound();
       }
       capsule.status(error.message);
     }
@@ -57,10 +79,12 @@
 
   function identify(next) {
     signal = next;
+    override = undefined;
     const id = ++generation;
     hint = account = null;
     archive.reset();
     capsule.render(null, "连接中");
+    updateRound();
     Spine.identity(provider, next).then(value => {
       if (generation !== id) return;
       hint = value;
@@ -73,24 +97,7 @@
     return next.id === signal?.id && next.fallback === signal?.fallback;
   }
 
-  async function manual() {
-    const target = editor;
-    const start = currentRoute();
-    const id = generation;
-    const original = Spine.readEditor(target);
-    try {
-      const result = await send("open", {key: account.route.account_key});
-      if (id !== generation || start !== currentRoute() || !sameUser() || !target.isConnected || original !== Spine.readEditor(target)) return;
-      if (!result.xml) return capsule.status("已关闭注入");
-      if (Spine.prepend(target, result.xml)) capsule.close();
-      else capsule.status("已注入");
-    } catch (error) {
-      capsule.status(error.message);
-    }
-  }
-
-  // Only delay a trusted first send when auto is armed. Re-check the account,
-  // editor and route after the asynchronous read before touching the draft.
+  // The menu changes intent only. Re-fetch the authorized opening at send time.
   async function submit(event) {
     if (!event.isTrusted || event.isComposing || event.keyCode === 229) return;
     const target = Spine.editor(provider);
@@ -111,9 +118,11 @@
     }
     const original = Spine.readEditor(target);
     const start = currentRoute();
+    if (start !== routeURL) scan();
     if (!original.trim() || !Spine.firstTurn(provider, location.pathname, Spine.firstMessage(provider), sent)) return;
-    if (account?.route.inject_mode !== "auto" || !sameUser() || Spine.hasOpening(original)) {
+    if (!armed(account?.route.inject_mode) || !sameUser() || Spine.hasOpening(original)) {
       sent = true;
+      updateRound();
       if (!account) capsule.status(offline);
       return;
     }
@@ -121,7 +130,8 @@
     event.preventDefault();
     event.stopImmediatePropagation();
     pending = true;
-    const key = account.route.account_key;
+    const route = account.route;
+    const key = route.account_key;
     const id = generation;
     let timeout;
     try {
@@ -131,7 +141,8 @@
           timeout = setTimeout(() => reject(new Error("离线")), 950);
         }),
       ]);
-      if (id === generation && result.account.inject_mode === "auto" && result.account.account_key === key &&
+      if (id === generation && armed(route.inject_mode) && result.account.inject_mode === route.inject_mode &&
+          result.account.scope === route.scope && result.account.domain === route.domain && result.account.account_key === key &&
           start === currentRoute() && sameUser() && target.isConnected && !Spine.firstMessage(provider) &&
           original === Spine.readEditor(target) && target !== composing) {
         Spine.prepend(target, result.xml);
@@ -149,6 +160,7 @@
     const draft = Spine.readEditor(target);
     if (draft !== original && !Spine.hasOpening(draft)) return;
     sent = true;
+    updateRound();
     const submitter = button.isConnected ? button : Spine.sendButton(provider);
     submitter?.click();
   }
@@ -191,32 +203,29 @@
       path = location.pathname;
       routeURL = currentRoute();
       sent = !!Spine.conversation(provider, path);
+      override = undefined;
       fallbackID = firstSeen = null;
       archive.reset();
       capsule.close();
     }
-    const found = Spine.editor(provider);
-    if (found !== editor) {
-      editor = found;
-      resize.disconnect();
-      if (editor) resize.observe(editor);
-    }
-    capsule.position(editor);
+    const editor = Spine.editor(provider);
+    capsule.bind(editor);
+    updateRound();
+    Spine.foldOpenings(provider);
     if (!editor && !first) return;
     if (accountChanged || (!signal.label && next.label)) identify(next);
     else if (navigated && !sent) configure("route");
     else collect();
   }
 
-  const resize = new ResizeObserver(() => capsule.position(editor));
-  const observer = new MutationObserver(() => {
-    if (schedule) return;
+  const observer = new MutationObserver(records => {
+    if (schedule || records.every(r => r.target.id === "h8s-capsule")) return;
     schedule = setTimeout(() => { schedule = null; scan(); }, 120);
   });
   observer.observe(document, {
     childList: true, subtree: true, characterData: true, attributes: true,
     attributeFilter: [
-      "aria-label", "data-is-streaming", "data-user-id", "data-account-id", "data-message-id", "data-turn-id",
+      "class", "style", "data-theme", "aria-label", "data-is-streaming", "data-user-id", "data-account-id", "data-message-id", "data-turn-id",
       "data-talvt-turn-state", "data-response-body", "data-dil-message-id", "data-accepted-prompt-id", "data-chatgpt-search-unit-key",
     ],
   });
@@ -234,8 +243,9 @@
     if (event.key === "Enter") submit(event);
   }, true);
   window.addEventListener("click", submit, true);
-  window.addEventListener("resize", () => capsule.position(editor));
-  window.addEventListener("scroll", () => capsule.position(editor), true);
+  window.addEventListener("resize", scan);
+  matchMedia("(prefers-color-scheme: dark)").addEventListener("change", scan);
+  window.addEventListener("scroll", capsule.position, true);
   window.addEventListener("popstate", scan);
   window.addEventListener("focus", () => {
     if (account) configure("route");

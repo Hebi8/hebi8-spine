@@ -34,15 +34,19 @@ const sites = {
 function fixture(s) {
   return String.raw`<!doctype html><meta charset="utf-8"><title>Sketch</title>
   <style>form{position:fixed;top:66%;left:20%;width:60%}textarea,[contenteditable]{display:block;width:100%;height:90px;overflow:auto;white-space:pre-wrap;border:1px solid}p{margin:0}user-query,model-response{display:block;white-space:pre-wrap}</style>
-  ${s.profile}<main></main><form>${s.editor}<button id="submit" type="button" ${s.button}>Send</button></form>
+  ${s.profile}<main></main>
+  <template id="user">${s.user}</template><template id="assistant">${s.assistant}</template>
+  <form><input-area-v2>${s.editor}<button id="submit" type="button" ${s.button}>Send</button></input-area-v2></form>
+  <style>input-area-v2 {display:block; background:rgb(238, 241, 245); border-radius:24px; padding:8px}
+    body.dark input-area-v2 {background:rgb(39, 39, 43)} body.dark [contenteditable]{color:rgb(224, 222, 220)}
+    main {white-space:pre-wrap} form {background:rgba(132, 72, 10, 0)}</style>
   <script>
     const editor = document.querySelector("textarea,[contenteditable]");
     const button = document.querySelector("#submit");
     window.sent = [];
     window.turn = (user, value) => {
-      const t = document.createElement('template');
-      t.innerHTML = user ? '${s.user}' : '${s.assistant}';
-      const n = t.content.firstChild;
+      const t = document.getElementById(user ? "user" : "assistant");
+      const n = t.content.firstChild.cloneNode();
       n.textContent = value;
       document.querySelector("main").append(n);
     };
@@ -84,13 +88,28 @@ async function shadow(page, control, option) {
   }
   const tree = find(root);
   try {
-    if (!control) return tree?.children.find(n => n.attributes?.includes("chip"))?.children?.[0].nodeValue;
-    function locate(n) {
-      if (n.attributes?.includes(control) || n.nodeName === "BUTTON" && n.children?.[0].nodeValue === control) return n;
+    if (!tree) return;
+    if (!control) {
+      function content(n) { return n.nodeValue + (n.children || []).map(content).join(""); }
+      return content(tree.children.find(n => n.attributes?.includes("tab")));
+    }
+    const locateID = name => locate(tree, name);
+    function locate(n, key = control) {
+      if (n.attributes?.includes(key) || ["BUTTON","SUMMARY"].includes(n.nodeName) && n.children?.[0].nodeValue === key) return n;
       for (const child of n.children || []) {
-        const found = locate(child);
+        const found = locate(child, key);
         if (found) return found;
       }
+    }
+    if (control === "$state") {
+      const open = !locateID("menu").attributes.includes("hidden");
+      return {open, skip:!locateID("skip").attributes.includes("hidden"),
+        expanded:locateID("preview").attributes.includes("open"),
+        ...(open && {summary:locateID("overview").children?.[0].nodeValue})};
+    }
+    if (control === "chip" && !await page.locator("#h8s-capsule").isVisible()) {
+      await page.locator("textarea,[contenteditable]").first().hover();
+      await page.waitForSelector("#h8s-capsule.active");
     }
     const node = locate(tree);
     assert.ok(node, "no capsule control " + control);
@@ -107,6 +126,105 @@ async function shadow(page, control, option) {
   } finally {
     await client.detach();
   }
+}
+
+async function checkBubble(page, provider, original) {
+  const client = await page.context().newCDPSession(page);
+  const worlds = [];
+  client.on("Runtime.executionContextCreated", ({context}) => worlds.push(context));
+  await client.send("Runtime.enable");
+  let contextId;
+  for (const world of worlds.filter(w => w.auxData.type === "isolated")) {
+    const {result} = await client.send("Runtime.evaluate", {contextId:world.id, expression:"typeof Spine"});
+    if (result.value === "object") contextId = world.id;
+  }
+  assert.ok(contextId, "extension world");
+  async function raw() {
+    const {result} = await client.send("Runtime.evaluate", {contextId,
+      expression:`Spine.turns("${provider}")[0].text`,returnByValue:true});
+    return result.value;
+  }
+  async function inspect() {
+    const {root} = await client.send("DOM.getDocument", {depth:-1, pierce:true});
+    function find(n) {
+      if (n.shadowRoots?.[0].children?.[0]?.nodeName === "BUTTON") return n.shadowRoots[0];
+      for (const child of n.children || []) {
+        const found = find(child);
+        if (found) return found;
+      }
+    }
+    return find(root)?.children;
+  }
+  try {
+    for (const expanded of [false,true,false]) {
+      const [button, pre, body] = await inspect();
+      assert.match(button.children[0].children[0].nodeValue, /Spine context · workspace:general \(\d+字\)/);
+      assert.equal(button.children[1].children[0].nodeValue, expanded ? "收起 ▾" : "展开 ▸");
+      assert.equal(pre.attributes.includes("hidden"), !expanded);
+      assert.equal(body.children[0].nodeValue, "第一轮原文");
+      assert.equal(pre.children[0].nodeValue + "\n\n第一轮原文", original);
+      assert.equal(await raw(), original);
+      const {model:{border}} = await client.send("DOM.getBoxModel", {nodeId:button.nodeId});
+      await page.mouse.click((border[0]+border[4])/2,(border[1]+border[5])/2);
+    }
+    await page.evaluate(() => {
+      const node = document.querySelector("main").firstChild;
+      node.dataset.spineRaw = "forged";
+      node.firstChild.nodeValue = "edited by host";
+    });
+    assert.equal(await raw(), "edited by host");
+    await page.evaluate(() => {
+      const node = document.querySelector("main").firstChild;
+      const next = node.cloneNode();
+      next.textContent = "replacement";
+      node.replaceWith(next);
+    });
+    assert.equal(await raw(), "replacement");
+  } finally {
+    await client.detach();
+  }
+}
+
+async function checkTab(page) {
+  const box = page.locator("#h8s-capsule");
+  const shell = page.locator("input-area-v2");
+  const editor = page.locator("[contenteditable]");
+  await page.mouse.move(2, 2);
+  await page.waitForSelector("#h8s-capsule", {state:"hidden"});
+  await shell.hover();
+  await box.waitFor({state:"visible"});
+  const rect = await shell.boundingBox();
+  const tab = await box.boundingBox();
+  assert.equal(tab.height, 22);
+  assert.equal(tab.x, rect.x + 16);
+  assert.equal(tab.y, Math.round(rect.y - 21));
+  await page.mouse.move(tab.x+20, tab.y+8, {steps:6});
+  await wait(250);
+  assert.ok(await box.isVisible());
+  const bg = () => box.evaluate(el => el.style.getPropertyValue("--bg"));
+  assert.equal(await bg(), "rgb(238, 241, 245)");
+  await page.evaluate(() => document.body.classList.add("dark"));
+  await until(async () => (await bg()) === "rgb(39, 39, 43)", "dark shell");
+  await editor.fill("只发这句");
+  await page.mouse.move(2, 2);
+  await wait(250);
+  assert.ok(await box.isVisible());
+  await shadow(page,"skip");
+  assert.deepEqual(await shadow(page,"$state"), {open:false,skip:false,expanded:false});
+  assert.equal(await editor.innerText(), "只发这句");
+  await shadow(page,"chip");
+  await until(async () => (await shadow(page,"$state")).summary?.includes("主干"), "lens sections");
+  const state = await shadow(page,"$state");
+  assert.match(state.summary,/^\d+字/);
+  assert.ok(state.open && !state.expanded);
+  await shadow(page, "原文预览");
+  assert.ok((await shadow(page,"$state")).expanded);
+  assert.equal(await editor.innerText(), "只发这句");
+  await editor.press("Enter");
+  await page.waitForFunction(() => sent.length === 1);
+  assert.deepEqual(await page.evaluate(() => sent), ["只发这句"]);
+  assert.equal((await shadow(page,"$state")).skip,false);
+  console.log("Flush tab geometry, native theme, focus, hover, summary, one-turn skip OK");
 }
 
 async function smoke(dir) {
@@ -169,7 +287,8 @@ async function smoke(dir) {
     await ctx.route("https://**/*", route => {
       const site = sites[new URL(route.request().url()).hostname];
       if (!site) return route.abort();
-      return route.fulfill({contentType:"text/html", body:fixture(site)});
+      return route.fulfill({contentType:"text/html", body:fixture(site),
+        headers:{"Content-Security-Policy":"require-trusted-types-for 'script'"}});
     });
 
     const worker = ctx.serviceWorkers()[0] || await ctx.waitForEvent("serviceworker");
@@ -231,6 +350,13 @@ async function smoke(dir) {
     console.log("Popup, pairing, routing, worker preview, core edit, verdicts, compile, narrow layout OK");
 
     const chat = await ctx.newPage();
+    await chat.addInitScript(() => {
+      window.violations = [];
+      document.addEventListener("securitypolicyviolation", e => violations.push(e.violatedDirective));
+    });
+    await chat.goto("https://gemini.google.com/u/2/app");
+    await until(async () => (await shadow(chat))?.includes("general"), "flush tab");
+    await checkTab(chat);
     for (const [host,site] of Object.entries(sites)) {
       await chat.goto("https://" + host + site.start);
       await until(async () => (await shadow(chat))?.includes("general"), host + " capsule");
@@ -267,7 +393,11 @@ async function smoke(dir) {
       assert.deepEqual(await chat.evaluate(() => sent.slice(1)), ["第二轮"]);
       const thread = site.thread.split("/").at(-1);
       await until(() => archive().filter(m => m.conversation_id === thread).length === 2, host + " archive");
-      console.log(host, "first and second turns + archive OK");
+      const provider = host.split(".")[0];
+      assert.equal(archive().find(m => m.conversation_id === thread).text, first);
+      await checkBubble(chat, provider, first);
+      assert.deepEqual(await chat.evaluate(() => violations), []);
+      console.log(host, "first and second turns + archive + Trusted Types folding OK");
     }
     assert.equal((await state()).accounts.length,4);
     await require("./current.cjs")({ctx, archive, state, until, shadow});
@@ -285,8 +415,14 @@ async function smoke(dir) {
     const mobile = () => archive().filter(m => m.conversation_id === "mobile");
     assert.equal(mobile().length,0);
     await chat.evaluate(() => {
-      document.querySelector("main").lastChild.innerHTML =
-        '<div class="markdown">complete</div><button>copy</button><div class="markdown">last paragraph</div>';
+      const response = document.querySelector("main").lastChild;
+      response.replaceChildren();
+      for (const name of ["complete","copy","last paragraph"]) {
+        const part = document.createElement(name === "copy" ? "button" : "div");
+        if (name !== "copy") part.className = "markdown";
+        part.textContent = name;
+        response.append(part);
+      }
       document.querySelector('[data-testid="stop-button"]').remove();
     });
     await until(() => mobile().length === 2,"history backfill");
@@ -330,12 +466,22 @@ async function smoke(dir) {
     await until(async () => (await shadow(chat))?.includes("craft:sculpt"), "persistent alias");
     await chat.fill("textarea","手动提问");
     await shadow(chat,"chip");
-    await shadow(chat,"注入到输入框");
-    await chat.waitForFunction(() => document.querySelector("textarea").value.startsWith("<spine_context"));
+    await shadow(chat,"本轮挂载");
+    assert.equal(await chat.inputValue("textarea"), "手动提问");
     await shadow(chat,"chip");
-    await shadow(chat,"注入到输入框");
-    await until(async () => (await shadow(chat))?.includes("已注入"), "manual duplicate");
+    await shadow(chat,"取消挂载");
+    await shadow(chat,"chip");
+    await shadow(chat,"本轮挂载");
+    await chat.evaluate(() => {
+      history.pushState({}, "", "/?temporary-chat=true");
+      dispatchEvent(new PopStateEvent("popstate"));
+    });
+    await until(async () => !(await shadow(chat,"$state")).skip, "manual override reset");
+    await shadow(chat,"chip");
+    await shadow(chat,"本轮挂载");
+    assert.equal(await chat.inputValue("textarea"), "手动提问");
     await chat.press("textarea","Enter");
+    await chat.waitForFunction(() => sent.length === 1);
     const manual = await chat.evaluate(() => sent[0]);
     assert.equal(manual.match(/<spine_context/g).length,1);
     assert.ok(manual.endsWith("\n\n手动提问"));

@@ -131,6 +131,32 @@
     return {id: commonID};
   }
 
+  function messageText(site, node, user, render = false) {
+    let parts = [...node.querySelectorAll(user ? site.userBody : site.assistantBody)];
+    const fallback = user ? site.userFallback : site.assistantFallback;
+    if (!parts.length && fallback) parts = [...node.querySelectorAll(fallback)];
+    // Keep every outer section once, without copying nested renderers twice.
+    parts = parts.filter(part => !parts.some(p => p !== part && p.contains(part)));
+    if (!parts.length) parts = [node];
+    const read = () => parts.map(part => {
+      // A single text node can contain literal newlines collapsed by host CSS.
+      if (user && part.childElementCount === 0 && /^\s*<spine_context\b/i.test(part.textContent)) return part.textContent;
+      return text(part);
+    }).filter(Boolean).join("\n\n");
+    if (!user) return read();
+    const body = parts.length === 1 ? parts[0] : node;
+    return Spine.bubble(body, read, render);
+  }
+
+  function foldOpenings(provider, root = document) {
+    const site = sites[provider];
+    for (const node of root.querySelectorAll(site.user)) {
+      if (!node.parentElement?.closest(site.user) && /<spine_context\b/i.test(node.textContent)) {
+        messageText(site, node, true, true);
+      }
+    }
+  }
+
   function turns(provider, root = document) {
     const site = sites[provider];
     const selector = site.user + ", " + site.assistant;
@@ -139,13 +165,7 @@
     for (const node of nodes) {
       if (node.parentElement?.closest(selector) || node.closest('[aria-hidden="true"]')) continue;
       const user = node.matches(site.user);
-      // Some responses have several Markdown sections separated by controls.
-      // Keep every outer section once, without copying nested renderers twice.
-      let parts = [...node.querySelectorAll(user ? site.userBody : site.assistantBody)];
-      const fallback = user ? site.userFallback : site.assistantFallback;
-      if (!parts.length && fallback) parts = [...node.querySelectorAll(fallback)];
-      const content = parts.length ? parts.filter(part => !parts.some(p => p !== part && p.contains(part)))
-        .map(text).filter(Boolean).join("\n\n") : text(node);
+      const content = messageText(site, node, user);
       if (!content) continue;
       const role = user ? "user" : "assistant";
       const {id, index} = turnInfo(provider, node, user);
@@ -210,7 +230,7 @@
   }
 
   Object.assign(Spine, {
-    accountSignal, identity, conversation, firstTurn, turns, model, completionOpen, readEditor, hasOpening, prepend,
+    accountSignal, identity, conversation, firstTurn, turns, foldOpenings, model, completionOpen, readEditor, hasOpening, prepend,
     editor: provider => firstVisible(document, sites[provider].editor),
     sendSelector: provider => sites[provider].send + ", " + commonSend,
     streaming: provider => !!firstVisible(document, sites[provider].stop + ", " + commonStop),

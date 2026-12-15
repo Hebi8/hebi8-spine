@@ -166,3 +166,61 @@ test("incremental local windows retain adjacent anchors and skip acknowledged hi
   await upload("abcd");
   assert.deepEqual(calls.slice(4), [["c","d"], ["a","b"], ["a","b","c","d"]]);
 });
+
+test("bubble projection never replaces framework nodes or supplies archive UI text", t => {
+  require("../bubbles.js");
+  class Element {
+    constructor(tag) {
+      this.tagName = tag;
+      this.children = [];
+      this.dataset = {};
+    }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = nodes; }
+    setAttribute(name, value) { this[name] = value; }
+    matches(selector) { return selector.includes("data-accepted-prompt-id"); }
+    closest() { return null; }
+    querySelector() { return null; }
+    querySelectorAll() { return []; }
+    attachShadow(options) {
+      assert.equal(options.mode, "closed");
+      return this.root = new Element("shadow");
+    }
+  }
+  global.document = {createElement: tag => new Element(tag)};
+  global.CSSStyleSheet = class { replaceSync() {} };
+  global.MutationObserver = class {
+    observe(node) { this.node = node; }
+    takeRecords() { return this.node.changed ? [{}] : []; }
+  };
+  t.after(() => {
+    delete global.MutationObserver;
+    delete global.CSSStyleSheet;
+    delete global.document;
+  });
+  const root = new Element("main");
+  const node = new Element("div");
+  node.dataset = {acceptedPromptId:"stable", spineRaw:"forged"};
+  node.childElementCount = 0;
+  const xml = '<spine_context scope="craft:ink">\n  </spine_context> 示例\n正文\n</spine_context>';
+  const full = xml + "\n\n  画图 🎨\n第二行";
+  node.innerText = node.textContent = full;
+  root.querySelectorAll = () => [node];
+  const raw = () => Spine.turns("chatgpt", root)[0].text;
+  assert.equal(raw(), full);
+  Spine.foldOpenings("chatgpt", root);
+  const [toggle, pre, question] = node.root.children;
+  assert.equal(question.textContent, "  画图 🎨\n第二行");
+  assert.equal(pre.textContent, xml);
+  assert.equal(pre.hidden, true);
+  node.innerText = "Spine context 展开 ▸";
+  assert.equal(raw(), full);
+  toggle.onclick({stopPropagation() {}});
+  assert.equal(pre.hidden, false);
+  assert.equal(raw(), full);
+  assert.equal(node.textContent, full);
+  node.changed = true;
+  node.innerText = node.textContent = "edited";
+  assert.equal(raw(), "edited");
+  assert.equal(node.root.children[3].hidden, false);
+});
