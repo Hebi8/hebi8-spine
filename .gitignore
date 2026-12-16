@@ -10,6 +10,7 @@ coverage.out
 *.sqlite-wal
 *.sqlite-shm
 *.db
+*.db.static.json
 *.db-wal
 *.db-shm
 *.zst

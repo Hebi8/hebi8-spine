@@ -75,6 +75,18 @@ After initialization, run `h8s web` and open the printed loopback address. In a 
 
 The [browser guide](extension/README.md) covers Gemini, ChatGPT and Claude account routing, archive-only transcripts, the local HTTP API, packaging and tests. New accounts default to manual injection and normal compilation. Switching injection off still archives conversations. Choose `archive_only` to keep an account out of compilation.
 
+### Split global instructions from conversation context
+
+Local `h8s open` and `h8s hook` always default to the full opening. To use a host's global instructions, review the scope and preview the static text first.
+
+```sh
+h8s open --tier static --scope workspace:general
+h8s open --tier static --scope workspace:general --mark-synced
+h8s open --tier delta --scope workspace:general
+```
+
+Paste the **marked command's output** into the settings of every host using this snapshot. The mark is shared across accounts. It records `static_synced_rev` and fingerprints of the exported items in `$H8S_CACHE_DIR/snapshot.db.static.json`. Keep that file private. The browser bridge then sends dynamic context plus changes, including rules that did not fit. Rerun the marked export when refreshing global instructions. Removing the marker restores full openings for automatic callers. See [tier behavior](docs/design/03-opening-and-interfaces.md#opening-tiers).
+
 ## Serve a Read-Only MCP Snapshot
 
 Point a single server process at an exported snapshot and a private OAuth directory. Use an HTTPS reverse proxy for the public origin. Forward `/mcp`, `/oauth/*`, `/.well-known/*` and `/healthz`, preserving authorization and session headers and streaming responses without buffering.

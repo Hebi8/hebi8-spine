@@ -77,6 +77,11 @@ func (s *server) open(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid lens mode", 400)
 		return
 	}
+	tier := q.Get("tier")
+	if !opening.ValidTier(tier) {
+		http.Error(w, "invalid opening tier", 400)
+		return
+	}
 	a := config.WebAccount{Scope: q.Get("scope"), Domain: q.Get("domain")}
 	provider, key := q.Get("provider"), q.Get("account_key")
 	if provider != "" || key != "" {
@@ -104,10 +109,12 @@ func (s *server) open(w http.ResponseWriter, r *http.Request) {
 	}
 	rendered := opening.Rendered{Scope: scope, Domain: domain, Mode: "off", SnapshotRev: st.Rev}
 	if a.InjectMode != "off" {
-		rendered = opening.Render(&lens, st, opening.Options{
-			Scope: scope, Domain: domain, Mode: mode, NodeName: s.node.NodeName,
+		opts := opening.Options{
+			Scope: scope, Domain: domain, Mode: mode, Tier: tier, NodeName: s.node.NodeName,
 			OnlineStatus: syncer.OnlineStatus(s.paths, cfg, now.UnixMilli()), Now: now,
-		})
+		}
+		opts.ResolveTier(s.paths.SnapshotDB(), st)
+		rendered = opening.Render(&lens, st, opts)
 	}
 	reply(w, struct {
 		opening.Rendered

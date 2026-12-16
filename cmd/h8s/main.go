@@ -113,7 +113,7 @@ func printUsage(w io.Writer) {
 
 Usage:
   h8s init     [--type companion|craft|custom] [--preset explorer|sparring|craftsman] [--list-presets] [--root TEXT] [--root-file PATH] [--default-domain D] [--timezone TZ]
-  h8s open     [--scope S] [--mode interactive|worker] [--format xml|json] [--cwd DIR]
+  h8s open     [--scope S] [--mode interactive|worker] [--tier full|static|delta] [--mark-synced] [--format xml|json] [--cwd DIR]
   h8s hook     <claude|codex|antigravity> [--subagent] [--cwd DIR] [--scope S]
   h8s recall   [query] [--scope S] [--domain <slug>|all] [--include-superseded] [--include-retracted] [--json] [--cwd DIR]
   h8s record   <rule|note|handoff|retract|proposal> [flags...] [--apply]
@@ -327,10 +327,18 @@ func runOpen(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	fs.SetOutput(io.Discard)
 	scopeFlag := fs.String("scope", "", "explicit scope override")
 	modeFlag := fs.String("mode", "", "persona mode: interactive|worker|off")
+	tier := fs.String("tier", opening.TierFull, "opening tier: full|static|delta")
+	mark := fs.Bool("mark-synced", false, "remember the exported static instructions")
 	formatFlag := fs.String("format", "xml", "output format: xml|json")
 	cwdFlag := fs.String("cwd", "", "workspace directory")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *tier == "" || !opening.ValidTier(*tier) {
+		return fmt.Errorf("invalid --tier %q (expected full|static|delta)", *tier)
+	}
+	if *mark && *tier != opening.TierStatic {
+		return fmt.Errorf("--mark-synced requires --tier static")
 	}
 
 	cfg, err := loadConfigOrDefault(paths)
@@ -369,7 +377,8 @@ func runOpen(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	}
 
 	node := config.ResolveNodeIdentity(cfg)
-	rendered := opening.Render(cfg, st, opening.Options{
+	opts := opening.Options{
+		Tier:         *tier,
 		Mode:         mode,
 		Scope:        scopeInfo.Scope,
 		Domain:       domain,
@@ -378,19 +387,24 @@ func runOpen(ctx context.Context, paths config.Paths, args []string, stdout io.W
 		NodeName:     node.NodeName,
 		OnlineStatus: syncer.OnlineStatus(paths, cfg, now.UnixMilli()),
 		Now:          now,
-	})
+	}
+	opts.ResolveTier(paths.SnapshotDB(), st)
+	rendered := opening.Render(cfg, st, opts)
 
 	switch *formatFlag {
 	case "xml":
-		fmt.Fprintln(stdout, rendered.XML)
+		_, err = fmt.Fprintln(stdout, rendered.XML)
 	case "json":
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(rendered)
+		err = enc.Encode(rendered)
 	default:
 		return fmt.Errorf("invalid --format %q (expected xml|json)", *formatFlag)
 	}
-	return nil
+	if err == nil && *mark {
+		return rendered.StaticSync.Save(paths.SnapshotDB())
+	}
+	return err
 }
 
 func runHook(ctx context.Context, paths config.Paths, args []string, stdin io.Reader, stdout io.Writer) error {

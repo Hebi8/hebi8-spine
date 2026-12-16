@@ -20,6 +20,8 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/store"
 	"github.com/Hebi8/hebi8-spine/internal/syncer"
+	"github.com/Hebi8/hebi8-spine/pkg/opening"
+	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
 
 const extension = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -346,5 +348,65 @@ func TestInspectorOnlyQueuesEdits(t *testing.T) {
 	// Same long-lived reader must switch inodes after compile and prune.
 	if got := string(f.request(t, "GET", "open", "", 200)); !strings.Contains(got, "Keep a clean desk") || !strings.Contains(got, "Steady hands") {
 		t.Fatal(got)
+	}
+}
+
+func TestOpeningTiersAndLiveMarker(t *testing.T) {
+	f := bridge(t)
+	ctx := t.Context()
+	w, err := store.OpenWriter(ctx, f.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.Init(ctx, f.cfg, "Browser root", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ExportSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	get := func(suffix string) string {
+		t.Helper()
+		var got struct {
+			XML        string
+			Characters int
+			Estimated  int `json:"estimated_tokens"`
+		}
+		if err := json.Unmarshal(f.request(t, "GET", "open"+suffix, "", 200), &got); err != nil || got.Characters != len([]rune(got.XML)) || got.Estimated != guard.EstimateTokens(got.XML) {
+			t.Fatal(err, got)
+		}
+		return got.XML
+	}
+	f.request(t, "GET", "open?tier=other", "", 400)
+	if got := get(""); !strings.Contains(got, "Browser root") || !strings.Contains(got, "snapshot rev=") {
+		t.Fatal(got)
+	}
+	if got := get("?tier=static"); !strings.Contains(got, "h8s_open") || !strings.Contains(got, "Browser root") || strings.Contains(got, "snapshot rev=") {
+		t.Fatal(got)
+	}
+	if got := get("?tier=delta"); strings.Contains(got, "Browser root") || !strings.Contains(got, "snapshot rev=") {
+		t.Fatal(got)
+	}
+	reader := spine.NewReader(f.paths, f.cfg)
+	defer reader.Close()
+	st, err := reader.LoadOpeningState(ctx, time.Now().UnixMilli(), "workspace:general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	static := opening.Render(f.cfg, st, opening.Options{Tier: "static"})
+	if err := static.StaticSync.Save(f.paths.SnapshotDB()); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(""); strings.Contains(got, "Browser root") || !strings.Contains(got, "snapshot rev=") {
+		t.Fatal(got)
+	}
+	if got := get("?tier=full"); !strings.Contains(got, "Browser root") {
+		t.Fatal(got)
+	}
+	f.request(t, "PUT", "accounts", `{"provider":"claude","account_key":"one","inject_mode":"off"}`, 200)
+	for _, tier := range []string{"full", "static", "delta"} {
+		if got := get("?provider=claude&account_key=one&tier=" + tier); got != "" {
+			t.Fatal(got)
+		}
 	}
 }

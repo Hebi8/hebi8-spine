@@ -15,6 +15,8 @@ import (
 
 // Options controls deterministic 3-section opening assembly (doc 03 §I).
 type Options struct {
+	Tier         string // "full" (default) | "static" | "delta"
+	StaticSync   config.StaticSync
 	Mode         string // "interactive" | "worker" | "off"
 	Scope        string
 	Domain       string
@@ -27,15 +29,16 @@ type Options struct {
 
 // Rendered is the deterministic output of Render for both XML and JSON consumers.
 type Rendered struct {
-	Profile         string         `json:"profile"`
-	Mode            string         `json:"mode"`
-	Scope           string         `json:"scope"`
-	Domain          string         `json:"domain"`
-	VisibleDomains  []string       `json:"visible_domains"`
-	SnapshotRev     int64          `json:"snapshot_rev"`
-	EstimatedTokens int            `json:"estimated_tokens"`
-	XML             string         `json:"xml"`
-	Sections        RenderedCounts `json:"sections"`
+	StaticSync      config.StaticSync `json:"-"` // local receipt for --mark-synced
+	Profile         string            `json:"profile"`
+	Mode            string            `json:"mode"`
+	Scope           string            `json:"scope"`
+	Domain          string            `json:"domain"`
+	VisibleDomains  []string          `json:"visible_domains"`
+	SnapshotRev     int64             `json:"snapshot_rev"`
+	EstimatedTokens int               `json:"estimated_tokens"`
+	XML             string            `json:"xml"`
+	Sections        RenderedCounts    `json:"sections"`
 }
 
 // RenderedCounts summarizes included vs folded counts for observability and testing.
@@ -65,6 +68,13 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	if opts.Scope == "" {
 		opts.Scope = "workspace:general"
 	}
+	visibleDomains := cfg.VisibleDomains(opts.Scope)
+	isWorker := opts.Mode == "worker"
+	delta := opts.Tier == TierDelta
+	core := coreSections(cfg, st, opts)
+	if opts.Tier == TierStatic {
+		return renderStatic(cfg, st, opts, visibleDomains, core)
+	}
 	if opts.NodeName == "" {
 		opts.NodeName = cfg.NodeName
 		if opts.NodeName == "" {
@@ -79,8 +89,6 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		}
 	}
 
-	visibleDomains := cfg.VisibleDomains(opts.Scope)
-	isWorker := opts.Mode == "worker"
 	isCraft := cfg.Profile == config.ProfileCraft
 	nowMs := opts.Now.UnixMilli()
 	loc := cfg.Location()
@@ -100,22 +108,10 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	// ------------------------------------------------------------------------
 
 	// Section 1 items (skipped entirely in worker mode).
-	var rootContent, selfContent, counterpartContent string
 	var trunkLines []string
 	var threadLines []string
 
 	if !isWorker {
-		if cf, ok := st.CoreFiles["root.md"]; ok && strings.TrimSpace(cf.Content) != "" {
-			rootContent = strings.TrimSpace(cf.Content)
-		}
-		if cfg.PersonaCore && !isCraft {
-			if cf, ok := st.CoreFiles["self.md"]; ok && strings.TrimSpace(cf.Content) != "" {
-				selfContent = strings.TrimSpace(cf.Content)
-			}
-			if cf, ok := st.CoreFiles["counterpart.md"]; ok && strings.TrimSpace(cf.Content) != "" {
-				counterpartContent = strings.TrimSpace(cf.Content)
-			}
-		}
 		if cfg.EnableTrunk {
 			trunkNodes := selectOpeningTrunkNodes(st.TrunkNodes, visibleDomains, nowMs)
 			trunkLines = make([]string, len(trunkNodes))
@@ -132,53 +128,18 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	}
 
 	// Section 2 items.
-	var redlineLines []string
-	var pendingRedlineLines []string
-	var softRuleLines []string
-	var lexiconParts []string
-	for _, sr := range st.SlotRules {
-		if !sr.Active || !slices.Contains(visibleDomains, sr.Domain) {
-			continue
+	ruleHeading := "[红线与刻意保留 · slot_rules (永不裁剪)]"
+	var ruleLines []string
+	var redlines, protectedRules int
+	if delta {
+		ruleHeading = "[规则变更 · rules_delta]"
+		ruleLines, redlines = deltaRules(st.SlotRules, visibleDomains, opts)
+		protectedRules = len(ruleLines)
+	} else {
+		if isWorker {
+			ruleHeading = "[红线与刻意保留 · 永不裁剪]"
 		}
-		if !ruleAppliesToScope(sr.ScopeFilter, opts.Scope) {
-			continue
-		}
-		switch sr.Category {
-		case "redline", "intentional":
-			line := formatRedlineLine(sr, isWorker)
-			if sr.PendingVerify {
-				// New unverified MCP redlines stay visible with [待核] but never crowd out confirmed redlines.
-				pendingRedlineLines = append(pendingRedlineLines, line)
-			} else {
-				redlineLines = append(redlineLines, line)
-			}
-		case "lexicon":
-			if !isWorker {
-				lbl := sr.Statement
-				if sr.PendingVerify {
-					lbl += " [待核]"
-				}
-				if sr.PendingRetract {
-					lbl += " [待核·拟撤回]"
-				}
-				if sr.PendingStatement != "" {
-					lbl += " [待核·拟改: " + sr.PendingStatement + "]"
-				}
-				lexiconParts = append(lexiconParts, lbl)
-			}
-		case "preference":
-			if !isWorker {
-				softRuleLines = append(softRuleLines, formatPreferenceLine(sr))
-			}
-		}
-	}
-	protectedRules := len(redlineLines) + len(pendingRedlineLines)
-	if len(lexiconParts) > 0 {
-		protectedRules++
-		softRuleLines = append([]string{"- [常用简称] " + strings.Join(lexiconParts, " | ") + "。"}, softRuleLines...)
-	}
-	if len(pendingRedlineLines) > 0 {
-		softRuleLines = append(pendingRedlineLines, softRuleLines...)
+		ruleLines, redlines, protectedRules = fullRules(st.SlotRules, visibleDomains, opts.Scope, isWorker)
 	}
 
 	var markLines []string
@@ -203,7 +164,7 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	notes := selectOpeningNotes(st.EventNotes, visibleDomains, opts.Scope, isWorker)
 	noteLines := make([]string, len(notes))
 	for i, n := range notes {
-		noteLines[i] = formatNoteLine(i+1, *n)
+		noteLines[i] = formatNoteLine(i+1, *n, delta)
 	}
 
 	// Section 3 items.
@@ -211,32 +172,26 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	if !isWorker {
 		props := selectOpeningProposals(st.Proposals, visibleDomains, 2)
 		for _, p := range props {
-			proposalLines = append(proposalLines, formatProposalLine(p))
+			proposalLines = append(proposalLines, formatProposalLine(p, delta))
 		}
 	}
 
 	coordBlock := formatCoordSection(cfg, opts, st.Rev, loc, isWorker, isCraft)
 
-	var coreBlocks []string
-	if rootContent != "" {
-		coreBlocks = append(coreBlocks, "[起点]\n"+rootContent)
+	if delta {
+		for _, lines := range [][]string{trunkLines, threadLines, markLines, workLines, noteLines, proposalLines} {
+			for i, line := range lines {
+				lines[i] = withoutProvenance(line)
+			}
+		}
+		coordBlock = withoutProvenance(coordBlock)
 	}
-	if selfContent != "" {
-		coreBlocks = append(coreBlocks, "[自我认知 · self]\n"+selfContent)
-	}
-	if counterpartContent != "" {
-		coreBlocks = append(coreBlocks, cfg.EffectiveCounterpartHeading()+"\n"+counterpartContent)
-	}
-	core := strings.Join(coreBlocks, "\n\n")
-	coreCost := guard.MeasureTokens(core)
+	coreText := strings.Join(core, "\n\n")
+	coreCost := guard.MeasureTokens(coreText)
 	coordCost := guard.MeasureTokens(coordBlock)
-	ruleHeading := "[红线与刻意保留 · slot_rules (永不裁剪)]"
-	if isWorker {
-		ruleHeading = "[红线与刻意保留 · 永不裁剪]"
-	}
 	trunk := measureBlock(trunkHeading(visibleDomains, cfg.Domains, isCraft), trunkLines)
 	threads := measureBlock("[未解挂念 · threads]", threadLines)
-	rules := measureBlock(ruleHeading, append(redlineLines, softRuleLines...))
+	rules := measureBlock(ruleHeading, ruleLines)
 	marks := measureBlock(marksHeading(opts.MatchedFiles, isWorker), markLines)
 	worksBlock := measureBlock(openWorksHeading(visibleDomains, cfg.Domains, isWorker, isCraft), workLines)
 	// Measure the variable-width heading with an empty count. Only its ASCII digits change.
@@ -304,7 +259,7 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 			return true
 		}
 		return worksBlock.dropLast() || marks.dropLast() ||
-			(len(rules.lines) > len(redlineLines) && rules.dropLast())
+			(!delta && len(rules.lines) > redlines && rules.dropLast())
 	}
 	for sec1Cost().Tokens() > sec1Budget && trim1() {
 	}
@@ -327,8 +282,8 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 
 	// Assemble only once, after all section and total budgets are settled.
 	var blocks []string
-	if core != "" {
-		blocks = append(blocks, core)
+	if coreText != "" {
+		blocks = append(blocks, coreText)
 	}
 	if len(trunk.lines) > 0 && trunkFolded > 0 {
 		trunk.heading += "\n" + fmt.Sprintf(trunkNotice, strconv.Itoa(trunkFolded))
@@ -361,8 +316,8 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 			TrunkIncluded:     len(trunk.lines),
 			TrunkFolded:       trunkFolded,
 			ThreadsIncluded:   len(threads.lines),
-			RedlinesIncluded:  len(redlineLines),
-			SoftRulesIncluded: len(rules.lines) - len(redlineLines),
+			RedlinesIncluded:  redlines,
+			SoftRulesIncluded: len(rules.lines) - redlines,
 			MarksIncluded:     len(marks.lines),
 			OpenWorksIncluded: len(worksBlock.lines),
 			NotesIncluded:     len(noteBlock.lines),
@@ -422,6 +377,59 @@ func joinedUnits(parts ...guard.TokenUnits) guard.TokenUnits {
 		total += cost
 	}
 	return total
+}
+
+func fullRules(all []spine.SlotRule, visibleDomains []string, scope string, isWorker bool) ([]string, int, int) {
+	var redlineLines []string
+	var pendingRedlineLines []string
+	var softRuleLines []string
+	var lexiconParts []string
+	for _, sr := range all {
+		if !sr.Active || !slices.Contains(visibleDomains, sr.Domain) {
+			continue
+		}
+		if !ruleAppliesToScope(sr.ScopeFilter, scope) {
+			continue
+		}
+		switch sr.Category {
+		case "redline", "intentional":
+			line := formatRedlineLine(sr, isWorker)
+			if sr.PendingVerify {
+				// New unverified MCP redlines stay visible with [待核] but never crowd out confirmed redlines.
+				pendingRedlineLines = append(pendingRedlineLines, line)
+			} else {
+				redlineLines = append(redlineLines, line)
+			}
+		case "lexicon":
+			if !isWorker {
+				lbl := sr.Statement
+				if sr.PendingVerify {
+					lbl += " [待核]"
+				}
+				if sr.PendingRetract {
+					lbl += " [待核·拟撤回]"
+				}
+				if sr.PendingStatement != "" {
+					lbl += " [待核·拟改: " + sr.PendingStatement + "]"
+				}
+				lexiconParts = append(lexiconParts, lbl)
+			}
+		case "preference":
+			if !isWorker {
+				softRuleLines = append(softRuleLines, formatPreferenceLine(sr))
+			}
+		}
+	}
+	protectedRules := len(redlineLines) + len(pendingRedlineLines)
+	if len(lexiconParts) > 0 {
+		protectedRules++
+		softRuleLines = append([]string{"- [常用简称] " + strings.Join(lexiconParts, " | ") + "。"}, softRuleLines...)
+	}
+	if len(pendingRedlineLines) > 0 {
+		softRuleLines = append(pendingRedlineLines, softRuleLines...)
+	}
+
+	return append(redlineLines, softRuleLines...), len(redlineLines), protectedRules
 }
 
 func ruleAppliesToScope(scopeFilter, scope string) bool {
@@ -675,9 +683,12 @@ func formatOpenWorkLine(ow spine.OpenWork, nowMs, staleCutoffMs int64, isWorker 
 		ow.WorkKey, ow.NodeID, ow.Domain, age, staleTag, ow.Summary, next, ow.Anchor)
 }
 
-func formatNoteLine(idx int, n spine.EventNote) string {
+func formatNoteLine(idx int, n spine.EventNote, delta bool) string {
 	var tags []string
 	tags = append(tags, n.DayLocal, n.StatusTag)
+	if delta {
+		tags = append(tags, "id="+n.ID)
+	}
 	if n.SupersedesID != "" {
 		tags = append(tags, "取代旧卡 "+n.SupersedesID)
 	}
@@ -711,10 +722,13 @@ func formatNoteLine(idx int, n spine.EventNote) string {
 	return fmt.Sprintf("%d. [%s] %s [%s]", idx, strings.Join(tags, " · "), strings.Join(parts, "｜"), inlineAnchors(primary, n.Anchors))
 }
 
-func formatProposalLine(p spine.Proposal) string {
+func formatProposalLine(p spine.Proposal, delta bool) string {
 	pending := ""
 	if p.PendingVerify {
 		pending = " [待核]"
+	}
+	if delta {
+		return fmt.Sprintf("- [%s · %s · %s]%s %s", p.ID, p.Domain, p.Kind, pending, p.Summary)
 	}
 	return fmt.Sprintf("- [%s · %s · %s · expected_created_at=%d]%s %s [%s]。（答复同意或驳回即可通过 h8s_record 处理）",
 		p.ID, p.Domain, p.Kind, p.CreatedAt, pending, strings.TrimRight(p.Summary, "。."), inlineAnchors("", p.Anchors))
@@ -725,7 +739,7 @@ func formatCoordSection(cfg *config.Config, opts Options, rev int64, loc *time.L
 	if isWorker {
 		return fmt.Sprintf("[坐标] %s｜场域：%s｜snapshot rev=%d｜核实更早决策调 `h8s_recall`。", ts, opts.Scope, rev)
 	}
-	if isCraft {
+	if isCraft || opts.Tier == TierDelta {
 		return fmt.Sprintf("[当下坐标]\n- %s｜场域：%s｜节点：%s (%s, snapshot rev=%d)｜检索旧决策调 `h8s_recall`。",
 			ts, opts.Scope, opts.NodeName, opts.OnlineStatus, rev)
 	}

@@ -49,7 +49,7 @@
 | 接口 | 输入与结果 |
 |---|---|
 | `GET /api/v1/state` | 有效账号路由、可选域、当前修订、待批提案、可编辑心核及配额 |
-| `GET /api/v1/open` | 用 `provider` 与 `account_key` 选择账号，或传 `scope`、`domain` 自定义透镜。`mode` 可为 `interactive` 或 `worker`。返回 `xml`、`characters`、`estimated_tokens` 和 `snapshot_rev` |
+| `GET /api/v1/open` | 用 `provider` 与 `account_key` 选择账号，或传 `scope`、`domain` 自定义透镜。`mode` 可为 `interactive` 或 `worker`。`tier` 可为 `full`、`static` 或 `delta`，省略时随[本机同步标记](../docs/design/03-opening-and-interfaces.md#opening-tiers)自动选择完整或增量开场。返回 `xml`、`characters`、`estimated_tokens` 和 `snapshot_rev` |
 | `PUT /api/v1/accounts` | 每次提交一条完整账号规则。仅发现时传身份、标签及 `discovered: true`，保留已有设置 |
 | `POST /api/v1/webchats/sync` | `provider`、`account_key`、`account_label`、`conversation_id`、`title`、`model`、`updated_at_ms` 和 `messages`。每条含 `id` 或 `turn_key`，以及 `seq`、`role`、`text`、`time_ms`。全局序号另标 `global_seq: true`，省略时按局部序号合并 |
 | `PUT /api/v1/core` | `target_file` 仅允许 `self.md` 或 `counterpart.md`，另传 `content` 和可选的 `expected_updated_at` |
