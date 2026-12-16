@@ -20,7 +20,7 @@ var tools = []map[string]any{
 			"scope":{"type":"string"},
 			"domain":{"type":"string","enum":["all","work","life"]},
 			"mode":{"type":"string","enum":["interactive","worker"]},
-			"tier":{"type":"string","enum":["full","static","delta"],"description":"Defaults to delta after static instructions have been marked synced, otherwise full."},
+			"tier":{"type":"string","enum":["full","static","delta"],"description":"Defaults to delta for a matching scope and visible domain set marked synced, otherwise full."},
 			"include_static":{"type":"boolean","description":"Set true to force the full opening, overriding tier."}
 		}}`)},
 	{"name": "h8s_recall", "description": "Search snapshot rules, open works, marks and notes in the authorized domains.",
@@ -102,6 +102,6 @@ func (s *server) call(ctx context.Context, bound, name string, args arguments) (
 		st.Marks = nil
 	}
 	opts := opening.Options{Mode: args.Mode, Tier: args.Tier, Scope: scope, Domain: domain, NodeName: "snapshot", Now: now}
-	opts.ResolveTier(s.snapshotPath, st)
+	opts.LoadStaticSync(s.snapshotPath, st)
 	return opening.Render(&cfg, st, opts), nil
 }

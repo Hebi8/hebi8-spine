@@ -52,10 +52,10 @@
 
 #### 开场分层
 
-- `full` 保持原有开场、出处和预算。CLI `open` 默认使用它，`hook` 始终使用它。
+- `full` 保持原有开场、出处和预算。CLI `open` 默认使用它，`hook` 始终使用它。`open --domain D` 或 `H8S_DOMAIN=D` 将开场限制在一个允许域，命令行优先，指定未知或不可见的域会报错。
 - `static` 输出可粘贴到宿主全局设置的心核、规则、简称和首轮协作约定。按场域、域和模式过滤，去掉本地出处。目标为 1400 个 UTF-16 单元，给 1500 字符输入框留出余量。保留全部红线与刻意保留，再按整块装入心核、简称与偏好。自定义配额导致硬规则本身超限时仍完整输出。
-- `h8s open --tier static --mark-synced` 在成功输出后把快照世代、`static_synced_rev`、已输出的心核和规则摘要及编号原子写到 `$H8S_CACHE_DIR/snapshot.db.static.json`。以这次命令的实际输出为准。标记在使用该快照的宿主间共享，须在各宿主完成粘贴。切换世代、回退到更早快照或移走标记后恢复未同步状态。仅预览、HTTP 和 MCP 都不写标记。
-- `delta` 去掉已粘贴的静态项和本地出处，保留主干、挂念、印记、交接、便签、提案和坐标。按导出内容比较，补上变化或未装入的心核与规则。规则更新和撤回通过 `rules_delta` 中的编号对应静态文本。即使决策时间较早或仍在本地 outbox，新增规则也不会被当成已同步。未同步时显式指定 `delta` 会列出适用规则，省略心核。
+- `h8s open --tier static --mark-synced` 在成功输出后把快照世代、`static_synced_rev`、场域、排序去重的可见域集合、已输出的心核和规则摘要及编号原子写到 `$H8S_CACHE_DIR/snapshot.db.static.json`。以这次命令的实际输出为准。仅当请求场域与最终可见域集合都与导出时一致，才共享这份标记和规则编号。缺少场域或可见域的旧标记、世代变化或回退到更早快照均按未同步处理。仅预览、HTTP 和 MCP 都不写标记。
+- `delta` 去掉已粘贴的静态项和本地出处，保留主干、挂念、印记、交接、便签、提案和坐标。按导出内容比较，补上变化或未装入的心核与规则。规则更新和撤回通过 `rules_delta` 中的编号对应静态文本。已导出规则失效、消失或不再适用时，按原编号升序列出撤回。红线、刻意保留、已同步项的更新和撤回、简称优先保留，预算紧张时先裁剪未同步的偏好。未同步时显式指定 `delta` 会列出适用规则，省略心核且不引用旧编号。
 - Web 和远程 MCP 省略 `tier` 时，存在有效标记就用 `delta`，否则用 `full`。手工指定 `tier` 可固定返回格式。
 
 ### 预算分桶与「红线不退让 + 其余整条退让」裁剪规则
@@ -275,7 +275,7 @@
 | `h8s serve-mcp --db PATH --public-url URL --state-dir DIR [--listen ADDR]` | 只读本地快照，零外联、零 LLM | [远程 MCP](#remote-mcp) 只提供 `h8s_open` 和 `h8s_recall`。授权状态独立保存 |
 | `h8s web [--listen 127.0.0.1:PORT] [--token-file PATH] [--print-token]` | 仅 IPv4 回环，渲染零外联、零 LLM | [本地工作台与扩展接口](../../extension/README.md)按平台和账号选透镜、同步网页原片。心核编辑和提案批复经本机 outbox 等待单写者处理。`--print-token` 只打印配对令牌并退出 |
 | `h8s init [--type companion\|craft\|custom] [--preset <slug>] [--list-presets] [--root TEXT] [--root-file PATH]` | 零副作用列举或参数式初始化 | `--list-presets` 打印内置去个人化中性示例起点（`explorer` / `sparring` / `craftsman`）并零副作用退出；否则初始化 XDG 目录、`config.json`、空 `spine.db`（14 张表、7 宪法触发器）及初始 10 表 `snapshot.db`。`--preset` 与 `--root`/`--root-file` 互斥，未显式传 `--type` 时自动采用该 preset 推荐 `profile`；仅在显式提供非空 `root`/`preset` 时写入不可变 `root.md` 行与 `meta['root_sha256']`，均未传时默认不插入 `root.md` 行以保留日后一次性写入权 |
-| `h8s open [--scope S] [--mode M] [--tier full\|static\|delta] [--mark-synced] [--format xml\|json]` | `< 20ms`，**0 网络** | 从本地 `snapshot.db (mode=ro&immutable=1)` + `outbox.jsonl` 确定性拼装开场 |
+| `h8s open [--scope S] [--domain D] [--mode M] [--tier full\|static\|delta] [--mark-synced] [--format xml\|json]` | `< 20ms`，**0 网络** | 从本地 `snapshot.db (mode=ro&immutable=1)` + `outbox.jsonl` 确定性拼装开场 |
 | `h8s hook <claude\|codex\|antigravity> [--subagent]` | `< 25ms`，**0 网络** | 从 **stdin JSON** 解析原生会话 ID 与工作区，算出 `{node_id, node_name, session_key, host, host_session_id, scope, domain, parent_ref, persona_mode}`；先对 `outbox.jsonl` 与 `snapshot.db(processed_ops)` 无锁判重（已绑定则 0 拿锁 0 写盘），首次绑定时拿 `outbox.lock` 免硬件 `fsync` 追加 `session_bind`（`persona_mode=off` 写完绑定后静默退出不输出开场）；同时无 `fsync` 原子刷新纯本机瞬态缓存 `$H8S_CACHE_DIR/recent_sessions.json`（保留最近 64 条并显式覆盖 `persona_mode=off`，不同步不导出），供 `h8s mcp` 在 `outbox` 清理后继续解析工作区与会话提示；当有效同步传输非 `"none"` 时，首次绑定立即（常规则距上次同步 `> 5m` 且不在 `2m` 退避期时）以 Go 原生 **`syscall.SysProcAttr{Setsid: true}`** 后台派生 `h8s sync --quiet` |
 | `h8s recall [query] [--scope S] [--domain <slug>\|all] [--include-superseded] [--include-retracted] [--json]` | `< 15ms`，**0 网络** | 纯只读检索：按当前 `scope` 的 `scope_visibility` 默认过滤可见 `domains`（如 `repo:*` 默认 `work`）；经可见域 `slot_rules(lexicon)` 展开简称，过滤 `retracted=0 & redacted=0` 及已被有效 `decided` 新卡取代的旧卡，有关键词执行参数化多词大小写不敏感 `LIKE / instr` 子串过滤 |
 | `h8s record <rule\|note\|handoff\|retract\|proposal> ...` | `< 10ms`，本地落盘 | CLI 侧 5 动作显式记录入口（与 MCP `h8s_record` 同内核），自动附带 `cli://<node>@t<unix_ms>` 人类权威锚点，经 Go 配额/凭据/反腐化/红线预算校验后先拿 `outbox.lock` 再追加 `outbox.jsonl`；当 `sync.transport != "none"` 时后台 `Setsid` 立即触发 `h8s sync --quiet` |

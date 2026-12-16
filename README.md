@@ -85,7 +85,7 @@ h8s open --tier static --scope workspace:general --mark-synced
 h8s open --tier delta --scope workspace:general
 ```
 
-Paste the **marked command's output** into the settings of every host using this snapshot. The mark is shared across accounts. It records `static_synced_rev` and fingerprints of the exported items in `$H8S_CACHE_DIR/snapshot.db.static.json`. Keep that file private. The browser bridge then sends dynamic context plus changes, including rules that did not fit. Rerun the marked export when refreshing global instructions. Removing the marker restores full openings for automatic callers. See [tier behavior](docs/design/03-opening-and-interfaces.md#opening-tiers).
+Paste the **marked command's output** into the settings of every host using this snapshot. The mark applies only to the same scope and set of visible domains. Use `--domain work` or `H8S_DOMAIN=work` to restrict the export to one allowed domain. The marker records the scope, visible domains, `static_synced_rev` and fingerprints of the exported items in `$H8S_CACHE_DIR/snapshot.db.static.json`. Keep that file private. The browser bridge then sends dynamic context plus changes, including rules that did not fit. Rerun the marked export when refreshing global instructions. Removing the marker restores full openings for automatic callers. See [tier behavior](docs/design/03-opening-and-interfaces.md#opening-tiers).
 
 ## Serve a Read-Only MCP Snapshot
 
@@ -98,7 +98,7 @@ h8s serve-mcp --listen 127.0.0.1:17881 --db ./snapshot.db \
 
 Connect a Streamable HTTP client to `https://spine.example/mcp`. Confirm the client and callback on the consent page, choose the visible domain, and enter the generated `oauth-state/admin.key` there. Keep this key private. The client receives separate, rotating credentials. Only `h8s_open` and `h8s_recall` are available. Single-domain grants omit untagged core files and marks.
 
-Both the server instructions and the `h8s_open` description request one silent opening on the first turn unless the user message already supplies `<spine_context>`. Cached metadata contains no snapshot text. For hosts with global instructions, publish the matching marker beside the remote database as `<db-path>.static.json`. Without it the default is `full`. With it the default is `delta`. Pass `tier` to choose a projection or `include_static: true` to force the full authorized opening.
+Both the server instructions and the `h8s_open` description request one silent opening on the first turn unless the user message already supplies `<spine_context>`. Cached metadata contains no snapshot text. For hosts with global instructions, publish the matching marker beside the remote database as `<db-path>.static.json`. The default is `delta` only when the marker matches the scope and effective domain set after authorization. Otherwise it is `full`. Pass `tier` to choose a projection or `include_static: true` to force the full authorized opening.
 
 Publish each new snapshot by renaming a complete file into place on the same filesystem. The next request picks it up. The reader never runs sync, reads local CLI credentials or overlays an outbox. [Remote MCP details](docs/design/03-opening-and-interfaces.md#remote-mcp) cover grants, session lifetime and health checks.
 

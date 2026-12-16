@@ -113,7 +113,7 @@ func (s *server) open(w http.ResponseWriter, r *http.Request) {
 			Scope: scope, Domain: domain, Mode: mode, Tier: tier, NodeName: s.node.NodeName,
 			OnlineStatus: syncer.OnlineStatus(s.paths, cfg, now.UnixMilli()), Now: now,
 		}
-		opts.ResolveTier(s.paths.SnapshotDB(), st)
+		opts.LoadStaticSync(s.paths.SnapshotDB(), st)
 		rendered = opening.Render(&lens, st, opts)
 	}
 	reply(w, struct {

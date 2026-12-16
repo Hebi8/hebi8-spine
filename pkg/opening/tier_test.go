@@ -94,12 +94,12 @@ func TestOpeningTiers(t *testing.T) {
 	st.SlotRules[3].PendingRetract = true
 	st.SlotRules = append(st.SlotRules, spine.SlotRule{SlotKey: "new", Active: true, Domain: "work", Category: "preference", DecidedAt: 1, Statement: "Late arrival"})
 	st.CoreFiles["self.md"] = spine.CoreFile{Content: "Updated core [" + anchor + "]"}
+	changes := []string{"rules_delta", "#1 改为 [红线] Revised guard", "#2 已撤回", "app=project", "待核·拟撤回", "Updated core"}
+	checkOpening(t, render("delta"), append(changes, "Late arrival"), append(invisible, "Review first", "Keep blank", "Concise"))
+	st.Rev++
 	cfg.Budgets.Section2Max = 1
 	cfg.Budgets.CompanionTotal = 1
-	changes := []string{"rules_delta", "#1 改为 [红线] Revised guard", "#2 已撤回", "app=project", "待核·拟撤回", "Late arrival", "Updated core"}
-	checkOpening(t, render("delta"), changes, append(invisible, "Review first", "Keep blank", "Concise"))
-	st.Rev++
-	checkOpening(t, render("delta"), changes, invisible)
+	checkOpening(t, render("delta"), changes, append(invisible, "Late arrival"))
 	opts.Mode = "worker"
 	checkOpening(t, render("delta"), []string{"Revised guard"}, []string{"Late arrival", "app=project", "Updated core", "://"})
 	checkOpening(t, render("static"), []string{"Revised guard"}, []string{"app=example", "Updated core", "://"})
@@ -117,10 +117,108 @@ func TestStaticBudgetOnlyAcknowledgesExportedRules(t *testing.T) {
 	if n := len(utf16.Encode([]rune(static.XML))); n >= 1500 || !strings.Contains(static.XML, "Must remain") || static.Sections.SoftRulesIncluded == 0 {
 		t.Fatalf("bad static budget: %d, %+v", n, static.Sections)
 	}
+	// With room in the delta, every preference skipped by the static cap is eligible.
+	cfg.Budgets.Section2Max = 5000
+	cfg.Budgets.CompanionTotal = 5000
 	delta := opening.Render(cfg, st, opening.Options{Tier: "delta", StaticSync: static.StaticSync})
 	for _, rule := range st.SlotRules {
 		if strings.Contains(static.XML, rule.Statement) == strings.Contains(delta.XML, rule.Statement) {
 			t.Fatalf("expected %s exactly once across both tiers", rule.SlotKey)
 		}
+	}
+}
+
+func TestStaticMarkerRequiresSameScopeAndVisibleDomains(t *testing.T) {
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	st := &spine.State{Rev: 4, Epoch: "sample",
+		CoreFiles: map[string]spine.CoreFile{"root.md": {Content: "Root text"}},
+		SlotRules: []spine.SlotRule{
+			{SlotKey: "life", Domain: "life", Category: "redline", Statement: "Private", Active: true},
+			{SlotKey: "work", Domain: "work", Category: "redline", Statement: "Original", Active: true},
+		},
+	}
+	static := opening.Render(cfg, st, opening.Options{Tier: "static"})
+	st.SlotRules[1].Statement = "Revised"
+	for _, tc := range []struct {
+		scope   string
+		domains []string
+		match   bool
+	}{
+		{"workspace:general", []string{"life", "work"}, true},
+		{"workspace:other", []string{"work", "life"}, false},
+		{"workspace:general", []string{"work"}, false},
+	} {
+		cfg.ScopeVisibility = map[string][]string{tc.scope: tc.domains}
+		opts := opening.Options{Scope: tc.scope, StaticSync: static.StaticSync}
+		got := opening.Render(cfg, st, opts)
+		if tc.match {
+			checkOpening(t, got, []string{"#2 改为 [红线] Revised"}, []string{"Root text", "Private", "已撤回"})
+			continue
+		}
+		checkOpening(t, got, []string{"Root text", "Revised", "slot_rules"}, []string{"rules_delta", "#2 改为", "已撤回"})
+		opts.Tier = "delta"
+		got = opening.Render(cfg, st, opts)
+		checkOpening(t, got, []string{"rules_delta", "Revised"}, []string{"#2 改为", "已撤回"})
+		if len(tc.domains) == 1 && strings.Contains(got.XML, "Private") {
+			t.Fatal(got.XML)
+		}
+	}
+}
+
+func TestDeltaWithdrawsMissingAndNewlyInvisibleRules(t *testing.T) {
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	opts := opening.Options{Tier: "static", Scope: "repo:sample/app"}
+	st := &spine.State{Rev: 15}
+	for _, key := range []string{"gone", "restricted", "moved", "retired", "demoted", "kept"} {
+		st.SlotRules = append(st.SlotRules, spine.SlotRule{SlotKey: key, Domain: "work", Category: "redline", Active: true, Statement: "Text " + key})
+	}
+	st.SlotRules[0].PendingVerify = true
+	opts.StaticSync = opening.Render(cfg, st, opts).StaticSync
+	opts.Tier = "delta"
+	st.Rev++
+	st.SlotRules[1].ScopeFilter = "repo:other/*"
+	st.SlotRules[2].Domain = "life"
+	st.SlotRules[3].Active = false
+	st.SlotRules[4].Category = "preference"
+	st.SlotRules = st.SlotRules[1:] // the pending outbox rule was rejected
+	opts.Mode = "worker"
+	for range 5 {
+		got := opening.Render(cfg, st, opts)
+		checkOpening(t, got, []string{"- #1 已撤回\n- #2 已撤回\n- #3 已撤回\n- #4 已撤回\n- #5 已撤回"}, []string{"Text ", "#6 已撤回"})
+		if strings.Count(got.XML, "已撤回") != 5 {
+			t.Fatal(got.XML)
+		}
+	}
+	opts.Mode = "interactive"
+	checkOpening(t, opening.Render(cfg, st, opts), []string{"#5 改为 [偏好] Text demoted"}, []string{"#5 已撤回", "Text restricted", "Text moved"})
+}
+
+func TestDeltaTrimsNewPreferencesBeforeDynamicContent(t *testing.T) {
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	opts := opening.Options{Scope: "workspace:general", Tier: "static", Now: now, StackTokens: []string{"go"}}
+	st := &spine.State{Rev: 4, SlotRules: []spine.SlotRule{
+		{SlotKey: "edit", Domain: "work", Category: "preference", Active: true, Statement: "Original"},
+		{SlotKey: "drop", Domain: "work", Category: "preference", Active: true, Statement: "Retire"},
+	},
+		TrunkNodes: []spine.TrunkNode{{ID: "t_example", Domain: "work", SummaryText: "Current events", OccurredAt: now.UnixMilli()}},
+		Marks:      []spine.Mark{{TriggerKey: "probe", MatchTokens: "go", Lesson: "Keep mark", EffectiveW: 1}},
+		OpenWorks:  []spine.OpenWork{{WorkKey: "wk:test", Scope: opts.Scope, Domain: "work", UpdatedAt: now.UnixMilli(), Summary: "Keep handoff", Status: "open"}}}
+	opts.StaticSync = opening.Render(cfg, st, opts).StaticSync
+	opts.Tier = "delta"
+	st.SlotRules[0].Statement = "Updated preference"
+	st.SlotRules[1].Active = false
+	st.SlotRules = append(st.SlotRules,
+		spine.SlotRule{SlotKey: "must", Domain: "work", Category: "intentional", Active: true, Statement: "Do not remove"},
+		spine.SlotRule{SlotKey: "abbr", Domain: "work", Category: "lexicon", Active: true, Statement: "short=long"})
+	base := opening.Render(cfg, st, opts)
+	cfg.Budgets.CompanionTotal = base.EstimatedTokens
+	for i := range 10 {
+		st.SlotRules = append([]spine.SlotRule{{SlotKey: fmt.Sprint(i), Domain: "work", Category: "preference", Active: true, Statement: "Soft " + strings.Repeat("墨", 100)}}, st.SlotRules...)
+	}
+	got := opening.Render(cfg, st, opts)
+	checkOpening(t, got, []string{"Do not remove", "short=long", "#1 改为 [偏好] Updated preference", "#2 已撤回", "Keep mark", "Keep handoff", "Current events"}, []string{"Soft "})
+	if got.XML != base.XML || got.Sections != base.Sections || got.EstimatedTokens > cfg.Budgets.CompanionTotal {
+		t.Fatalf("delta priority mismatch: %+v", got.Sections)
 	}
 }

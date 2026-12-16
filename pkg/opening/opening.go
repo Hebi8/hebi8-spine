@@ -69,6 +69,12 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		opts.Scope = "workspace:general"
 	}
 	visibleDomains := cfg.VisibleDomains(opts.Scope)
+	if opts.StaticSync.Rev <= 0 || opts.StaticSync.Scope != opts.Scope ||
+		!slices.Equal(opts.StaticSync.VisibleDomains, domainSet(visibleDomains)) {
+		opts.StaticSync = config.StaticSync{}
+	} else if opts.Tier == "" {
+		opts.Tier = TierDelta
+	}
 	isWorker := opts.Mode == "worker"
 	delta := opts.Tier == TierDelta
 	core := coreSections(cfg, st, opts)
@@ -133,8 +139,7 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	var redlines, protectedRules int
 	if delta {
 		ruleHeading = "[规则变更 · rules_delta]"
-		ruleLines, redlines = deltaRules(st.SlotRules, visibleDomains, opts)
-		protectedRules = len(ruleLines)
+		ruleLines, redlines, protectedRules = deltaRules(st.SlotRules, visibleDomains, opts)
 	} else {
 		if isWorker {
 			ruleHeading = "[红线与刻意保留 · 永不裁剪]"
@@ -245,6 +250,11 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		return true
 	}
 	trim2 := func() bool {
+		// New preferences can wait. Never drop an edit or withdrawal of a
+		// rule already present in the host's global instructions.
+		if delta && len(rules.lines) > protectedRules {
+			return rules.dropLast()
+		}
 		// Give the two newest scope notes priority over weaker marks and preferences.
 		if n := len(noteBlock.lines); n > 0 && n <= 2 {
 			if len(marks.lines) > 1 {

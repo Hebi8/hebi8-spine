@@ -400,6 +400,11 @@ func TestOpeningTiersAndLiveMarker(t *testing.T) {
 	if got := get(""); strings.Contains(got, "Browser root") || !strings.Contains(got, "snapshot rev=") {
 		t.Fatal(got)
 	}
+	for _, query := range []string{"?scope=workspace:other", "?domain=work"} {
+		if got := get(query); !strings.Contains(got, "Browser root") {
+			t.Fatal(query, got)
+		}
+	}
 	if got := get("?tier=full"); !strings.Contains(got, "Browser root") {
 		t.Fatal(got)
 	}

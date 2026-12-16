@@ -13,7 +13,8 @@ import (
 	"github.com/Hebi8/hebi8-spine/pkg/opening"
 )
 
-func TestStaticExportAndLocalDefaults(t *testing.T) {
+func openingCLI(t *testing.T) (config.Paths, func(...string) string) {
+	t.Helper()
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
 	t.Setenv("HEBI8XC_DIR", filepath.Join(dir, "external"))
@@ -37,6 +38,12 @@ func TestStaticExportAndLocalDefaults(t *testing.T) {
 		return out.String()
 	}
 	exec("init", "--root", "Example root", "--node-id", "test", "--sync-transport", "none")
+	return paths, exec
+}
+
+func TestStaticExportAndLocalDefaults(t *testing.T) {
+	paths, exec := openingCLI(t)
+	ctx := t.Context()
 	exec("record", "rule", "--slot-key", "rl:check", "--category", "redline", "--domain", "work", "--statement", "Review first", "--apply")
 	file := paths.SnapshotDB() + ".static.json"
 	before, err := os.ReadFile(paths.ConfigFile())
@@ -95,4 +102,50 @@ func TestStaticExportAndLocalDefaults(t *testing.T) {
 	if after, err := os.ReadFile(paths.ConfigFile()); err != nil || !bytes.Equal(before, after) {
 		t.Fatal("config changed", err)
 	}
+}
+
+func TestOpenRestrictsExplicitDomainAndBindsMarker(t *testing.T) {
+	paths, exec := openingCLI(t)
+	for _, domain := range []string{"work", "life"} {
+		exec("record", "rule", "--slot-key", "rl:"+domain, "--category", "redline", "--domain", domain, "--statement", "Guard "+domain, "--apply")
+	}
+	t.Setenv("H8S_SCOPE", "workspace:general")
+	mark := func(want string) {
+		t.Helper()
+		var marker struct {
+			Scope          string   `json:"scope"`
+			VisibleDomains []string `json:"visible_domains"`
+		}
+		data, err := os.ReadFile(paths.SnapshotDB() + ".static.json")
+		if err != nil || json.Unmarshal(data, &marker) != nil || marker.Scope != "workspace:general" || strings.Join(marker.VisibleDomains, ",") != want {
+			t.Fatalf("marker %s: %v", data, err)
+		}
+	}
+	exec("open", "--tier", "static", "--mark-synced")
+	mark("life,work")
+	t.Setenv("H8S_DOMAIN", "work")
+	for _, tier := range []string{"full", "static", "delta"} {
+		got := exec("open", "--tier", tier)
+		if !strings.Contains(got, "Guard work") || strings.Contains(got, "Guard life") || strings.Contains(got, "已撤回") {
+			t.Fatal(tier, got)
+		}
+	}
+	exec("open", "--tier", "static", "--mark-synced")
+	mark("work")
+	if got := exec("open", "--tier", "delta"); strings.Contains(got, "Guard ") {
+		t.Fatal(got)
+	}
+	if got := exec("open", "--domain", "life", "--tier", "static"); strings.Contains(got, "Guard work") || !strings.Contains(got, "Guard life") {
+		t.Fatal(got)
+	}
+	for _, args := range [][]string{{"--domain", "life", "--scope", "repo:example/app"}, {"--domain", "invalid"}} {
+		if err := runOpen(t.Context(), paths, args, io.Discard); err == nil {
+			t.Fatalf("accepted %v", args)
+		}
+	}
+	t.Setenv("H8S_DOMAIN", "invalid")
+	if err := runOpen(t.Context(), paths, []string{"--tier", "static", "--mark-synced"}, io.Discard); err == nil {
+		t.Fatal("invalid environment domain widened export")
+	}
+	mark("work")
 }

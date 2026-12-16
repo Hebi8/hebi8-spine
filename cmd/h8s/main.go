@@ -113,7 +113,7 @@ func printUsage(w io.Writer) {
 
 Usage:
   h8s init     [--type companion|craft|custom] [--preset explorer|sparring|craftsman] [--list-presets] [--root TEXT] [--root-file PATH] [--default-domain D] [--timezone TZ]
-  h8s open     [--scope S] [--mode interactive|worker] [--tier full|static|delta] [--mark-synced] [--format xml|json] [--cwd DIR]
+  h8s open     [--scope S] [--domain D] [--mode interactive|worker] [--tier full|static|delta] [--mark-synced] [--format xml|json] [--cwd DIR]
   h8s hook     <claude|codex|antigravity> [--subagent] [--cwd DIR] [--scope S]
   h8s recall   [query] [--scope S] [--domain <slug>|all] [--include-superseded] [--include-retracted] [--json] [--cwd DIR]
   h8s record   <rule|note|handoff|retract|proposal> [flags...] [--apply]
@@ -327,6 +327,7 @@ func runOpen(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	fs.SetOutput(io.Discard)
 	scopeFlag := fs.String("scope", "", "explicit scope override")
 	modeFlag := fs.String("mode", "", "persona mode: interactive|worker|off")
+	domainFlag := fs.String("domain", os.Getenv("H8S_DOMAIN"), "restrict opening to one visible domain")
 	tier := fs.String("tier", opening.TierFull, "opening tier: full|static|delta")
 	mark := fs.Bool("mark-synced", false, "remember the exported static instructions")
 	formatFlag := fs.String("format", "xml", "output format: xml|json")
@@ -362,9 +363,13 @@ func runOpen(ctx context.Context, paths config.Paths, args []string, stdout io.W
 		cwd, _ = os.Getwd()
 	}
 	scopeInfo := spine.ResolveScope(cfg, cwd, *scopeFlag, os.Getenv("H8S_SCOPE"), "")
-	domain, err := cfg.ResolveDomain(scopeInfo.Scope, strings.TrimSpace(os.Getenv("H8S_DOMAIN")))
+	explicitDomain := strings.TrimSpace(*domainFlag)
+	domain, err := cfg.ResolveDomain(scopeInfo.Scope, explicitDomain)
 	if err != nil {
-		domain, _ = cfg.ResolveDomain(scopeInfo.Scope, "")
+		return err
+	}
+	if explicitDomain != "" {
+		cfg.ScopeVisibility = map[string][]string{scopeInfo.Scope: {domain}}
 	}
 
 	reader := spine.NewReader(paths, cfg)
@@ -388,7 +393,7 @@ func runOpen(ctx context.Context, paths config.Paths, args []string, stdout io.W
 		OnlineStatus: syncer.OnlineStatus(paths, cfg, now.UnixMilli()),
 		Now:          now,
 	}
-	opts.ResolveTier(paths.SnapshotDB(), st)
+	opts.LoadStaticSync(paths.SnapshotDB(), st)
 	rendered := opening.Render(cfg, st, opts)
 
 	switch *formatFlag {

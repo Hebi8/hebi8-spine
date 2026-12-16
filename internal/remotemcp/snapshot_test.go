@@ -296,6 +296,21 @@ func TestRemoteOpeningTiers(t *testing.T) {
 			t.Fatal(got)
 		}
 	}
+	// The same endpoint can serve a different scope or a narrower OAuth grant.
+	for _, tc := range []struct {
+		headers map[string]string
+		args    string
+	}{
+		{work, `{}`}, {all, `{"domain":"work"}`}, {all, `{"scope":"workspace:notes"}`},
+	} {
+		got := call(tc.headers, tc.args)
+		if !strings.Contains(got, "slot_rules") || !strings.Contains(got, "work-memo-67") || strings.Contains(got, "已撤回") {
+			t.Fatal(tc.args, got)
+		}
+	}
+	if got := call(work, `{"tier":"delta"}`); !strings.Contains(got, "rules_delta") || strings.Contains(got, "life-memo") || strings.Contains(got, "已撤回") {
+		t.Fatal(got)
+	}
 	for _, args := range []string{`{"tier":"full"}`, `{"tier":"delta","include_static":true}`, `{"include_static":true}`} {
 		if got := call(all, args); !strings.Contains(got, "Untagged root") || !strings.Contains(got, "h8c://") {
 			t.Fatal(got)

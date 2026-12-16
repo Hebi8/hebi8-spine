@@ -3,6 +3,7 @@ package opening
 import (
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
@@ -23,16 +24,18 @@ func ValidTier(tier string) bool {
 	return tier == "" || tier == TierFull || tier == TierStatic || tier == TierDelta
 }
 
-// ResolveTier is for snapshot-backed callers. Web and remote MCP auto-select
-// delta only after an explicit export. The CLI passes full by default.
-func (o *Options) ResolveTier(snapshotPath string, st *spine.State) {
-	if o.Tier == TierFull || o.Tier == TierStatic {
-		return
+// LoadStaticSync reads the optional marker. Render matches it against the
+// final scope and domain set after the caller has applied any restrictions.
+func (o *Options) LoadStaticSync(snapshotPath string, st *spine.State) {
+	if o.Tier == "" || o.Tier == TierDelta {
+		o.StaticSync = config.ReadStaticSync(snapshotPath, st.Epoch, st.Rev)
 	}
-	o.StaticSync = config.ReadStaticSync(snapshotPath, st.Epoch, st.Rev)
-	if o.Tier == "" && o.StaticSync.Rev > 0 {
-		o.Tier = TierDelta
-	}
+}
+
+func domainSet(domains []string) []string {
+	set := slices.Clone(domains)
+	slices.Sort(set)
+	return slices.Compact(set)
 }
 
 // Portable openings retain short item IDs. Citations can also occur inside
@@ -105,33 +108,48 @@ func visibleRule(sr spine.SlotRule, domains []string, opts Options) bool {
 		(opts.Mode != "worker" || hardRule(sr))
 }
 
-func deltaRules(all []spine.SlotRule, domains []string, opts Options) ([]string, int) {
-	var lines []string
-	redlines := 0
+func deltaRules(all []spine.SlotRule, domains []string, opts Options) ([]string, int, int) {
+	var hard, changes, lexicon, preferences []string
+	unmatched := maps.Clone(opts.StaticSync.Rules)
 	for _, sr := range all {
-		if !visibleRule(sr, domains, opts) {
+		if !sr.Active || !visibleRule(sr, domains, opts) {
 			continue
 		}
-		old, synced := opts.StaticSync.Rules[digest(sr.SlotKey)]
-		if !sr.Active {
-			if synced {
-				lines = append(lines, fmt.Sprintf("- #%d 已撤回", old.Number))
-			}
-			continue
-		}
+		key := digest(sr.SlotKey)
+		old, synced := unmatched[key]
 		line := portableRule(sr)
 		if synced {
+			delete(unmatched, key)
 			if old.Version == ruleVersion(sr, line) {
 				continue
 			}
 			line = fmt.Sprintf("#%d 改为 %s", old.Number, line)
 		}
-		if hardRule(sr) {
-			redlines++
+		line = "- " + line
+		switch {
+		case hardRule(sr):
+			hard = append(hard, line)
+		case synced:
+			changes = append(changes, line)
+		case sr.Category == "lexicon":
+			lexicon = append(lexicon, line)
+		default:
+			preferences = append(preferences, line)
 		}
-		lines = append(lines, "- "+line)
 	}
-	return lines, redlines
+
+	// A rejected outbox rule can disappear altogether. Withdraw every
+	// exported number with no active, visible counterpart, without its text.
+	withdrawn := make([]int, 0, len(unmatched))
+	for _, old := range unmatched {
+		withdrawn = append(withdrawn, old.Number)
+	}
+	slices.Sort(withdrawn)
+	for _, number := range withdrawn {
+		changes = append(changes, fmt.Sprintf("- #%d 已撤回", number))
+	}
+	protected := slices.Concat(hard, changes, lexicon)
+	return append(protected, preferences...), len(hard), len(protected)
 }
 
 func instructionLength(text string) int {
@@ -147,7 +165,10 @@ func renderStatic(cfg *config.Config, st *spine.State, opts Options, domains, co
 	const heading = "[规则 · slot_rules]"
 	start := fmt.Sprintf("<spine_context profile=%q mode=%q>\n", cfg.Profile, opts.Mode)
 	const end = "\n</spine_context>"
-	marker := config.StaticSync{Rev: st.Rev, Epoch: st.Epoch, Rules: make(map[string]config.StaticRule)}
+	marker := config.StaticSync{
+		Rev: st.Rev, Epoch: st.Epoch, Scope: opts.Scope, VisibleDomains: domainSet(domains),
+		Rules: make(map[string]config.StaticRule),
+	}
 	// Reserve the envelope, separators and trailing CLI newline. Hard rules
 	// are never cut. Whole omitted blocks remain eligible for the next delta.
 	left := 1400 - instructionLength(start+heading+"\n\n"+latch+end+"\n")

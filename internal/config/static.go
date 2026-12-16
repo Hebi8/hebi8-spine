@@ -9,10 +9,12 @@ import (
 // StaticSync describes the instructions actually exported for a host. Keep it
 // beside the snapshot so a standalone MCP server needs no local CLI profile.
 type StaticSync struct {
-	Rev   int64                 `json:"static_synced_rev"`
-	Epoch string                `json:"epoch"`
-	Core  []string              `json:"core"`
-	Rules map[string]StaticRule `json:"rules"`
+	Rev            int64                 `json:"static_synced_rev"`
+	Epoch          string                `json:"epoch"`
+	Scope          string                `json:"scope"`
+	VisibleDomains []string              `json:"visible_domains"`
+	Core           []string              `json:"core"`
+	Rules          map[string]StaticRule `json:"rules"`
 }
 
 type StaticRule struct {
