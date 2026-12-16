@@ -54,6 +54,13 @@
       if (id !== generation) return;
       const old = account?.route;
       const route = current.route;
+      if (!route) {
+        account = null;
+        offline = "等待账号";
+        capsule.render(current, offline, type === "route");
+        updateRound();
+        return;
+      }
       const changed = !old || ["account_key", "inject_mode", "scope", "domain"].some(k => old[k] !== route[k]);
       if (old?.account_key !== route.account_key) archive.reset();
       if (changed) override = undefined;
@@ -194,10 +201,14 @@
     // mounted under the new URL/profile until the next view finishes loading.
     const navigated = routeURL !== currentRoute();
     const leavingThread = path && path !== location.pathname && Spine.conversation(provider, path);
-    if (leavingThread || (accountChanged && signal && (signal.id || signal.fallback !== next.fallback))) {
+    if (leavingThread) {
       staleHead = head;
+    } else if (!staleHead && accountChanged && signal && (signal.id || signal.fallback !== next.fallback)) {
+      // Re-rendering a profile control may briefly remove the same identity.
+      staleHead = head && {...head, previous: signal};
     }
-    if (staleHead && (first !== staleHead.node || first.textContent !== staleHead.text)) staleHead = null;
+    if (staleHead && (first !== staleHead.node || first.textContent !== staleHead.text ||
+        (staleHead.previous?.id === next.id && staleHead.previous.fallback === next.fallback))) staleHead = null;
     head = first && {node: first, text: first.textContent};
     if (navigated) {
       path = location.pathname;
@@ -225,7 +236,7 @@
   observer.observe(document, {
     childList: true, subtree: true, characterData: true, attributes: true,
     attributeFilter: [
-      "class", "style", "data-theme", "aria-label", "data-is-streaming", "data-user-id", "data-account-id", "data-message-id", "data-turn-id",
+      "class", "style", "data-theme", "aria-label", "aria-busy", "data-is-streaming", "data-user-id", "data-account-id", "data-message-id", "data-turn-id",
       "data-talvt-turn-state", "data-response-body", "data-dil-message-id", "data-accepted-prompt-id", "data-chatgpt-search-unit-key",
     ],
   });

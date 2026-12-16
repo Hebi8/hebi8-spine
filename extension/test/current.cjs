@@ -5,10 +5,10 @@ const {setTimeout: wait} = require("node:timers/promises");
 
 // Current composer controls intentionally have no localized send label.
 // The host records Enter presses it receives instead of sending on selection.
-function composer(claude) {
+function composer(claude, emptyProfile = false) {
   return `<!doctype html><meta charset="utf-8">
     <style>form{position:fixed;top:50%;left:10%;width:80%}[contenteditable]{white-space:pre-wrap;min-height:60px}</style>
-    ${claude ? '<button data-testid="user-menu-button">Projects</button><button data-testid="model-selector-dropdown">Studio</button>' :
+    ${emptyProfile ? "<nav></nav>" : claude ? '<button data-testid="user-menu-button">Projects</button><button data-testid="model-selector-dropdown">Studio</button>' :
       '<button aria-label="打开个人资料菜单" data-user-id="app-shell"></button><button data-composer-model-picker><span data-model-selection-label>Canvas</span></button>'}
     <main></main>
     <form ${claude ? "" : "data-chatgpt-composer"}>
@@ -84,6 +84,58 @@ async function checkTheme(page, editor) {
   }
 }
 
+async function checkProfiles(page, state, until, shadow) {
+  const waitForLabel = label => until(async () => (await shadow(page))?.includes(label), label);
+  for (const claude of [false, true]) {
+    const before = (await state()).accounts.length;
+    const name = claude ? "Paper Studio" : "Canvas Studio";
+    await page.goto(claude ? "https://claude.ai/new?profiles" : "https://chatgpt.com/?profiles");
+    await waitForLabel("等待账号");
+    await page.locator("nav").evaluate((nav, claude) => {
+      nav.innerHTML = claude
+        ? '<button data-look="account" aria-haspopup="menu"><i></i><span></span><small>\ue027</small></button>'
+        : '<button aria-label="打开个人资料菜单" aria-busy="true" hidden>正在加载个人资料D</button>';
+    }, claude);
+    await wait(300);
+    assert.equal((await state()).accounts.length,before,"loading placeholders must not be discovered");
+    await page.locator("nav").evaluate((nav, {claude, name}) => {
+      if (claude) {
+        nav.querySelector("span").textContent = name;
+      } else {
+        nav.insertAdjacentHTML("beforeend", '<button aria-label="打开个人资料菜单"></button>' +
+          '<div class="pointer-events-none relative"><span></span><div>Plus</div></div>');
+        nav.querySelector("span").textContent = name;
+      }
+    }, {claude, name});
+    await waitForLabel("general");
+    await page.locator("nav").evaluate((nav, claude) => {
+      if (claude) nav.querySelector("small").textContent = "·Pro\ue027";
+      else nav.querySelector("[hidden]").textContent = "正在加载个人资料";
+    }, claude);
+    await wait(300);
+    const accounts = (await state()).accounts;
+    assert.equal(accounts.length, before+1);
+    assert.ok(accounts.some(a => a.label === name));
+    assert.ok(!accounts.some(a => a.account_key.endsWith(":default")));
+    assert.equal((await shadow(page,"$state")).skip,true);
+  }
+
+  // Even when a provider never supplies an identity, a manual alias can be
+  // selected and cleared without discovering the provisional default key.
+  await page.goto("https://chatgpt.com/?profiles");
+  await waitForLabel("等待账号");
+  await shadow(page,"chip");
+  await shadow(page,"账号别名");
+  await page.keyboard.insertText("Studio Alias");
+  await shadow(page,"切换");
+  await waitForLabel("general");
+  assert.ok((await state()).accounts.some(a => a.label === "Studio Alias" && a.account_key.includes(":alias:")));
+  await shadow(page,"自动识别");
+  await waitForLabel("等待账号");
+  assert.ok(!(await state()).accounts.some(a => a.account_key.endsWith(":default")));
+  console.log("Hydrating profiles, overlay captions, plan changes and manual fallback alias OK");
+}
+
 module.exports = async function currentSites({ctx, archive, state, until, shadow, bubbleNodes}) {
   const page = await ctx.newPage();
   const xml = '<spine_context profile="craft">\n  </spine_context> 示例\n旧方案\n</spine_context>';
@@ -104,8 +156,9 @@ module.exports = async function currentSites({ctx, archive, state, until, shadow
     const host = new URL(route.request().url()).hostname;
     return route.fulfill({contentType:"text/html", body:host === "gemini.google.com" ?
       '<!doctype html><meta charset="utf-8"><button data-test-id="bard-mode-menu-button">Reason</button><main></main>' :
-      composer(host === "claude.ai")});
+      composer(host === "claude.ai", route.request().url().endsWith("?profiles"))});
   });
+  await checkProfiles(page,state,until,shadow);
   for (const url of ["https://claude.ai/new?incognito=true", "https://chatgpt.com/?temporary-chat=true"]) {
     const claude = url.includes("claude.ai");
     await page.goto(url);

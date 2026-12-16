@@ -19,7 +19,7 @@
       editor: '[data-composer-input][contenteditable="true"], [data-chatgpt-composer] .ProseMirror[contenteditable="true"], #prompt-textarea, [data-testid="composer-text-input"] [contenteditable="true"], textarea[name="prompt-textarea"]',
       send: '[data-chatgpt-composer] button[type="submit"], form:has([data-composer-input]) button[type="submit"], button[data-testid="send-button"], button#composer-submit-button:not([data-testid="stop-button"])',
       stop: '[data-talvt-turn-state]:not([data-talvt-turn-state="complete"]), button[data-testid="stop-button"], .result-streaming',
-      profile: 'button[aria-label*="profile menu" i], button[aria-label*="个人资料菜单"], [data-testid="accounts-profile-button"], [data-testid="profile-button"], [data-testid="user-menu-button"], [data-testid="profile-menu-button"]',
+      profile: 'button[aria-label*="profile menu" i], button[aria-label*="个人资料菜单"], button[aria-label*="プロフィール メニュー"], button[aria-label*="プロフィールメニュー"], [data-testid="accounts-profile-button"], [data-testid="profile-button"], [data-testid="user-menu-button"], [data-testid="profile-menu-button"]',
       user: '[data-accepted-prompt-id], [data-message-author-role="user"]',
       assistant: '[data-chatgpt-assistant-response], [data-message-author-role="assistant"]',
       userBody: '[data-user-message-bubble] .whitespace-pre-wrap',
@@ -33,7 +33,7 @@
       send: 'button[data-testid="chat-input-send"], button[data-testid="send-button"], button[aria-label="Send Message" i]',
       model: '[data-testid="model-selector"]',
       stop: '[data-is-streaming="true"], button[data-testid="stop-button"]',
-      profile: '[data-testid="user-menu-button"], [data-testid="account-menu-button"], [data-testid="profile-button"], button[aria-label*="account menu" i]',
+      profile: 'nav button[data-look="account"], [data-testid="user-menu-button"], [data-testid="account-menu-button"], [data-testid="profile-button"], button[aria-label*="account menu" i]',
       user: '[data-testid="user-message"]',
       assistant: '[data-testid="assistant-message"], .font-claude-response, .font-claude-response-body',
       userBody: '.whitespace-pre-wrap, pre',
@@ -72,29 +72,43 @@
   }
   const firstVisible = (root, selector) => [...root.querySelectorAll(selector)].find(visible);
 
+  const plan = /(?:^|\s*[·•・|]\s*|\s+)(?:free|plus|pro|max|team|business|enterprise|edu|go|ultra)(?:\s+plan)?$/i;
+  const loading = /^(?:loading|(?:profile|account) (?:is )?loading|(?:正在)?(?:加[载載]|載入)|(?:プロフィール|アカウント)?(?:を)?(?:読み込み中|読み込んで|ロード中|ロードして))/i;
+
+  function profileName(line) {
+    const name = line.normalize("NFKC").replace(/[\p{Co}\p{Cc}\p{Cf}\p{So}\uFE0E\uFE0F]/gu, "")
+      .trim().replace(plan, "").trim();
+    if (name.length > 64 || !/[\p{L}\p{N}]/u.test(name) || loading.test(name) ||
+        /^(open |profile|account|settings|menu|用户菜单|打开|设置|プロフィールメニュー|[A-Z]{1,2}$)/i.test(name)) return "";
+    return name;
+  }
+
   // Read only profile controls. Never inspect cookies, page storage or network data.
   function accountSignal(provider, path, root = document) {
-    const site = sites[provider];
-    const button = root.querySelector(site.profile);
+    const buttons = root.querySelectorAll(sites[provider].profile);
     const menu = root.querySelector('[data-testid="user-menu"], [data-testid="account-menu"], [data-testid="profile-menu"]');
     const slot = provider === "gemini" && path.match(/^\/u\/(\d+)(?:\/|$)/);
     const fallback = slot ? "u" + slot[1] : "default";
-    let name = "";
-    for (const el of [button, menu]) {
+    let name = "", user = "", email = "";
+    for (const el of [...buttons, menu]) {
       if (!el) continue;
-      const label = el.getAttribute("aria-label") || el.getAttribute("title") || "";
-      const lines = text(el).split("\n").map(line => line.trim()).filter(Boolean);
-      const email = [label, ...lines].join(" ").match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/i)?.[0];
-      if (email) {
-        const short = email.split("@")[0];
-        return {fallback, id: email.toLowerCase(), label: short};
+      user ||= el.getAttribute("data-account-id") || el.getAttribute("data-user-id") || "";
+      if (el.getAttribute("aria-busy") === "true") continue;
+      // The ChatGPT sidebar uses an empty overlay button. Its adjacent
+      // caption holds the name and plan. Claude keeps the plan in <small>.
+      let caption = el;
+      if (provider === "chatgpt" && el.nextElementSibling?.classList.contains("pointer-events-none")) {
+        caption = el.nextElementSibling;
+      } else if (provider === "claude" && el.getAttribute("data-look") === "account") {
+        caption = el.querySelector(":scope > span") || el;
       }
-      const user = el.getAttribute("data-account-id") || el.getAttribute("data-user-id");
-      const display = lines.find(line => line.length <= 64 && !/^(open |profile|account|settings|menu|用户菜单|打开|设置|(?:free|plus|pro|team)(?: plan)?$|[A-Z]{1,2}$)/i.test(line));
-      if (user) return {fallback, id: user, label: display || ""};
-      if (el === button) name = display || "";
+      const lines = text(caption).split("\n");
+      const labels = [el.getAttribute("aria-label"), el.getAttribute("title"), ...lines];
+      email ||= labels.join(" ").match(/[\w.+-]+@[\w.-]+\.[a-z]{2,}/i)?.[0] || "";
+      if (el !== menu) name ||= lines.map(profileName).find(Boolean) || "";
     }
-    return {fallback, id: name, label: name};
+    const label = email ? email.split("@")[0] : name;
+    return {fallback, id: user || email.toLowerCase() || name, label};
   }
 
   async function identity(provider, signal) {

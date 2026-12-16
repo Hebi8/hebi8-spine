@@ -84,6 +84,11 @@ async function handle(msg, sender) {
       account = hint;
     }
   }
+  // An unidentified profile is an alias slot only. Discovery (including
+  // implicit discovery during chat sync) waits for an identity or an alias.
+  if (account.account_key === provider + ":default") {
+    return {route: null, aliases, alias: ""};
+  }
   let route = await bridge(pair, "accounts", "PUT", {provider, ...account, discovered: true});
   if (msg.type === "change") {
     if (route.account_key !== msg.key) throw new Error("账号已切换，请重新打开");

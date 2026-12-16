@@ -17,9 +17,10 @@ test("pairing accepts only a bare, literal loopback endpoint", () => {
 
 test("profile controls identify accounts without emitting raw addresses", async () => {
   const profile = (selector, attrs = {}, innerText = "") => ({
-    querySelector(query) {
-      return query.includes(selector) ? {getAttribute: key => attrs[key], innerText} : null;
+    querySelectorAll(query) {
+      return query.includes(selector) ? [{getAttribute: key => attrs[key], innerText}] : [];
     },
+    querySelector() { return null; },
   });
   const gemini = async (path, name) => {
     const address = [name, "example.invalid"].join("@");
@@ -41,6 +42,34 @@ test("profile controls identify accounts without emitting raw addresses", async 
     const unknown = await Spine.identity(provider, Spine.accountSignal(provider, "/", none));
     assert.equal(unknown.account_key, provider + ":default");
     assert.notEqual(found.account_key, unknown.account_key);
+  }
+});
+
+test("hydrating controls, icon glyphs and plan badges do not create new identities", async () => {
+  const button = (innerText, attrs = {}) => ({innerText, getAttribute: key => attrs[key]});
+  const signal = (provider, ...controls) => Spine.accountSignal(provider, "/", {
+    querySelectorAll: () => controls, querySelector: () => null,
+  });
+  const busy = button("Initials", {"aria-busy":"true"});
+  for (const provider of ["chatgpt", "claude"]) {
+    for (const placeholder of [
+      "正在加载个人资料", "正在加载个人资料D", "載入中…", "Loading profile…A", "Loading your profile",
+      "プロフィールを読み込んでいます", "読み込み中", "\ue027", "\u200d\u0007\uFE0F", "·Pro\ue027", "▼", "✦",
+    ]) {
+      assert.equal(signal(provider, busy, button(placeholder)).id, "", placeholder);
+    }
+    const clean = signal(provider, button("Studio"));
+    assert.deepEqual(clean, {fallback:"default", id:"Studio", label:"Studio"});
+    for (const badge of ["·Pro", " · Max", "·Free", "·Plus", " · Team", "\nEnterprise", " Business", "・Pro"]) {
+      const current = signal(provider, busy, button("\ue027\u200bStu\u0000dio" + badge + "\ue027"));
+      assert.deepEqual(current, clean);
+    }
+    const id = signal(provider, button("Studio"), button("Loading", {"data-account-id":"tenant"}));
+    assert.equal(id.id, "tenant");
+    const email = ["PROFILE","example.invalid"].join("@");
+    const mail = signal(provider, button("Studio"), button("Workspace", {title:email}));
+    assert.equal(mail.id, email.toLowerCase());
+    assert.ok(!JSON.stringify(await Spine.identity(provider,mail)).includes("@"));
   }
 });
 
@@ -133,7 +162,7 @@ test("navigation cancels pending sync and drops stale acknowledgements", async (
 test("hydrated profile menus fill a label without changing the account key", async () => {
   for (const selector of ["profile menu", "个人资料菜单"]) {
     const button = {innerText:"", getAttribute: name => name === "data-user-id" ? "stable" : null};
-    const root = {querySelector: query => query.includes(selector) ? button : null};
+    const root = {querySelectorAll: query => query.includes(selector) ? [button] : [], querySelector: () => null};
     const identify = () => Spine.identity("chatgpt", Spine.accountSignal("chatgpt", "/", root));
     const first = await identify();
     assert.equal(first.label, "");
