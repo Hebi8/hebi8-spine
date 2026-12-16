@@ -22,15 +22,16 @@ test("profile controls identify accounts without emitting raw addresses", async 
     },
     querySelector() { return null; },
   });
-  const gemini = async (path, name) => {
+  const gemini = async (path, name, label = "Google Account") => {
     const address = [name, "example.invalid"].join("@");
-    const root = profile("Google Account", {"aria-label": "Google Account (" + address + ")"});
+    const root = profile(label, {"aria-label": label + " (" + address + ")"});
     return Spine.identity("gemini", Spine.accountSignal("gemini", path, root));
   };
   const main = await gemini("/u/1/app", "primary");
   assert.equal(main.label, "primary");
   assert.ok(!JSON.stringify(main).includes("@"));
   assert.deepEqual(main, await gemini("/u/2/app", "primary"));
+  assert.deepEqual(main, await gemini("/u/3/app", "primary", "Google 帳戶"));
   assert.notEqual(main.account_key, (await gemini("/u/1/app", "art")).account_key);
   const none = profile("no-matching-profile");
   assert.equal((await Spine.identity("gemini", Spine.accountSignal("gemini", "/u/7/app", none))).account_key, "gemini:u7");
@@ -52,9 +53,12 @@ test("hydrating controls, icon glyphs and plan badges do not create new identiti
   });
   const busy = button("Initials", {"aria-busy":"true"});
   for (const provider of ["chatgpt", "claude"]) {
+    for (const name of ["He", "Li", "Yu"]) {
+      assert.equal(signal(provider,button(name)).id, name);
+    }
     for (const placeholder of [
       "正在加载个人资料", "正在加载个人资料D", "載入中…", "Loading profile…A", "Loading your profile",
-      "プロフィールを読み込んでいます", "読み込み中", "\ue027", "\u200d\u0007\uFE0F", "·Pro\ue027", "▼", "✦",
+      "プロフィールを読み込んでいます", "読み込み中", "\ue027", "\u200d\u0007\uFE0F", "·Pro\ue027", "▼", "✦", "A", "AB",
     ]) {
       assert.equal(signal(provider, busy, button(placeholder)).id, "", placeholder);
     }
@@ -359,6 +363,28 @@ test("Claude folds only the split opening and archives the following code once",
   Spine.turns("claude",root);
   assert.equal(peerStyle.css,"");
   assert.equal(parts[1].root.children[3].hidden,false);
+});
+
+test("Claude reads literal lines across the whole opening before pre-wrap loads", t => {
+  const Element = bubbleDOM(t);
+  const user = new Element("div");
+  user.userSelector = "user-message";
+  const chunks = ["<spine_context>\nFirst", "Second\n  indented", "Last\n</spine_context>\n\nQuestion"];
+  const parts = chunks.map(textContent => Object.assign(new Element("p"), {
+    textContent, innerText:textContent.replace(/\s+/g," "),
+  }));
+  const inline = new Element("span");
+  inline.append({nodeType:3,textContent:chunks[1]});
+  parts[1].append(inline);
+  user.textContent = chunks.join("");
+  user.querySelectorAll = () => parts;
+  const root = {querySelectorAll:() => [user]};
+  const raw = chunks.join("\n\n");
+  assert.equal(Spine.turns("claude",root)[0].text,raw);
+  Spine.foldOpenings("claude",root);
+  assert.equal(parts[0].root.children[1].textContent,raw.split("\n\nQuestion")[0]);
+  assert.equal(parts[0].root.children[2].textContent,"Question");
+  assert.equal(Spine.turns("claude",root)[0].text,raw);
 });
 
 test("flush tab finds the outer painted shell and respects viewport and depth limits", t => {

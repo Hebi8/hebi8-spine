@@ -9,6 +9,7 @@
   let generation = 0;
   let sent = false;
   let pending = false;
+  let resumeSubmit;
   let composing, lastCompositionEnd = -Infinity;
   let fallbackID, firstSeen;
   let offline = "连接中";
@@ -65,10 +66,11 @@
       if (old?.account_key !== route.account_key) archive.reset();
       if (changed) override = undefined;
       account = current;
+      resumeSubmit?.();
       capsule.render(account, offline, type === "route" && !changed);
       updateRound();
       collect();
-      if ((changed || preview) && route.inject_mode !== "off") {
+      if (!pending && (changed || preview) && route.inject_mode !== "off") {
         const result = await send("open", {key: route.account_key});
         if (id === generation && result.account.account_key === route.account_key && result.xml) capsule.lens(result);
       }
@@ -76,6 +78,7 @@
       if (id !== generation) return;
       if (type === "route" || type === "alias") {
         account = null;
+        resumeSubmit?.();
         offline = error.message;
         capsule.render(null, offline);
         updateRound();
@@ -125,9 +128,9 @@
     }
     const original = Spine.readEditor(target);
     const start = currentRoute();
-    if (start !== routeURL) scan();
+    if (start !== routeURL || (!account && !sameUser())) scan();
     if (!original.trim() || !Spine.firstTurn(provider, location.pathname, Spine.firstMessage(provider), sent)) return;
-    if (!armed(account?.route.inject_mode) || !sameUser() || Spine.hasOpening(original)) {
+    if (Spine.hasOpening(original) || (account && (!armed(account.route.inject_mode) || !sameUser()))) {
       sent = true;
       updateRound();
       if (!account) capsule.status(offline);
@@ -137,24 +140,44 @@
     event.preventDefault();
     event.stopImmediatePropagation();
     pending = true;
-    const route = account.route;
-    const key = route.account_key;
-    const id = generation;
-    let timeout;
+    const current = () => target.isConnected && start === currentRoute() &&
+      target !== composing && !Spine.firstMessage(provider);
+    let key, timeout;
     try {
-      const result = await Promise.race([
-        send("open", {key}),
-        new Promise((_, reject) => {
-          timeout = setTimeout(() => reject(new Error("离线")), 950);
-        }),
-      ]);
-      if (id === generation && armed(route.inject_mode) && result.account.inject_mode === route.inject_mode &&
-          result.account.scope === route.scope && result.account.domain === route.domain && result.account.account_key === key &&
-          start === currentRoute() && sameUser() && target.isConnected && !Spine.firstMessage(provider) &&
-          original === Spine.readEditor(target) && target !== composing) {
-        Spine.prepend(target, result.xml);
-        // Let editor mutation observers reconcile before the next paint.
-        await Promise.resolve();
+      if (!account) {
+        // The composer can hydrate before the profile. Resume as soon as
+        // configure has a usable route, even if the preview isn't ready.
+        const initialID = signal?.id;
+        await new Promise(resolve => {
+          resumeSubmit = resolve;
+          timeout = setTimeout(resolve, 500);
+        });
+        clearTimeout(timeout);
+        resumeSubmit = null;
+        if (!current() || original !== Spine.readEditor(target)) return;
+        // Account controls may have changed within the scan debounce window.
+        if (!sameUser()) scan();
+        if (initialID && initialID !== signal.id) return capsule.status("账号已切换，请重新发送");
+      }
+      const route = account?.route;
+      key = route?.account_key;
+      if (armed(route?.inject_mode)) {
+        const id = generation;
+        const result = await Promise.race([
+          send("open", {key}),
+          new Promise((_, reject) => {
+            timeout = setTimeout(() => reject(new Error("离线")), 950);
+          }),
+        ]);
+        if (id === generation && armed(route.inject_mode) && result.account.inject_mode === route.inject_mode &&
+            result.account.scope === route.scope && result.account.domain === route.domain && result.account.account_key === key &&
+            current() && sameUser() && original === Spine.readEditor(target)) {
+          Spine.prepend(target, result.xml);
+          // Let editor mutation observers reconcile before the next paint.
+          await Promise.resolve();
+        }
+      } else if (!account) {
+        capsule.status(offline + "，本轮未挂载");
       }
     } catch (error) {
       capsule.status(error.message);
@@ -162,7 +185,7 @@
       clearTimeout(timeout);
       pending = false;
     }
-    if (!target.isConnected || start !== currentRoute() || target === composing || Spine.firstMessage(provider)) return;
+    if (!current()) return;
     if (!sameUser() || key !== account?.route.account_key) return capsule.status("账号已切换，请重新发送");
     const draft = Spine.readEditor(target);
     if (draft !== original && !Spine.hasOpening(draft)) return;

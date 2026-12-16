@@ -84,6 +84,81 @@ async function checkTheme(page, editor) {
   }
 }
 
+async function checkFastSend(page, until, shadow, state) {
+  const editor = page.locator("[contenteditable]");
+  const start = async draft => {
+    await page.goto("https://chatgpt.com/?profiles");
+    await until(async () => (await shadow(page))?.includes("等待账号"), "initial profile");
+    await editor.fill(draft);
+  };
+  const profile = name => page.locator("nav").evaluate((nav, name) => {
+    const button = document.createElement("button");
+    button.dataset.testid = "profile-button";
+    button.textContent = name;
+    nav.replaceChildren(button);
+  }, name);
+  const submitted = async () => {
+    await page.waitForFunction(() => sent.length === 1,null,{timeout:1600});
+    return page.evaluate(() => sent);
+  };
+  await start("Early click");
+  await page.click("button[type=submit]");
+  assert.deepEqual(await page.evaluate(() => sent), []);
+  await profile("Later Studio");
+  assert.match((await submitted())[0], /^<spine_context [\s\S]*<\/spine_context>\n\nEarly click$/);
+
+  // Hold the real extension's account lookup until two trusted Enter events
+  // have reached the composer. Only one submission may resume.
+  await start("Early key");
+  const worker = page.context().serviceWorkers()[0];
+  const gate = await worker.evaluateHandle(() => {
+    const fetch = self.fetch;
+    let release;
+    self.fetch = async (url, opts) => {
+      if (url.endsWith("/accounts") && JSON.parse(opts.body).label === "Delayed Studio") {
+        await new Promise(resolve => { release = resolve; });
+      }
+      return fetch(url, opts);
+    };
+    return {get pending() { return !!release; }, finish() { self.fetch = fetch; release?.(); }};
+  });
+  try {
+    await profile("Delayed Studio");
+    await until(() => gate.evaluate(g => g.pending), "in-flight account lookup");
+    await editor.press("Enter");
+    await editor.press("Enter");
+    assert.deepEqual(await page.evaluate(() => [keys, sent]), [[],[]]);
+  } finally {
+    await gate.evaluate(g => g.finish());
+    await gate.dispose();
+  }
+  assert.match((await submitted())[0], /^<spine_context [\s\S]*<\/spine_context>\n\nEarly key$/);
+
+  await start("Old draft");
+  await page.click("button[type=submit]");
+  await editor.fill("Changed draft");
+  await profile("Later Studio");
+  await until(async () => (await shadow(page))?.includes("general"), "edited while waiting");
+  assert.deepEqual(await page.evaluate(() => sent), []);
+  assert.equal(await editor.innerText(), "Changed draft");
+
+  await start("Previous page");
+  await page.click("button[type=submit]");
+  await page.evaluate(() => history.pushState({}, "", "/?temporary-chat=true"));
+  await profile("Later Studio");
+  await until(async () => (await shadow(page))?.includes("general"), "new page route");
+  assert.deepEqual(await page.evaluate(() => sent), []);
+  assert.equal(await editor.innerText(), "Previous page");
+
+  await start("No profile");
+  await page.click("button[type=submit]");
+  assert.deepEqual(await submitted(), ["No profile"]);
+  await profile("Late Arrival");
+  await until(async () => (await state()).accounts.some(a => a.label === "Late Arrival"), "late route");
+  assert.deepEqual(await page.evaluate(() => sent), ["No profile"]);
+  console.log("Fast click, delayed route, repeated Enter, edited draft, navigation and timeout OK");
+}
+
 async function checkProfiles(page, state, until, shadow, checkFold, rows) {
   const waitForLabel = label => until(async () => (await shadow(page))?.includes(label), label);
   for (const claude of [false, true]) {
@@ -188,6 +263,7 @@ async function checkProfiles(page, state, until, shadow, checkFold, rows) {
   await page.goto("https://chatgpt.com/?profiles");
   await waitForLabel("等待账号");
   await shadow(page,"chip");
+  assert.match((await shadow(page,"$state")).summary, /账号.*侧栏.*别名/);
   await shadow(page,"账号别名");
   await page.keyboard.insertText("Studio Alias");
   await shadow(page,"切换");
@@ -224,6 +300,7 @@ module.exports = async function currentSites({ctx, archive, state, until, shadow
       '<!doctype html><meta charset="utf-8"><button data-test-id="bard-mode-menu-button">Reason</button><main></main>' :
       composer(host === "claude.ai", route.request().url().endsWith("?profiles"))});
   });
+  await checkFastSend(page,until,shadow,state);
   await checkProfiles(page,state,until,shadow,checkFold,rows);
   for (const url of ["https://claude.ai/new?incognito=true", "https://chatgpt.com/?temporary-chat=true"]) {
     const claude = url.includes("claude.ai");
@@ -290,6 +367,7 @@ module.exports = async function currentSites({ctx, archive, state, until, shadow
           if (split) {
             main.querySelector("code").className = "whitespace-pre-wrap";
             const second = first.cloneNode();
+            second.style.whiteSpace = "normal";
             const cut = prefix.indexOf("\n\n");
             first.textContent = prefix.slice(0, cut);
             second.textContent = prefix.slice(cut + 2);

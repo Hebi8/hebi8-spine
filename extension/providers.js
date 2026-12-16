@@ -6,7 +6,7 @@
       editor: 'rich-textarea [contenteditable="true"], .ql-editor[contenteditable="true"], textarea[aria-label*="prompt" i]',
       send: 'button.send-button, .send-button-container button, button[data-test-id="send-button"]',
       stop: '.stop-button, button[data-test-id="stop-button"], model-response .response-loading',
-      profile: 'a[href*="accounts.google.com/SignOutOptions"], [aria-label*="Google Account" i], [aria-label*="Google 账号"], [aria-label*="Google 帐号"], [aria-label*="Google アカウント"]',
+      profile: 'a[href*="accounts.google.com/SignOutOptions"], [aria-label*="Google Account" i], [aria-label*="Google 账号"], [aria-label*="Google 帐号"], [aria-label*="Google 帳戶"], [aria-label*="Google アカウント"]',
       user: 'user-query',
       assistant: 'model-response',
       userBody: '.query-text',
@@ -75,8 +75,8 @@
   function profileName(line) {
     const name = line.normalize("NFKC").replace(/[\p{Co}\p{Cc}\p{Cf}\p{So}\uFE0E\uFE0F]/gu, "")
       .trim().replace(plan, "").trim();
-    if (name.length > 64 || !/[\p{L}\p{N}]/u.test(name) || loading.test(name) ||
-        /^(open |profile|account|settings|menu|用户菜单|打开|设置|プロフィールメニュー|[A-Z]{1,2}$)/i.test(name)) return "";
+    if (name.length > 64 || !/[\p{L}\p{N}]/u.test(name) || loading.test(name) || /^[A-Z]{1,2}$/.test(name) ||
+        /^(open |profile|account|settings|menu|用户菜单|打开|设置|プロフィールメニュー)/i.test(name)) return "";
     return name;
   }
 
@@ -179,6 +179,7 @@
     // ChatGPT may attach an accepted ID to an existing bubble's ancestor.
     // Keep a single observer on the bubble across that transition.
     const bubble = site === sites.chatgpt ? node.querySelector("[data-user-message-bubble]") || node : node;
+    const splitOpening = site === sites.claude && /<spine_context\b/i.test(node.textContent);
     return Spine.bubble(bubble, parts, part => {
       if (site === sites.gemini) {
         // A hidden heading repeats the start of the prompt before the
@@ -189,7 +190,7 @@
       if (part.tagName === "PRE") return blockText(part);
       // Read the light DOM even when inline code splits the text and the
       // host's current CSS collapses literal newlines during hydration.
-      if (/^\s*<spine_context\b/i.test(part.textContent)) {
+      if ((splitOpening && part.tagName === "P") || /^\s*<spine_context\b/i.test(part.textContent)) {
         return part.childElementCount ? blockText(part) : part.textContent;
       }
       return text(part);

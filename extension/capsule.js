@@ -266,7 +266,12 @@ Spine.capsule = function capsule(actions) {
       preview.textContent = count.textContent = "";
       details.open = false;
       details.hidden = !route || route.inject_mode === "off";
-      overview.textContent = !route ? "请在扩展弹窗中检查配对与连接。" : details.hidden ? "此账号已关闭注入。" : "读取透镜…";
+      if (!route) {
+        overview.textContent = offline === "等待账号" ?
+          "请等待账号加载，也可展开侧栏或在上方设置账号别名。" : "请在扩展弹窗中检查配对与连接。";
+      } else {
+        overview.textContent = details.hidden ? "此账号已关闭注入。" : "读取透镜…";
+      }
     }
   }
   function lens(result) {
