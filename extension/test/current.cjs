@@ -84,7 +84,7 @@ async function checkTheme(page, editor) {
   }
 }
 
-async function checkProfiles(page, state, until, shadow) {
+async function checkProfiles(page, state, until, shadow, checkFold, rows) {
   const waitForLabel = label => until(async () => (await shadow(page))?.includes(label), label);
   for (const claude of [false, true]) {
     const before = (await state()).accounts.length;
@@ -118,6 +118,69 @@ async function checkProfiles(page, state, until, shadow) {
     assert.ok(accounts.some(a => a.label === name));
     assert.ok(!accounts.some(a => a.account_key.endsWith(":default")));
     assert.equal((await shadow(page,"$state")).skip,true);
+    if (!claude) {
+      // Exercise an optimistic prompt and a replacement with an accepted ID.
+      const editor = page.locator("[contenteditable]");
+      await editor.evaluate(el => {
+        el.removeAttribute("data-composer-input");
+        el.setAttribute("data-composer-markdown", "");
+        const p = document.createElement("p");
+        p.textContent = "First prompt";
+        el.append(p);
+        el.focus();
+      });
+      await editor.press("Enter");
+      await page.waitForFunction(() => sent.length === 1);
+      const full = await page.evaluate(() => sent[0]);
+      assert.match(full,/^<spine_context [\s\S]*<\/spine_context>\n\nFirst prompt$/);
+      const xml = full.split("\n\nFirst prompt")[0];
+      const draw = async accepted => {
+        const firstPaint = await page.evaluate(accepted => {
+          const main = document.querySelector("main");
+          const bubble = document.createElement("div");
+          bubble.dataset.userMessageBubble = "true";
+          bubble.style.overflow = "hidden";
+          const body = document.createElement("div");
+          body.className = "text-size-chat whitespace-pre-wrap";
+          body.style.whiteSpace = accepted ? "pre-wrap" : "normal";
+          const code = document.createElement("code");
+          const cut = sent[0].indexOf("Local test opening");
+          code.textContent = sent[0].slice(cut,cut+5);
+          body.append(sent[0].slice(0,cut),code,sent[0].slice(cut+5));
+          bubble.append(body);
+          const turn = document.createElement("div");
+          if (accepted) {
+            turn.dataset.acceptedPromptId = "accepted";
+            turn.dataset.chatgptSearchUnitKey = "sample:0:user";
+          } else {
+            history.pushState({},"","/c/hydrated");
+          }
+          turn.append(bubble);
+          main.replaceChildren(turn);
+          return new Promise(resolve => requestAnimationFrame(() =>
+            resolve({raw:code.getClientRects().length, height:body.getBoundingClientRect().height})));
+        }, accepted);
+        assert.equal(firstPaint.raw,0,"raw inline XML visible on first paint");
+        assert.ok(firstPaint.height>30 && firstPaint.height<100,"pill and prompt should both be visible");
+        await checkFold(xml,"First prompt");
+      };
+      await draw(false);
+      await wait(2000);
+      assert.equal(rows("hydrated").length,0,"provisional turn archived before acceptance");
+      // The accepted wrapper can also reuse the existing bubble. Updating
+      // its children must not restore a second, stale projection.
+      await page.locator("main > div").evaluate(turn => {
+        turn.dataset.acceptedPromptId = "accepted";
+        turn.dataset.chatgptSearchUnitKey = "sample:0:user";
+      });
+      await wait(250);
+      await page.locator("main .whitespace-pre-wrap").evaluate(el => el.append(document.createElement("span")));
+      await checkFold(xml,"First prompt");
+      await draw(true);
+      await until(() => rows("hydrated").length === 1,"accepted prompt archive");
+      assert.deepEqual(rows("hydrated").map(m=>[m.text,m.turn_key]),[[full,"user:accepted"]]);
+      console.log("ChatGPT profile, optimistic prompt, inline code and accepted replacement OK");
+    }
   }
 
   // Even when a provider never supplies an identity, a manual alias can be
@@ -146,7 +209,10 @@ module.exports = async function currentSites({ctx, archive, state, until, shadow
       assert.equal(button.attributes.includes("hidden"), false);
       assert.ok(pre.attributes.includes("hidden") && slot.attributes.includes("hidden"));
       assert.equal(pre.children[0].nodeValue, expected);
-      assert.equal(body.children[0].nodeValue, question);
+      if (question) assert.equal(body.children[0].nodeValue, question);
+      else assert.ok(body.attributes.includes("hidden"));
+      const {model:{border}} = await client.send("DOM.getBoxModel", {nodeId:button.nodeId});
+      assert.ok(border[2]-border[0]>100 && border[5]-border[1]>20,"visible pill");
     } finally {
       await client.detach();
     }
@@ -158,7 +224,7 @@ module.exports = async function currentSites({ctx, archive, state, until, shadow
       '<!doctype html><meta charset="utf-8"><button data-test-id="bard-mode-menu-button">Reason</button><main></main>' :
       composer(host === "claude.ai", route.request().url().endsWith("?profiles"))});
   });
-  await checkProfiles(page,state,until,shadow);
+  await checkProfiles(page,state,until,shadow,checkFold,rows);
   for (const url of ["https://claude.ai/new?incognito=true", "https://chatgpt.com/?temporary-chat=true"]) {
     const claude = url.includes("claude.ai");
     await page.goto(url);
@@ -239,6 +305,37 @@ module.exports = async function currentSites({ctx, archive, state, until, shadow
           assert.ok(await page.locator("main " + selector).isVisible(), selector);
         }
       }
+      const chunks = ['<spine_context profile="craft">\nContext', "Two", "Three", "Four", "Five", "Six", "End\n</spine_context>","Question"];
+      const grid = await page.evaluate(lines => {
+        history.pushState({}, "", "/chat/grid");
+        const message = document.createElement("div");
+        message.dataset.testid = "user-message";
+        message.style.cssText = "display:grid;row-gap:8px";
+        for (const value of lines) {
+          const p = document.createElement("p");
+          p.className = "whitespace-pre-wrap";
+          p.style.margin = "0";
+          value.split("\n").forEach((line,i) => {
+            if (i) p.append(document.createElement("br"));
+            p.append(line);
+          });
+          message.append(p);
+        }
+        document.querySelector("main").replaceChildren(message);
+        return new Promise(resolve => requestAnimationFrame(() => {
+          const parts = Array.from(message.children);
+          resolve({gap:parts.at(-1).getBoundingClientRect().top-parts[0].getBoundingClientRect().bottom,
+            middle:parts.slice(1,-1).map(p=>getComputedStyle(p).display)});
+        }));
+      },chunks);
+      assert.equal(grid.gap,8,"only a single native grid gap should remain");
+      assert.deepEqual(grid.middle, Array(6).fill("none"));
+      await checkFold(chunks.slice(0,-1).join("\n\n"),"");
+      await until(() => rows("grid").length===1,"grid archive");
+      assert.equal(rows("grid")[0].text,chunks.join("\n\n"));
+      await page.locator("main p").first().evaluate(p=>p.textContent="edited");
+      await page.waitForFunction(()=>Array.from(document.querySelectorAll("main p")).every(p=>p.getBoundingClientRect().height>0));
+      console.log("Claude grid gap, raw transcript and host restoration OK");
       console.log("CSS Color 4 themes, Claude code, attachments and split openings OK");
     } else {
       await page.locator("main").evaluate(el => {
@@ -315,12 +412,15 @@ module.exports = async function currentSites({ctx, archive, state, until, shadow
     holder.style.cssText = "content-visibility:auto;contain-intrinsic-size:100px";
     holder.innerHTML = `<user-query><div class="query-content">
       <span class="user-query-bubble-with-background" style="display:block" data-turn-id="visible">
-        <div class="query-text"></div>
+        <div class="query-text collapsed" style="max-height:96px;overflow:hidden"><h5 class="cdk-visually-hidden screen-reader-user-query-label"></h5></div>
       </span><button>编辑提示</button></div></user-query>`;
+    holder.querySelector("h5").textContent = "你说 " + xml.slice(0,36);
     for (const line of (xml + "\n\n提问").split("\n")) {
       const p = document.createElement("p");
       p.className = "query-text-line";
-      p.append(line || document.createElement("br"));
+      const span = document.createElement("span");
+      span.textContent = line;
+      p.append(line ? span : document.createElement("br"));
       holder.querySelector(".query-text").append(p);
     }
     const spacer = document.createElement("div");
@@ -331,13 +431,26 @@ module.exports = async function currentSites({ctx, archive, state, until, shadow
   }, xml);
   await page.waitForFunction(() => {
     const [shown, skipped] = document.querySelectorAll(".query-text");
-    return shown.innerText.includes("提问") && skipped.innerText === "";
+    return shown.textContent.includes("提问") && skipped.innerText === "";
   });
   await until(() => rows("paragraphs").length === 2, "Gemini paragraph archive");
   assert.deepEqual(rows("paragraphs").map(m => [m.turn_key,m.text]), [
     ["user:visible",xml + "\n\n提问"], ["user:skipped",xml + "\n\n提问"],
   ]);
   await checkFold(xml, "提问");
+  const query = page.locator(".query-text").first();
+  const client = await ctx.newCDPSession(page);
+  try {
+    const [button] = await bubbleNodes(client);
+    const {model:{border}} = await client.send("DOM.getBoxModel",{nodeId:button.nodeId});
+    await page.mouse.click(border[0]+10,border[1]+10);
+    assert.ok((await query.boundingBox()).height > 96,"expanded opening is clipped by Gemini");
+    assert.equal(rows("paragraphs")[0].text,xml+"\n\n提问");
+    await page.mouse.click(border[0]+10,border[1]+10);
+    assert.ok((await query.boundingBox()).height < 96);
+  } finally {
+    await client.detach();
+  }
   for (const bubble of await page.locator(".user-query-bubble-with-background").all()) {
     await bubble.scrollIntoViewIfNeeded();
     assert.ok(await bubble.isVisible());

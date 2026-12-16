@@ -222,7 +222,7 @@ function bubbleDOM(t) {
     }
   }
   global.document = {createElement: tag => new Element(tag)};
-  global.CSSStyleSheet = class { replaceSync() {} };
+  global.CSSStyleSheet = class { replaceSync(css) { this.css = css; } };
   global.MutationObserver = class {
     observe(node) { this.node = node; }
     disconnect() {}
@@ -291,6 +291,47 @@ test("Gemini skipped layout keeps block and break boundaries without hidden cont
   assert.equal(body.root.children[2].textContent, "问题\n第二行");
 });
 
+test("Gemini prompt lines exclude the screen reader heading and retain empty lines", t => {
+  const Element = bubbleDOM(t);
+  const node = new Element("user-query");
+  node.userSelector = "user-query";
+  const body = new Element("div");
+  const xml = "<spine_context>\nFirst\n\nSecond\n</spine_context>";
+  const raw = xml + "\n\nQuestion";
+  const lines = raw.split("\n").map(textContent => ({textContent}));
+  body.querySelectorAll = selector => selector === ".query-text-line" ? lines : [];
+  node.querySelectorAll = selector => selector === ".query-text" ? [body] : [];
+  node.textContent = body.innerText = "你说 " + xml.slice(0,20) + raw;
+  const root = {querySelectorAll:() => [node]};
+  assert.equal(Spine.turns("gemini",root)[0].text,raw);
+  Spine.foldOpenings("gemini",root);
+  assert.equal(body.root.children[1].textContent,xml);
+  assert.equal(body.root.children[2].textContent,"Question");
+  assert.equal(Spine.turns("gemini",root)[0].text,raw);
+});
+
+test("ChatGPT inline code preserves literal newlines before the accepted prompt mounts", t => {
+  const Element = bubbleDOM(t);
+  const node = new Element("div");
+  node.userSelector = "data-user-message-bubble";
+  const text = textContent => ({nodeType:3,textContent});
+  const code = new Element("code");
+  code.append(text("sample"));
+  node.append(text("<spine_context>\n"),code,text("\n</spine_context>\n\nQuestion"));
+  const raw = "<spine_context>\nsample\n</spine_context>\n\nQuestion";
+  node.textContent = raw;
+  node.innerText = raw.replace(/\s+/g," ");
+  const root = {querySelectorAll:selector => node.matches(selector) ? [node] : []};
+  Spine.foldOpenings("chatgpt",root);
+  const [toggle, pre, body] = node.root.children;
+  assert.equal(toggle.hidden,false);
+  assert.equal(pre.textContent,raw.split("\n\n")[0]);
+  assert.equal(body.textContent,"Question");
+  assert.deepEqual(Spine.turns("chatgpt",root),[]);
+  node.userSelector = "data-accepted-prompt-id";
+  assert.equal(Spine.turns("chatgpt",root)[0].text,raw);
+});
+
 test("Claude folds only the split opening and archives the following code once", t => {
   const Element = bubbleDOM(t);
   const node = new Element("div");
@@ -308,9 +349,16 @@ test("Claude folds only the split opening and archives the following code once",
   assert.equal(parts[0].root.children[1].textContent, "<spine_context>\n前段\n\n后段\n</spine_context>");
   assert.equal(parts[0].root.children[2].textContent, "问题");
   assert.equal(parts[1].root.children[3].hidden, true);
+  const peerStyle = parts[1].root.adoptedStyleSheets[1];
+  assert.match(peerStyle.css,/:host .*display:none/);
   assert.equal(parts[2].root, undefined);
   assert.equal(parts[3].root, undefined);
   assert.equal(Spine.turns("claude", root)[0].text, parts.map(p => p.textContent).join("\n\n"));
+  node.changed = true;
+  parts[0].innerText = parts[0].textContent = "edited";
+  Spine.turns("claude",root);
+  assert.equal(peerStyle.css,"");
+  assert.equal(parts[1].root.children[3].hidden,false);
 });
 
 test("flush tab finds the outer painted shell and respects viewport and depth limits", t => {

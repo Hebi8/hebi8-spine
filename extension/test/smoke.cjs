@@ -507,6 +507,21 @@ async function smoke(dir) {
     assert.deepEqual(await chat.evaluate(() => sent),["no injection"]);
     assert.deepEqual(errors,[]);
 
+    const instructions = cli("open","--tier","static","--scope","workspace:general","--mark-synced");
+    assert.ok(instructions.includes("Local test opening") && instructions.includes("h8s_open"));
+    cli("record","rule","--slot-key","rl:later","--category","redline","--domain","work","--statement","New guard");
+    await chat.goto("https://gemini.google.com/u/2/app?delta");
+    await until(async () => (await shadow(chat))?.includes("general"), "delta route");
+    await chat.fill("[contenteditable]","第一轮原文");
+    await chat.click("#submit");
+    await chat.waitForFunction(() => sent.length === 1);
+    const delta = await chat.evaluate(() => sent[0]);
+    assert.ok(delta.includes("rules_delta") && delta.includes("New guard"));
+    assert.doesNotMatch(delta,/Local test opening|Always verify|h8c:\/\/|cli:\/\//);
+    await checkBubble(chat,"gemini",delta);
+    assert.deepEqual(await chat.evaluate(() => violations), []);
+    console.log("Live static export, automatic delta, pending rule and raw bubble OK");
+
     await chat.goto("https://claude.ai/new");
     await until(async () => (await shadow(chat))?.includes("general"), "offline fixture");
     service.kill();

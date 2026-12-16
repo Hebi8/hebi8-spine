@@ -230,6 +230,7 @@
   }
 
   const observer = new MutationObserver(records => {
+    Spine.foldChanges(provider, records);
     if (schedule || records.every(r => r.target.id === "h8s-capsule")) return;
     schedule = setTimeout(() => { schedule = null; scan(); }, 120);
   });
@@ -238,6 +239,7 @@
     attributeFilter: [
       "class", "style", "data-theme", "aria-label", "aria-busy", "data-is-streaming", "data-user-id", "data-account-id", "data-message-id", "data-turn-id",
       "data-talvt-turn-state", "data-response-body", "data-dil-message-id", "data-accepted-prompt-id", "data-chatgpt-search-unit-key",
+      "data-user-message-bubble",
     ],
   });
   window.addEventListener("compositionstart", event => {

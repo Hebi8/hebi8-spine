@@ -65,9 +65,6 @@
   }
 
   function text(node) {
-    // Gemini encodes individual lines as paragraphs. Use the same breaks
-    // in both layouts instead of innerText's extra paragraph spacing.
-    if (node.firstElementChild?.classList.contains("query-text-line")) return blockText(node).trim();
     return node.innerText?.trim() || (node.childElementCount ? blockText(node) : node.textContent || "").trim();
   }
   const firstVisible = (root, selector) => [...root.querySelectorAll(selector)].find(visible);
@@ -179,19 +176,51 @@
     parts = parts.filter(part => !parts.some(p => p !== part && p.contains(part)));
     if (!parts.length) parts = [node];
     if (!user) return parts.map(text).filter(Boolean).join("\n\n");
-    return Spine.bubble(node, parts, part => {
+    // ChatGPT may attach an accepted ID to an existing bubble's ancestor.
+    // Keep a single observer on the bubble across that transition.
+    const bubble = site === sites.chatgpt ? node.querySelector("[data-user-message-bubble]") || node : node;
+    return Spine.bubble(bubble, parts, part => {
+      if (site === sites.gemini) {
+        // A hidden heading repeats the start of the prompt before the
+        // actual lines. Empty paragraphs contain a single <br>.
+        const lines = part.querySelectorAll(".query-text-line");
+        if (lines.length) return Array.from(lines, line => line.textContent).join("\n");
+      }
       if (part.tagName === "PRE") return blockText(part);
-      // A single text node can contain literal newlines collapsed by host CSS.
-      if (part.childElementCount === 0 && /^\s*<spine_context\b/i.test(part.textContent)) return part.textContent;
+      // Read the light DOM even when inline code splits the text and the
+      // host's current CSS collapses literal newlines during hydration.
+      if (/^\s*<spine_context\b/i.test(part.textContent)) {
+        return part.childElementCount ? blockText(part) : part.textContent;
+      }
       return text(part);
     }, render);
   }
 
+  // An optimistic bubble can be shown before it has a turn ID. Project it
+  // immediately, but let turns() wait for the canonical message wrapper.
+  const bubbleSelector = site => site === sites.chatgpt ? site.user + ", [data-user-message-bubble]" : site.user;
+
   function foldOpenings(provider, root = document) {
     const site = sites[provider];
-    for (const node of root.querySelectorAll(site.user)) {
-      if (!node.parentElement?.closest(site.user) && /<spine_context\b/i.test(node.textContent)) {
+    const selector = bubbleSelector(site);
+    for (const node of root.querySelectorAll(selector)) {
+      if (!node.parentElement?.closest(selector) && /<spine_context\b/i.test(node.textContent)) {
         messageText(site, node, true, true);
+      }
+    }
+  }
+
+  // Fold a new or re-rendered user bubble before paint. Account routing and
+  // archive collection can wait for the debounced scan.
+  function foldChanges(provider, records) {
+    const selector = bubbleSelector(sites[provider]);
+    for (const record of records) {
+      if (record.type === "attributes" && record.attributeName !== "data-user-message-bubble") continue;
+      const el = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+      if (el?.closest(selector) || [...record.addedNodes].some(n =>
+          n.nodeType === 1 && /<spine_context\b/i.test(n.textContent))) {
+        foldOpenings(provider);
+        return;
       }
     }
   }
@@ -269,11 +298,11 @@
   }
 
   Object.assign(Spine, {
-    accountSignal, identity, conversation, firstTurn, turns, foldOpenings, model, completionOpen, readEditor, hasOpening, prepend,
+    accountSignal, identity, conversation, firstTurn, turns, foldOpenings, foldChanges, model, completionOpen, readEditor, hasOpening, prepend,
     editor: provider => firstVisible(document, sites[provider].editor),
     sendSelector: provider => sites[provider].send + ", " + commonSend,
     streaming: provider => !!firstVisible(document, sites[provider].stop + ", " + commonStop),
-    firstMessage: provider => document.querySelector(sites[provider].user + ", " + sites[provider].assistant),
+    firstMessage: provider => document.querySelector(bubbleSelector(sites[provider]) + ", " + sites[provider].assistant),
     sendButton: provider => firstVisible(document, Spine.sendSelector(provider)),
   });
 })();
