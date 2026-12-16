@@ -14,9 +14,15 @@ import (
 var readOnly = map[string]bool{"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false}
 
 var tools = []map[string]any{
-	{"name": "h8s_open", "description": "Read the current opening context for a scope from the authorized snapshot.",
+	{"name": "h8s_open", "description": bootstrap + " Read the current opening for a scope from the authorized snapshot.",
 		"annotations": readOnly,
-		"inputSchema": json.RawMessage(`{"type":"object","properties":{"scope":{"type":"string"},"domain":{"type":"string","enum":["all","work","life"]},"mode":{"type":"string","enum":["interactive","worker"]}}}`)},
+		"inputSchema": json.RawMessage(`{"type":"object","properties":{
+			"scope":{"type":"string"},
+			"domain":{"type":"string","enum":["all","work","life"]},
+			"mode":{"type":"string","enum":["interactive","worker"]},
+			"tier":{"type":"string","enum":["full","static","delta"],"description":"Defaults to delta after static instructions have been marked synced, otherwise full."},
+			"include_static":{"type":"boolean","description":"Set true to force the full opening, overriding tier."}
+		}}`)},
 	{"name": "h8s_recall", "description": "Search snapshot rules, open works, marks and notes in the authorized domains.",
 		"annotations": readOnly,
 		"inputSchema": json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"scope":{"type":"string"},"domain":{"type":"string","enum":["all","work","life"]},"include_retracted":{"type":"boolean"},"include_superseded":{"type":"boolean"}}}`)},
@@ -26,6 +32,8 @@ type arguments struct {
 	Scope             string `json:"scope"`
 	Domain            string `json:"domain"`
 	Mode              string `json:"mode"`
+	Tier              string `json:"tier"`
+	IncludeStatic     bool   `json:"include_static"`
 	Query             string `json:"query"`
 	IncludeRetracted  bool   `json:"include_retracted"`
 	IncludeSuperseded bool   `json:"include_superseded"`
@@ -68,6 +76,12 @@ func (s *server) call(ctx context.Context, bound, name string, args arguments) (
 	if args.Mode != "" && args.Mode != "interactive" && args.Mode != "worker" {
 		return nil, errors.New("invalid opening mode")
 	}
+	if !opening.ValidTier(args.Tier) {
+		return nil, errors.New("invalid opening tier")
+	}
+	if args.IncludeStatic {
+		args.Tier = opening.TierFull
+	}
 	cfg := *s.cfg
 	if domain != "" {
 		cfg.ScopeVisibility = map[string][]string{scope: {domain}}
@@ -87,5 +101,7 @@ func (s *server) call(ctx context.Context, bound, name string, args arguments) (
 		st.CoreFiles = nil
 		st.Marks = nil
 	}
-	return opening.Render(&cfg, st, opening.Options{Mode: args.Mode, Scope: scope, Domain: domain, NodeName: "snapshot", Now: now}), nil
+	opts := opening.Options{Mode: args.Mode, Tier: args.Tier, Scope: scope, Domain: domain, NodeName: "snapshot", Now: now}
+	opts.ResolveTier(s.snapshotPath, st)
+	return opening.Render(&cfg, st, opts), nil
 }

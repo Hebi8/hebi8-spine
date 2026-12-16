@@ -15,6 +15,7 @@ import (
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/store"
+	"github.com/Hebi8/hebi8-spine/pkg/opening"
 )
 
 func snapshot(t *testing.T, rev int) []byte {
@@ -236,5 +237,80 @@ func TestAtomicSnapshotReplacement(t *testing.T) {
 		if !strings.Contains(res, "snapshot unavailable") || strings.Contains(res, f.opts.DB) || strings.Contains(res, "work-memo") {
 			t.Fatal(res)
 		}
+	}
+}
+
+func TestRemoteOpeningTiers(t *testing.T) {
+	f := setup(t)
+	f.publish(t, snapshot(t, 67))
+	client := f.registerClient(t, "none")
+	all := bearer(f.authorize(t, client, "all").Access)
+	work := bearer(f.authorize(t, client, "work").Access)
+	call := func(headers map[string]string, args string) string {
+		t.Helper()
+		w := f.request(t, "POST", "/mcp", toolBody("h8s_open", args), headers, 200)
+		var res struct {
+			Result struct {
+				Data    opening.Rendered `json:"structuredContent"`
+				IsError bool
+				Content []struct{ Text string }
+			}
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &res); err != nil || res.Result.IsError || res.Result.Data.XML == "" {
+			t.Fatal(args, w.Body.String())
+		}
+		var text opening.Rendered
+		if err := json.Unmarshal([]byte(res.Result.Content[0].Text), &text); err != nil || text.XML != res.Result.Data.XML || strings.Contains(w.Body.String(), "static_synced_rev") {
+			t.Fatal("mismatched channels or private marker exposed", args)
+		}
+		return text.XML
+	}
+	for _, args := range []string{`{}`, `{"tier":"full"}`, `{"include_static":false}`} {
+		if got := call(all, args); !strings.Contains(got, "Untagged root") || !strings.Contains(got, "h8c://") {
+			t.Fatal(got)
+		}
+	}
+	if got := call(all, `{"tier":"delta"}`); !strings.Contains(got, "rules_delta") || !strings.Contains(got, "life-memo-67") || strings.Contains(got, "h8c://") {
+		t.Fatal(got)
+	}
+	if got := call(work, `{"tier":"static"}`); !strings.Contains(got, "work-memo-67") || !strings.Contains(got, "h8s_open") || strings.Contains(got, "Untagged") || strings.Contains(got, "life-memo") || strings.Contains(got, "snapshot rev=") || strings.Contains(got, "://") {
+		t.Fatal(got)
+	}
+	if got := f.request(t, "POST", "/mcp", toolBody("h8s_open", `{"tier":"invalid"}`), all, 200).Body.String(); !strings.Contains(got, `"isError":true`) || !strings.Contains(got, "invalid opening tier") {
+		t.Fatal(got)
+	}
+
+	// Simulate publishing the sidecar separately, without a restart or
+	// permitting the remote service to read an outbox or update the marker.
+	st, err := f.reader.LoadOpeningState(t.Context(), time.Now().UnixMilli(), "workspace:general")
+	if err != nil {
+		t.Fatal(err)
+	}
+	static := opening.Render(f.cfg, st, opening.Options{Tier: "static"})
+	if err := static.StaticSync.Save(f.opts.DB); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range []string{`{}`, `{"tier":"delta"}`, `{"include_static":false}`} {
+		got := call(all, args)
+		if strings.Contains(got, "Untagged root") || strings.Contains(got, "rules_delta") || strings.Contains(got, "h8c://") || !strings.Contains(got, "wk:life") {
+			t.Fatal(got)
+		}
+	}
+	for _, args := range []string{`{"tier":"full"}`, `{"tier":"delta","include_static":true}`, `{"include_static":true}`} {
+		if got := call(all, args); !strings.Contains(got, "Untagged root") || !strings.Contains(got, "h8c://") {
+			t.Fatal(got)
+		}
+		if got := call(work, args); strings.Contains(got, "Untagged") || strings.Contains(got, "life-memo") {
+			t.Fatal(got)
+		}
+	}
+	if got := call(work, `{"scope":"workspace:notes","tier":"delta"}`); !strings.Contains(got, "wk:work") || strings.Contains(got, "Untagged") || strings.Contains(got, "life-memo") || strings.Contains(got, "h8c://") {
+		t.Fatal(got)
+	}
+	if err := os.Remove(f.opts.DB + ".static.json"); err != nil {
+		t.Fatal(err)
+	}
+	if got := call(all, `{}`); !strings.Contains(got, "Untagged root") {
+		t.Fatal(got)
 	}
 }

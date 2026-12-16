@@ -98,6 +98,8 @@ h8s serve-mcp --listen 127.0.0.1:17881 --db ./snapshot.db \
 
 Connect a Streamable HTTP client to `https://spine.example/mcp`. Confirm the client and callback on the consent page, choose the visible domain, and enter the generated `oauth-state/admin.key` there. Keep this key private. The client receives separate, rotating credentials. Only `h8s_open` and `h8s_recall` are available. Single-domain grants omit untagged core files and marks.
 
+Both the server instructions and the `h8s_open` description request one silent opening on the first turn unless the user message already supplies `<spine_context>`. Cached metadata contains no snapshot text. For hosts with global instructions, publish the matching marker beside the remote database as `<db-path>.static.json`. Without it the default is `full`. With it the default is `delta`. Pass `tier` to choose a projection or `include_static: true` to force the full authorized opening.
+
 Publish each new snapshot by renaming a complete file into place on the same filesystem. The next request picks it up. The reader never runs sync, reads local CLI credentials or overlays an outbox. [Remote MCP details](docs/design/03-opening-and-interfaces.md#remote-mcp) cover grants, session lifetime and health checks.
 
 ## Pause, Resume or Uninstall

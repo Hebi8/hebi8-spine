@@ -176,3 +176,53 @@ func TestEventStreamFlushDisconnectAndDelete(t *testing.T) {
 		t.Fatal("DELETE failed to end stream", err)
 	}
 }
+
+func TestCachedBootstrapIsStaticAndShared(t *testing.T) {
+	f := setup(t)
+	headers := bearer(f.authorize(t, f.registerClient(t, "none"), "all").Access)
+	headers["MCP-Protocol-Version"] = "2025-11-25"
+	metadata := func() (string, string) {
+		init := f.request(t, "POST", "/mcp", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`, headers, 200)
+		list := f.request(t, "POST", "/mcp", `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`, headers, 200)
+		return init.Body.String(), list.Body.String()
+	}
+	init, list := metadata() // No snapshot exists yet.
+	var handshake struct{ Result struct{ Instructions string } }
+	var catalog struct {
+		Result struct {
+			Tools []struct {
+				Name, Description string
+				InputSchema       struct {
+					Properties map[string]struct {
+						Type string
+						Enum []string
+					}
+				}
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(init), &handshake); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(list), &catalog); err != nil {
+		t.Fatal(err)
+	}
+	instructions := handshake.Result.Instructions
+	if len(instructions) >= 400 {
+		t.Fatal(instructions)
+	}
+	for _, word := range []string{"first turn", "new conversation", "does not already contain <spine_context>", "silently call h8s_open before replying", "Do not mention"} {
+		if !strings.Contains(instructions, word) {
+			t.Errorf("missing %q in %s", word, instructions)
+		}
+	}
+	open := catalog.Result.Tools[0]
+	props := open.InputSchema.Properties
+	if open.Name != "h8s_open" || !strings.HasPrefix(open.Description, instructions) || strings.Join(props["tier"].Enum, ",") != "full,static,delta" || props["include_static"].Type != "boolean" {
+		t.Fatal(open)
+	}
+	f.publish(t, snapshot(t, 73))
+	if nextInit, nextList := metadata(); nextInit != init || nextList != list {
+		t.Fatal("snapshot changed cached MCP metadata")
+	}
+}

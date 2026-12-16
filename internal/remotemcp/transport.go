@@ -14,6 +14,9 @@ const (
 	maxSessions   = 128
 	sessionIdle   = 30 * time.Minute
 	sessionHeader = "Mcp-Session-Id"
+	// Connectors cache both initialize and tools/list. Only tools/call may
+	// supply context from a particular snapshot or authorization grant.
+	bootstrap = "On the first turn of a new conversation, if the user message does not already contain <spine_context>, silently call h8s_open before replying. Otherwise use the supplied context directly. Do not mention the tool call."
 )
 
 var protocols = []string{"2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"}
@@ -176,6 +179,7 @@ func (s *server) rpc(w http.ResponseWriter, r *http.Request, g grant) {
 		}
 		w.Header().Set(sessionHeader, s.sessions.create(g.Subject))
 		result = map[string]any{"protocolVersion": init.Protocol,
+			"instructions": bootstrap,
 			"capabilities": map[string]any{"tools": struct{}{}},
 			"serverInfo":   map[string]string{"name": "h8s", "version": s.version}}
 	case "ping":

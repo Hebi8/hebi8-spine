@@ -27,6 +27,7 @@ type Options struct {
 
 type server struct {
 	issuer, version string
+	snapshotPath    string
 	cfg             *config.Config
 	reader          *spine.Reader
 	auth            *authorization
@@ -88,7 +89,7 @@ func newServer(opts Options) (*server, error) {
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	s := &server{
 		issuer: issuer, version: buildinfo.IntegrationVersion(opts.Version), cfg: cfg,
-		reader: spine.NewSnapshotReader(path, cfg), auth: auth,
+		snapshotPath: path, reader: spine.NewSnapshotReader(path, cfg), auth: auth,
 		mux: http.NewServeMux(), sessions: sessions{items: make(map[string]*session)},
 	}
 	s.mux.HandleFunc("GET /healthz", s.health)
