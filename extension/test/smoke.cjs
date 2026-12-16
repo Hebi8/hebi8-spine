@@ -310,7 +310,11 @@ async function smoke(dir) {
     await ui.fill("#token",token);
     await ui.click("#pair button");
     await ui.waitForSelector("#xml:not(:empty)");
-    assert.equal(await ui.locator("main h2").count(),3);
+    assert.equal(await ui.locator("main h2").count(),4);
+    await ui.getByRole("button", {name:"复制引导提示"}).click();
+    assert.equal(await ui.evaluate(() => window.copied), await ui.textContent("#bootstrapPrompt"));
+    assert.equal(await ui.textContent("#toast"),"已复制引导提示");
+    assert.equal(await ui.locator('#bootstrap a[target="_blank"][rel="noopener noreferrer"]').count(),5);
     await ui.click("#copyPair");
     const copied = await ui.evaluate(() => window.copied);
     await popup.evaluate(value => {

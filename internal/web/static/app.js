@@ -243,6 +243,8 @@ $("#copyPair").onclick = () => navigator.clipboard.writeText(JSON.stringify({end
   .then(() => notice("地址和令牌已复制，可粘贴到扩展配对框")).catch(report);
 $("#copyXML").onclick = () => navigator.clipboard.writeText($("#xml").textContent)
   .then(() => notice("已复制开局原文")).catch(report);
+$("#copyBootstrap").onclick = () => navigator.clipboard.writeText($("#bootstrapPrompt").textContent)
+  .then(() => notice("已复制引导提示")).catch(report);
 for (const el of [$("#scope"), $("#domain"), $("#mode")]) {
   el.oninput = () => {
     if (el.id !== "mode") {

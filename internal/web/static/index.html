@@ -88,6 +88,19 @@
         <small id="queue"></small>
       </section>
     </div>
+    <section id="bootstrap">
+      <div class="section-title">
+        <h2><i>04</i>跨端全局指令引导</h2>
+        <span class="caption">Global instructions</span>
+        <button id="copyBootstrap" class="quiet">复制引导提示</button>
+      </div>
+      <pre class="paper" id="bootstrapPrompt">每段新对话首轮回复前，若用户消息中未包含 &lt;spine_context&gt;，必须先静默调用一次 h8s_open 读取我的当前上下文与红线（无需在回复中提及该调用）；若用户消息已包含 &lt;spine_context&gt;，则直接消费，不重复调用。</pre>
+      <nav aria-label="平台设置">
+        <span>ChatGPT　<a href="https://chatgpt.com/#settings/Personalization" target="_blank" rel="noopener noreferrer">个性化 / 自定义指令</a></span>
+        <span>Claude　<a href="https://claude.ai/settings/general" target="_blank" rel="noopener noreferrer">个人偏好</a> · <a href="https://claude.ai/settings/connectors" target="_blank" rel="noopener noreferrer" aria-label="Claude 连接器">连接器</a></span>
+        <span>Gemini　<a href="https://gemini.google.com/saved-info" target="_blank" rel="noopener noreferrer">已保存的信息</a> · <a href="https://gemini.google.com/customize/connectors" target="_blank" rel="noopener noreferrer" aria-label="Gemini 连接器">连接器</a></span>
+      </nav>
+    </section>
   </main>
   <output id="toast" role="status" hidden></output>
 </body>
