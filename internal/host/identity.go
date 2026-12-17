@@ -16,6 +16,7 @@ type Signals struct {
 	SessionID  string
 	InstanceID string
 	NativeKey  string
+	Ambiguous  bool
 }
 
 func FirstEnv(names []string, getenv func(string) string) string {
@@ -41,6 +42,7 @@ func Identify(cfg *config.Config, getenv func(string) string, launcher string) S
 		if v := strings.TrimSpace(getenv(e.env)); v != "" {
 			if s.NativeKey != "" || guard.ValidateSessionKey(e.prefix+v) != nil {
 				s.NativeKey = ""
+				s.Ambiguous = true
 				break
 			}
 			s.NativeKey = e.prefix + v

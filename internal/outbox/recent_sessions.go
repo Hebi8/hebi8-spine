@@ -18,6 +18,7 @@ const recentSessionsMaxEntries = 64
 // It is never synced or exported to snapshot.db, allowing h8s mcp to resolve local cwd/session
 // hints even after outbox.jsonl has been pruned on edge nodes.
 type RecentSession struct {
+	Resume           bool   `json:"-"` // only an explicit SessionStart resume may reactivate a replaced key
 	NodeID           string `json:"node_id"`
 	NodeName         string `json:"node_name,omitempty"`
 	SessionKey       string `json:"session_key"`
@@ -99,6 +100,19 @@ func UpsertRecentSession(lockPath, filePath string, entry RecentSession) error {
 		entries = nil
 	}
 
+	// A resume is a new piece of evidence, unlike a delayed repeat of
+	// an older Hook. It must still belong to the same launcher and logical
+	// session, and cannot predate the generation it replaces.
+	resume := entry.Resume && entry.PersonaMode == "interactive" && entry.HostSessionID != "" && entry.InstanceID != ""
+	if resume {
+		for _, old := range entries {
+			if old.NodeID == entry.NodeID && old.InstanceID == entry.InstanceID && old.HostSessionID == entry.HostSessionID && old.PersonaMode == "interactive" && old.ReplacedBy == "" && entry.UpdatedAt <= old.UpdatedAt {
+				resume = false
+				break
+			}
+		}
+	}
+	advance := false
 	found := false
 	for i := range entries {
 		if entries[i].NodeID == entry.NodeID && entries[i].SessionKey == entry.SessionKey {
@@ -117,25 +131,31 @@ func UpsertRecentSession(lockPath, filePath string, entry RecentSession) error {
 					}
 				}
 				if entry.InstanceID == entries[i].InstanceID && entry.HostSessionID == entries[i].HostSessionID {
-					entry.ReplacedBy = entries[i].ReplacedBy
+					if resume && entries[i].ReplacedBy != "" {
+						advance = true
+					} else {
+						entry.ReplacedBy = entries[i].ReplacedBy
+					}
 				}
 				entries[i] = entry
 			}
 			break
 		}
 	}
-	if !found {
+	if !found || advance {
 		// Only a new main Hook for the same logical host session and launcher
 		// advances a generation. Re-entry and workers cannot promote themselves.
 		if entry.HostSessionID != "" && entry.PersonaMode != "worker" {
 			for i, old := range entries {
-				if old.NodeID == entry.NodeID && old.HostSessionID == entry.HostSessionID && old.InstanceID == entry.InstanceID && old.PersonaMode == "interactive" {
+				if old.SessionKey != entry.SessionKey && old.NodeID == entry.NodeID && old.HostSessionID == entry.HostSessionID && old.InstanceID == entry.InstanceID && old.PersonaMode == "interactive" {
 					// A connection may skip several rotations between tool calls.
 					// Keep every observed predecessor linked to the current generation.
 					entries[i].ReplacedBy = entry.SessionKey
 				}
 			}
 		}
+	}
+	if !found {
 		entries = append(entries, entry)
 	}
 

@@ -26,6 +26,7 @@ const (
 
 // StdinEnvelope models the common JSON payload delivered by claude, codex, and antigravity hooks.
 type StdinEnvelope struct {
+	Source               string   `json:"source"`
 	HookEventName        string   `json:"hook_event_name"`
 	SessionID            string   `json:"session_id"`
 	AgentID              string   `json:"agent_id"`
@@ -233,6 +234,7 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 				HostSessionID:    hostSessionID,
 				AmbientNativeKey: ambientNativeKey,
 				NativeConfirmed:  signals.NativeKey == sessionKey,
+				Resume:           !isSubagent && eventName == "SessionStart" && env.Source == "resume",
 				InstanceID:       signals.InstanceID,
 				Cwd:              cwd,
 				Scope:            scopeInfo.Scope,

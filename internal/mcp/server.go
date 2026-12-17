@@ -81,18 +81,19 @@ type rpcError struct {
 
 // Server serves JSON-RPC 2.0 MCP over stdio, auto-supporting both Content-Length and JSONL framing.
 type Server struct {
-	paths    config.Paths
-	cfg      *config.Config
-	reader   *spine.Reader
-	opts     Options
-	node     config.NodeIdentity
-	getenv   func(string) string
-	nowFn    func() time.Time
-	mu       sync.Mutex
-	pinned   string
-	cwdScope string
-	ceiling  []string
-	off      bool
+	paths        config.Paths
+	cfg          *config.Config
+	reader       *spine.Reader
+	opts         Options
+	node         config.NodeIdentity
+	getenv       func(string) string
+	nowFn        func() time.Time
+	mu           sync.Mutex
+	pinned       string
+	pinnedHostID string
+	cwdScope     string
+	ceiling      []string
+	off          bool
 }
 
 // NewServer captures the launch configuration. Tool calls resolve Hook state lazily.
@@ -308,7 +309,7 @@ func (s *Server) callTool(ctx context.Context, name string, args, reqID json.Raw
 		}
 		nowMs := s.nowFn().UnixMilli()
 		c, err := s.resolveCaller(nowMs)
-		if err == nil && len(c.VisibleDomains) == 0 {
+		if err == nil && !c.canRead {
 			err = errUnbound
 		}
 		if err != nil {

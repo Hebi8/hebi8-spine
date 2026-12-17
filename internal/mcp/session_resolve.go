@@ -20,7 +20,8 @@ var errUnbound = errors.New("caller is not bound to a session")
 
 type caller struct {
 	outbox.Caller
-	key string
+	key     string
+	canRead bool
 }
 
 // localBindings never opens the compiler's database. The outbox survives an
@@ -101,10 +102,25 @@ func (s *Server) selectBinding(entries map[string]outbox.RecentSession, sig host
 		}
 		return b, nil
 	}
+	// A host may pass its logical session ID to the Hook only. The
+	// launcher is still an exact join, but only when it has a single
+	// live binding and the other signals do not contradict that binding.
 	var main, worker []outbox.RecentSession
+	var partial outbox.RecentSession
+	var instanceCount int
 	var inherited bool
 	for _, b := range entries {
-		if b.InstanceID != sig.InstanceID || b.HostSessionID != sig.SessionID || b.ReplacedBy != "" {
+		if b.InstanceID != sig.InstanceID || b.ReplacedBy != "" {
+			continue
+		}
+		instanceCount++
+		if b.HostSessionID != sig.SessionID {
+			if sig.InstanceID != "" && (sig.SessionID == "" || b.HostSessionID == "") {
+				if b.PersonaMode == "off" {
+					return b, nil
+				}
+				partial = b
+			}
 			continue
 		}
 		if b.AmbientNativeKey != "" && b.AmbientNativeKey == sig.NativeKey {
@@ -118,6 +134,14 @@ func (s *Server) selectBinding(entries map[string]outbox.RecentSession, sig host
 		case "worker":
 			worker = append(worker, b)
 		}
+	}
+	if partial.SessionKey != "" && (sig.SessionID == "" || len(main)+len(worker) == 0) {
+		if instanceCount != 1 || sig.NativeKey != "" && sig.NativeKey != partial.SessionKey ||
+			envKey != "" && envKey != partial.SessionKey || sig.Ambiguous ||
+			(mode == "worker") != (partial.PersonaMode == "worker") {
+			return outbox.RecentSession{}, nil
+		}
+		return partial, nil
 	}
 	native := entries[sig.NativeKey]
 	sameInstance := native.InstanceID == sig.InstanceID && native.HostSessionID == sig.SessionID
@@ -207,7 +231,9 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 	}
 	if s.pinned != "" && b.SessionKey != s.pinned {
 		// Losing the previous generation is not proof of rotation.
-		if b.SessionKey == "" || entries[s.pinned].ReplacedBy != b.SessionKey || sig.SessionID == "" {
+		prev := entries[s.pinned]
+		if b.SessionKey == "" || prev.ReplacedBy != b.SessionKey || prev.HostSessionID == "" ||
+			prev.HostSessionID != b.HostSessionID || prev.InstanceID != b.InstanceID {
 			return c, errUnbound
 		}
 	}
@@ -217,6 +243,9 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 	c.Domain = domain
 	c.PersonaMode = mode
 	if b.SessionKey != "" {
+		if s.pinnedHostID != "" && s.pinnedHostID != b.HostSessionID {
+			return c, errUnbound
+		}
 		if b.Scope == "" || !s.cfg.IsDomainVisible(b.Scope, b.Domain) {
 			return c, errUnbound
 		}
@@ -226,6 +255,7 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 		c.Domain = b.Domain
 		c.PersonaMode = b.PersonaMode
 		s.pinned = c.key
+		s.pinnedHostID = b.HostSessionID
 	} else if s.opts.SessionKey != "" && scope != "" && s.pinned == "" && entries[s.opts.SessionKey].SessionKey == "" {
 		// Explicit startup flags are an operator-provided binding, unlike tool input.
 		c.key = strings.TrimSpace(s.opts.SessionKey)
@@ -245,9 +275,7 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 	}
 	// Only operator flags may grant reads before the Hook. Ambient restrictions
 	// can narrow a grant, never supply an otherwise missing one.
-	if c.key == "mcp:default" && scope == "" && domain == "" {
-		return c, nil
-	}
+	c.canRead = c.key != "mcp:default" || scope != "" || domain != ""
 	visible := s.cfg.VisibleDomains(c.Scope)
 	launchScope := strings.TrimSpace(s.getenv("H8S_SCOPE"))
 	launchDomain := strings.TrimSpace(s.getenv("H8S_DOMAIN"))
