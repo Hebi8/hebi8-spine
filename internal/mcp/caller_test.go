@@ -109,6 +109,16 @@ func TestCallerFollowsOnlyItsHook(t *testing.T) {
 			t.Fatalf("bad inference fields: %s", op.Payload)
 		}
 	}
+	// An operator may supply an explicit destination independently of
+	// the source Hook, but cannot expand the Hook's visibility.
+	manualTarget := mcp.NewServer(paths, cfg, r, mcp.Options{Scope: "repo:example/tools", Domain: "work", DisableSpawnSync: true, Getenv: env("launch-nonce"), NowFn: func() time.Time { return now }})
+	got := invokeMCPTool(t, manualTarget, "h8s_record", map[string]any{"action": "note", "title": "flags", "decision": "operator target"})
+	if got.IsError || !strings.Contains(got.Text, `"scope":"repo:example/tools"`) || !strings.Contains(got.Text, "codex:alpha@t") {
+		t.Fatalf("lost explicit launch target: %s", got.Text)
+	}
+	if got := invokeMCPTool(t, manualTarget, "h8s_recall", map[string]any{"domain": "design"}); !got.IsError {
+		t.Fatal("launch cap was bypassed")
+	}
 	if _, err := record.Execute(t.Context(), paths, cfg, r, record.Request{Action: "note", Origin: "cli", NodeName: "desk", Scope: "workspace:general", Domain: "life", Title: "private", Decision: "private"}); err != nil {
 		t.Fatal(err)
 	}

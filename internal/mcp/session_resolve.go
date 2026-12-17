@@ -221,6 +221,7 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 			return c, errUnbound
 		}
 		c.key = b.SessionKey
+		c.HookBound = true
 		c.Scope = b.Scope
 		c.Domain = b.Domain
 		c.PersonaMode = b.PersonaMode
@@ -281,6 +282,9 @@ func (c caller) prepareRecord(s *Server, req *record.Request, argKey string) err
 		}
 	}
 	req.Scope = strings.TrimSpace(req.Scope)
+	if req.Scope == "" {
+		req.Scope = strings.TrimSpace(s.opts.Scope)
+	}
 	req.Domain = strings.TrimSpace(req.Domain)
 	req.ScopeInferred = req.Scope == ""
 	req.DomainInferred = req.Domain == "" && strings.TrimSpace(s.opts.Domain) == ""

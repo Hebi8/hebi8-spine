@@ -226,7 +226,11 @@ func (v *recordVerifier) verify(ctx context.Context, tx *sql.Tx, it outbox.Inbox
 	if (cand.Spawned || b.PersonaMode == "worker") && !handoff {
 		return op, "source_not_allowed", nil
 	}
-	if b.Scope == "" && op.BoundCaller() {
+	// The session_bindings table has one row per native key. A later
+	// re-entry can change its route while an earlier, already bound write
+	// is waiting for the archive. Keep the Hook at call time for that same
+	// proven source. Unbound and legacy writes use the verified destination.
+	if op.BoundCaller() && (op.Caller.HookBound || b.Scope == "") {
 		b.Scope, b.Domain = op.Caller.Scope, op.Caller.Domain
 	}
 	if b.Scope == "" && op.Caller != nil {

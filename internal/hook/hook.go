@@ -70,7 +70,7 @@ type Outcome struct {
 // Run executes the deterministic hot-path session hook (0 network, 0 LLM):
 // 1. Parse stdin JSON and derive workspace CWD, session_key, scope, domain, persona_mode
 // 2. Lock-free check of deterministic bind op_id in outbox.jsonl and snapshot.db(processed_ops)
-// 3. On first bind only, append session_bind under outbox.lock with fsync=false
+// 3. On first bind or changed attribution, append session_bind under outbox.lock with fsync=false
 // 4. If persona_mode == "off", write 0 bytes to stdout and return cleanly
 // 5. Render opening via pkg/opening and write exact host-specific JSON envelope to stdout
 // 6. Trigger detached Setsid background sync when effective transport != "none"
@@ -165,6 +165,25 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 		exists, derr := reader.HasOpIDLockFree(ctx, bindOpID)
 		if derr != nil {
 			return out, derr
+		}
+		// The stable ID proves that the key was seen, not that this Hook's
+		// destination is still the one held by the compiler. Re-entering
+		// unchanged stays lock-free. A changed or evicted binding needs a
+		// distinct operation, including when a domain later switches back.
+		if exists && personaMode != "off" && paths.CacheDir != "" {
+			recent, _ := outbox.ReadRecentSessions(paths.RecentSessionsFile())
+			same := false
+			for _, b := range recent {
+				if b.NodeID == node.NodeID && b.SessionKey == sessionKey {
+					same = b.Scope == scopeInfo.Scope && b.Domain == domain && b.PersonaMode == personaMode
+					break
+				}
+			}
+			if !same {
+				bindOpID = outbox.NewOpID("bind")
+				out.BindOpID = bindOpID
+				exists = false
+			}
 		}
 		if !exists {
 			payload, err := outbox.MarshalPayload(outbox.SessionBindPayload{

@@ -1,10 +1,12 @@
 package compile_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -13,6 +15,8 @@ import (
 
 	"github.com/Hebi8/hebi8-spine/internal/compile"
 	"github.com/Hebi8/hebi8-spine/internal/config"
+	"github.com/Hebi8/hebi8-spine/internal/hook"
+	"github.com/Hebi8/hebi8-spine/internal/mcp"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/record"
 	"github.com/Hebi8/hebi8-spine/internal/source"
@@ -300,5 +304,92 @@ func TestRecordDeadlineAndSourceRestrictions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestSameNativeKeyKeepsTheHookAtCallTime(t *testing.T) {
+	ctx := t.Context()
+	paths, cfg := setupTestEnv(t)
+	cfg.NodeID, cfg.NodeName = exampleNode, "desk"
+	cfg.Sync.Transport = config.SyncTransportLocal
+	r := spine.NewReader(paths, cfg)
+	defer r.Close()
+	now := time.UnixMilli(exampleTime)
+	const launcher = "process:same"
+	const key = "codex:reentry"
+	env := func(name string) string {
+		if name == "HEBI8XC_DIR" {
+			return filepath.Join(paths.DataDir, "no-source")
+		}
+		return ""
+	}
+	srv := mcp.NewServer(paths, cfg, r, mcp.Options{LauncherID: launcher, NowFn: func() time.Time { return now }, Getenv: env, DisableSpawnSync: true})
+	fs := newFakeSource()
+	var ms []source.RawMessage
+	want := map[string]string{}
+	for i, domain := range []string{"life", "work", "life", "work"} {
+		if i == 3 {
+			if err := os.Remove(paths.RecentSessionsFile()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for attempt := range 2 {
+			now = now.Add(time.Second)
+			h, err := hook.Run(ctx, paths, cfg, r, hook.Options{
+				Host: hook.HostCodex, LauncherID: launcher, Stdin: strings.NewReader(`{"session_id":"reentry"}`),
+				ScopeFlag: "workspace:general", DisableSpawnSync: true, Now: now,
+				Getenv: func(k string) string {
+					if k == "H8S_DOMAIN" {
+						return domain
+					}
+					return env(k)
+				},
+			})
+			if err != nil || h.BindWritten != (attempt == 0) {
+				t.Fatalf("hook %d/%d: %+v %v", i, attempt, h, err)
+			}
+		}
+		name := fmt.Sprintf("entry-%d", i)
+		want[name] = domain
+		a := map[string]any{"action": "note", "title": name, "decision": exampleQuote, "human_quote": exampleQuote}
+		req := jsonText(t, map[string]any{"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": map[string]any{"name": "h8s_record", "arguments": a}})
+		var reply bytes.Buffer
+		if err := srv.Serve(ctx, strings.NewReader(req+"\n"), &reply); err != nil {
+			t.Fatal(err)
+		}
+		var resp struct {
+			Result struct {
+				Content []struct{ Text string }
+				IsError bool
+			}
+		}
+		var receipt record.Result
+		if json.Unmarshal(reply.Bytes(), &resp) != nil || resp.Result.IsError || len(resp.Result.Content) != 1 || json.Unmarshal([]byte(resp.Result.Content[0].Text), &receipt) != nil || receipt.Domain != domain {
+			t.Fatalf("wrong default: %s", reply.String())
+		}
+		id := int64(2*i + 1)
+		ms = append(ms,
+			source.RawMessage{ID: id, Seq: id - 1, Role: "user", Time: now.UnixMilli() - 1, Text: exampleQuote, Anchor: source.FormatH8CAnchor("desk", exampleNode, key, id)},
+			source.RawMessage{ID: id + 1, Seq: id, Role: "assistant", Time: now.UnixMilli(), Anchor: source.FormatH8CAnchor("desk", exampleNode, key, id+1),
+				Calls: []source.ToolCall{{Tool: "h8s_record", Input: jsonText(t, a), Output: reply.String()}}},
+		)
+		// Each local sync prunes the latest binding while the archive is delayed.
+		if got, err := syncer.RunWithOptions(ctx, paths, cfg, syncer.RunOptions{NowMs: now.UnixMilli()}); err != nil || got.Applied != 1 || got.Deferred != i+1 {
+			t.Fatal(got, err)
+		}
+	}
+	fs.messages[exampleNode+"/"+key] = ms
+	got, err := compile.Run(ctx, paths, cfg, compile.Options{Reader: fs, NowMs: now.UnixMilli() + 1000, Stage0Only: true})
+	if err != nil || got.Stage0Backbound != 4 {
+		t.Fatal(got, err)
+	}
+	notes, err := r.Recall(ctx, spine.RecallRequest{Domain: "all"})
+	if err != nil || len(notes.Notes) != len(want) {
+		t.Fatal(err, notes)
+	}
+	for _, note := range notes.Notes {
+		if note.Domain != want[note.Title] {
+			t.Fatalf("%s changed from %s to %s", note.Title, want[note.Title], note.Domain)
+		}
 	}
 }

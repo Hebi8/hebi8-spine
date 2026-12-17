@@ -71,7 +71,7 @@
 
 ## 二、场域归一化（`scope`）、确定性域路由（`domain`）与 `SessionStart` 会话绑定
 
-`h8s hook <claude|codex|antigravity>` 在会话启动瞬间从宿主 Hook **stdin JSON** 一次性算出权威 `{node_id, node_name, session_key, host, host_session_id, scope, domain, parent_ref, persona_mode}`，生成确定性绑定操作 ID `op_id = "bind_" + hex(sha256(node_id + "\x00" + session_key + "\x00" + persona_mode))[:24]`，**先在已打开的 `outbox.jsonl` 与 `snapshot.db`（`processed_ops` 表）中无锁判重**：若该 `op_id` 已存在（如上下文压缩后的重入），直接 **0 拿锁、0 写盘**返回开场；仅首次绑定时拿 `outbox.lock` 幂等追加一条 `session_bind` 记录到本地 `outbox.jsonl`（仅写内核页缓存免硬件 `fsync`）：
+`h8s hook <claude|codex|antigravity>` 在会话启动瞬间从宿主 Hook **stdin JSON** 一次性算出权威 `{node_id, node_name, session_key, host, host_session_id, scope, domain, parent_ref, persona_mode}`，生成确定性绑定操作 ID `op_id = "bind_" + hex(sha256(node_id + "\x00" + session_key + "\x00" + persona_mode))[:24]`，**先在已打开的 `outbox.jsonl` 与 `snapshot.db`（`processed_ops` 表）中无锁判重**：若该 `op_id` 已存在且本机记录的场域、域、模式一致（如上下文压缩后的重入），不再写队列。归属变更或本机记录被淘汰后，非关闭模式使用新的操作 ID 通知单写者。首次绑定或需要刷新时拿 `outbox.lock` 追加一条 `session_bind` 记录到本地 `outbox.jsonl`（仅写内核页缓存免硬件 `fsync`）：
 
 1. **宿主 stdin JSON 权威采集与三端标准 stdout 注入信封（严禁盲用插件子进程 `os.Getwd()`）**：
    - `h8s hook <claude|codex|antigravity>` 统一从宿主传入的 **stdin JSON** 提取原生会话 ID 与真实工作区根目录，并按上游 `h8c` 真实契约规范化为 `<agent>:<native_id>` 作为 `session_key`：
@@ -278,7 +278,7 @@
 | `h8s web [--listen 127.0.0.1:PORT] [--token-file PATH] [--print-token]` | 仅 IPv4 回环，渲染零外联、零 LLM | [本地工作台与扩展接口](../../extension/README.md)按平台和账号选透镜、同步网页原片。心核编辑和提案批复经本机 outbox 等待单写者处理。`--print-token` 只打印配对令牌并退出 |
 | `h8s init [--type companion\|craft\|custom] [--preset <slug>] [--list-presets] [--root TEXT] [--root-file PATH]` | 零副作用列举或参数式初始化 | `--list-presets` 打印内置去个人化中性示例起点（`explorer` / `sparring` / `craftsman`）并零副作用退出；否则初始化 XDG 目录、`config.json`、空 `spine.db`（14 张表、7 宪法触发器）及初始 10 表 `snapshot.db`。`--preset` 与 `--root`/`--root-file` 互斥，未显式传 `--type` 时自动采用该 preset 推荐 `profile`；仅在显式提供非空 `root`/`preset` 时写入不可变 `root.md` 行与 `meta['root_sha256']`，均未传时默认不插入 `root.md` 行以保留日后一次性写入权 |
 | `h8s open [--scope S] [--domain D] [--mode M] [--tier full\|static\|delta] [--mark-synced] [--format xml\|json]` | `< 20ms`，**0 网络** | 从本地 `snapshot.db (mode=ro&immutable=1)` + `outbox.jsonl` 确定性拼装开场 |
-| `h8s hook <claude\|codex\|antigravity> [--subagent]` | `< 25ms`，**0 网络** | 从 **stdin JSON** 解析原生会话 ID 与工作区，算出 `{node_id, node_name, session_key, host, host_session_id, scope, domain, parent_ref, persona_mode}`；先对 `outbox.jsonl` 与 `snapshot.db(processed_ops)` 无锁判重（已绑定则 0 拿锁 0 写盘），首次绑定时拿 `outbox.lock` 免硬件 `fsync` 追加 `session_bind`（`persona_mode=off` 写完绑定后静默退出不输出开场）；同时无 `fsync` 原子刷新纯本机瞬态缓存 `$H8S_CACHE_DIR/recent_sessions.json`（保留最近 64 条并显式覆盖 `persona_mode=off`，不同步不导出），供 `h8s mcp` 在 `outbox` 清理后继续解析工作区与会话提示；当有效同步传输非 `"none"` 时，首次绑定立即（常规则距上次同步 `> 5m` 且不在 `2m` 退避期时）以 Go 原生 **`syscall.SysProcAttr{Setsid: true}`** 后台派生 `h8s sync --quiet` |
+| `h8s hook <claude\|codex\|antigravity> [--subagent]` | `< 25ms`，**0 网络** | 从 **stdin JSON** 解析原生会话 ID 与工作区，算出 `{node_id, node_name, session_key, host, host_session_id, scope, domain, parent_ref, persona_mode}`；先对 `outbox.jsonl` 与 `snapshot.db(processed_ops)` 无锁判重（相同绑定重入不再追加），首次绑定或归属刷新时拿 `outbox.lock` 免硬件 `fsync` 追加 `session_bind`（`persona_mode=off` 写完绑定后静默退出不输出开场）；同时无 `fsync` 原子刷新纯本机瞬态缓存 `$H8S_CACHE_DIR/recent_sessions.json`（保留最近 64 条并显式覆盖 `persona_mode=off`，不同步不导出），供 `h8s mcp` 在 `outbox` 清理后继续解析工作区与会话提示；当有效同步传输非 `"none"` 时，首次绑定立即（常规则距上次同步 `> 5m` 且不在 `2m` 退避期时）以 Go 原生 **`syscall.SysProcAttr{Setsid: true}`** 后台派生 `h8s sync --quiet` |
 | `h8s recall [query] [--scope S] [--domain <slug>\|all] [--include-superseded] [--include-retracted] [--json]` | `< 15ms`，**0 网络** | 纯只读检索：按当前 `scope` 的 `scope_visibility` 默认过滤可见 `domains`（如 `repo:*` 默认 `work`）；经可见域 `slot_rules(lexicon)` 展开简称，过滤 `retracted=0 & redacted=0` 及已被有效 `decided` 新卡取代的旧卡，有关键词执行参数化多词大小写不敏感 `LIKE / instr` 子串过滤 |
 | `h8s record <rule\|note\|handoff\|retract\|proposal> ...` | `< 10ms`，本地落盘 | CLI 侧 5 动作显式记录入口（与 MCP `h8s_record` 同内核），自动附带 `cli://<node>@t<unix_ms>` 人类权威锚点，经 Go 配额/凭据/反腐化/红线预算校验后先拿 `outbox.lock` 再追加 `outbox.jsonl`；当 `sync.transport != "none"` 时后台 `Setsid` 立即触发 `h8s sync --quiet` |
 | `h8s core <export\|edit>` | 交互式本地命令 | 从 `spine.db` 的 `core_files` 导出审阅或打开编辑器微改 `self.md` / `counterpart.md`（拒绝修改 `root.md`），保存时自动校验 Go 字数配额与 `core_files` 反腐化 + Secret Guard 正则并写入 `outbox.jsonl`（Edge）或事务写入 `core_files` + `core_diffs`（Hub/Local） |
@@ -310,7 +310,7 @@
 }
 ```
 - **无锁判重、先拿锁再打开文件与分级 `fsync` 铁律**：
-  1. **先无锁判重**：`h8s hook` 对 `session_bind` 计算确定性 `op_id`，先在无锁读取的 `outbox.jsonl` 与 `snapshot.db` 的 `processed_ops` 表中判重，已存在则 **0 拿锁、0 写盘**直接返回；
+  1. **先无锁判重**：`h8s hook` 对 `session_bind` 计算确定性 `op_id`，先在无锁读取的 `outbox.jsonl` 与 `snapshot.db` 的 `processed_ops` 表中判重，已存在且归属相同则跳过追加。非关闭绑定的归属已变或无本机记录时，以独立操作刷新；
   2. **先拿锁再 `open`（防 `Rename` 孤儿 inode 丢数据）**：任何进程实际写 `outbox.jsonl` 前，**必须先对 `outbox.lock` 获取排他锁 `flock(LOCK_EX)`，拿到锁后再执行 `open("outbox.jsonl", O_APPEND|O_CREATE|O_WRONLY)`**，彻底杜绝写进已被对账清理 `os.Rename` 替换掉的旧 inode；
   3. **分级 `fsync`（防高并发子代理扇出排队）**：`session_bind` 仅写入内核页缓存即关闭解锁（**免硬件 `fsync`**，单次 `< 0.1ms`，20 并发扇出总排队 `< 1ms`）；而显式写入（`record`、`h8s_record`、`core edit`）及后台 `sync` 对账重写临时文件则**必须执行 `fsync`** 后再关闭或 `os.Rename`。
 

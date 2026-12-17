@@ -49,6 +49,7 @@ type Op struct {
 // Caller captures the launch context at enqueue time. Only the stdio
 // adapter supplies it. Older queues have no proof of caller identity.
 type Caller struct {
+	HookBound      bool     `json:"hook_bound,omitempty"`
 	CallIDHash     string   `json:"call_id_hash,omitempty"`
 	Scope          string   `json:"scope,omitempty"`
 	Domain         string   `json:"domain,omitempty"`
