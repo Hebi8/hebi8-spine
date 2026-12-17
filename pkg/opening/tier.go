@@ -1,6 +1,7 @@
 package opening
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"fmt"
 	"maps"
@@ -36,6 +37,34 @@ func domainSet(domains []string) []string {
 	set := slices.Clone(domains)
 	slices.Sort(set)
 	return slices.Compact(set)
+}
+
+func ruleScopeRank(scopeFilter string) int {
+	sf := strings.TrimSpace(scopeFilter)
+	if sf == "" || sf == "*" {
+		return 0
+	}
+	if strings.Contains(sf, "*") {
+		return 1
+	}
+	return 2
+}
+
+// comparePreferenceRules orders active preferences so scope-specific and recently
+// decided behavioral rules survive ahead of older global habits, breaking ties
+// deterministically by slot_key when timestamps are present while preserving
+// caller slice order for zero-timestamp synthetic fixtures.
+func comparePreferenceRules(a, b spine.SlotRule) int {
+	if ra, rb := ruleScopeRank(a.ScopeFilter), ruleScopeRank(b.ScopeFilter); ra != rb {
+		return cmp.Compare(rb, ra)
+	}
+	if a.DecidedAt != b.DecidedAt {
+		return cmp.Compare(b.DecidedAt, a.DecidedAt)
+	}
+	if a.DecidedAt > 0 && a.SlotKey != "" && b.SlotKey != "" {
+		return cmp.Compare(a.SlotKey, b.SlotKey)
+	}
+	return 0
 }
 
 // Portable openings retain short item IDs. Citations can also occur inside
@@ -110,6 +139,7 @@ func visibleRule(sr spine.SlotRule, domains []string, opts Options) bool {
 
 func deltaRules(all []spine.SlotRule, domains []string, opts Options) ([]string, int, int) {
 	var hard, changes, lexicon, preferences []string
+	var prefRules []spine.SlotRule
 	unmatched := maps.Clone(opts.StaticSync.Rules)
 	for _, sr := range all {
 		if !sr.Active || !visibleRule(sr, domains, opts) {
@@ -134,8 +164,12 @@ func deltaRules(all []spine.SlotRule, domains []string, opts Options) ([]string,
 		case sr.Category == "lexicon":
 			lexicon = append(lexicon, line)
 		default:
-			preferences = append(preferences, line)
+			prefRules = append(prefRules, sr)
 		}
+	}
+	slices.SortStableFunc(prefRules, comparePreferenceRules)
+	for _, sr := range prefRules {
+		preferences = append(preferences, "- "+portableRule(sr))
 	}
 
 	// A rejected outbox rule can disappear altogether. Withdraw every
@@ -173,7 +207,7 @@ func renderStatic(cfg *config.Config, st *spine.State, opts Options, domains, co
 	// are never cut. Whole omitted blocks remain eligible for the next delta.
 	left := 1400 - instructionLength(start+heading+"\n\n"+latch+end+"\n")
 	var rules, blocks []string
-	var soft []spine.SlotRule
+	var lexicons, prefs []spine.SlotRule
 	add := func(sr spine.SlotRule) {
 		text := portableRule(sr)
 		num := len(rules) + 1
@@ -190,10 +224,13 @@ func renderStatic(cfg *config.Config, st *spine.State, opts Options, domains, co
 		if !sr.Active || !visibleRule(sr, domains, opts) {
 			continue
 		}
-		if hardRule(sr) {
+		switch {
+		case hardRule(sr):
 			add(sr)
-		} else {
-			soft = append(soft, sr)
+		case sr.Category == "lexicon":
+			lexicons = append(lexicons, sr)
+		default:
+			prefs = append(prefs, sr)
 		}
 	}
 	redlines := len(rules)
@@ -204,12 +241,12 @@ func renderStatic(cfg *config.Config, st *spine.State, opts Options, domains, co
 			left -= cost
 		}
 	}
-	for _, category := range []string{"lexicon", "preference"} {
-		for _, sr := range soft {
-			if sr.Category == category {
-				add(sr)
-			}
-		}
+	for _, sr := range lexicons {
+		add(sr)
+	}
+	slices.SortStableFunc(prefs, comparePreferenceRules)
+	for _, sr := range prefs {
+		add(sr)
 	}
 	if len(rules) > 0 {
 		blocks = append(blocks, heading+"\n"+strings.Join(rules, "\n"))

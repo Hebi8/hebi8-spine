@@ -17,15 +17,17 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/source"
 	"github.com/Hebi8/hebi8-spine/internal/store"
+	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
 
 const (
-	mcpBackbindTimeoutMs      = 6 * 3600 * 1000      // 6 hours from Hub inbox received_at (doc 02 §IV.3)
-	mcpTurnSkewToleranceMs    = 2 * 60 * 1000        // 2 minutes write-skew tolerance
-	mcpCandidateLookbackMs    = 6 * 3600 * 1000      // 6 hours candidate scan window
-	mcpCandidateHumanMaxAgeMs = 2 * 3600 * 1000      // 2 hours max age of human turn in cross-candidate search
-	mcpBindingLookbackMs      = 7 * 24 * 3600 * 1000 // 7 days session_bindings candidate lookback
-	mcpBindingQueryLimit      = 64
+	mcpBackbindTimeoutMs       = 6 * 3600 * 1000      // 6 hours from Hub inbox received_at (doc 02 §IV.3)
+	mcpTurnSkewToleranceMs     = 2 * 60 * 1000        // 2 minutes write-skew tolerance
+	mcpStalePrimaryRescueLagMs = 2 * 60 * 1000        // 2 minutes stale primary / inbox lag before quoted rescue scan
+	mcpCandidateLookbackMs     = 6 * 3600 * 1000      // 6 hours candidate scan window
+	mcpCandidateHumanMaxAgeMs  = 2 * 3600 * 1000      // 2 hours max age of human turn in cross-candidate search
+	mcpBindingLookbackMs       = 7 * 24 * 3600 * 1000 // 7 days session_bindings candidate lookback
+	mcpBindingQueryLimit       = 64
 )
 
 type stage0Stats struct {
@@ -36,6 +38,14 @@ type stage0Stats struct {
 	Backbound  int
 	Expired    bool
 	StateDirty bool
+}
+
+type sessionLoadResult struct {
+	batch          source.MessageBatch
+	cleaned        []envelope.CleanedMessage
+	extractedScope string
+	skipQuiet      bool
+	err            error
 }
 
 // runStage0 consumes inbox/*.json and local outbox.jsonl in deterministic (CreatedAt, OpID) order,
@@ -127,12 +137,6 @@ func runStage0(
 	var localMCPToPersist []outbox.InboxItem
 
 	// Cache loaded transcripts and candidate scans within a single Stage 0 pass to avoid redundant socket reads.
-	type sessionLoadResult struct {
-		batch     source.MessageBatch
-		cleaned   []envelope.CleanedMessage
-		skipQuiet bool
-		err       error
-	}
 	sessionCache := make(map[string]sessionLoadResult)
 	loadSession := func(nodeID, nodeName, sessionKey, locator string) sessionLoadResult {
 		cacheKey := nodeID + "\x00" + nodeName + "\x00" + sessionKey + "\x00" + locator
@@ -159,9 +163,10 @@ func runStage0(
 				SessionApp: app,
 			})
 			loaded = sessionLoadResult{
-				batch:     batch,
-				cleaned:   envRes.Messages,
-				skipQuiet: envRes.SkipQuiet,
+				batch:          batch,
+				cleaned:        envRes.Messages,
+				extractedScope: strings.TrimSpace(envRes.ExtractedScope),
+				skipQuiet:      envRes.SkipQuiet,
 			}
 		} else {
 			loaded = sessionLoadResult{batch: batch, err: lerr}
@@ -234,22 +239,31 @@ func runStage0(
 				continue
 			}
 
-			var decision backbindDecision
-			var rewrittenOp outbox.Op
+			var (
+				decision      backbindDecision
+				rewrittenOp   outbox.Op
+				primaryLoaded sessionLoadResult
+			)
 			if !isPlaceholder {
-				loaded := loadSession(nodeID, nodeName, sessionKey, "")
-				if loaded.err == nil && loaded.skipQuiet {
+				primaryLoaded = loadSession(nodeID, nodeName, sessionKey, "")
+				if primaryLoaded.err == nil && primaryLoaded.skipQuiet {
 					decision = backbindRejectMissingAuthority
 				} else {
-					decision, rewrittenOp = tryBackbindMCPOpWindow(op, it.ReceivedAt, nowMs, cfg, loaded.batch, loaded.cleaned, loaded.err, 0, sessionKey, false)
+					decision, rewrittenOp = tryBackbindMCPOpWindow(op, it.ReceivedAt, nowMs, cfg, primaryLoaded.batch, primaryLoaded.cleaned, primaryLoaded.err, 0, sessionKey, false)
 				}
 			}
 
-			// Cross-candidate search runs ONLY for placeholders ("mcp:default" / "") OR when a
-			// non-placeholder primary session has definitively failed authority verification
-			// (backbindRejectMissingAuthority). A primary backbindDefer (transcript not synced yet
-			// and within 6h) must keep waiting for its own transcript instead of searching other sessions.
-			if isPlaceholder || decision == backbindRejectMissingAuthority {
+			// Fast rescue check: if a non-placeholder primary session deferred a quoted write because
+			// the primary session is already stale (>2m behind op.CreatedAt, e.g. inherited yesterday daemon ID)
+			// or has waited >=2m in inbox without matching, allow a non-destructive unique quote rescue scan.
+			allowQuotedDeferRescue := false
+			if !isPlaceholder && decision == backbindDefer && opHasExplicitHumanQuote(op) {
+				primaryStale := primaryLoaded.err == nil && maxSessionActivityMs(primaryLoaded) < op.CreatedAt-mcpStalePrimaryRescueLagMs
+				waitedInInbox := nowMs-it.ReceivedAt >= mcpStalePrimaryRescueLagMs
+				allowQuotedDeferRescue = primaryStale || waitedInInbox
+			}
+
+			if isPlaceholder || decision == backbindRejectMissingAuthority || allowQuotedDeferRescue {
 				primaryDecision := decision
 				cands, cerr := collectMCPSessionCandidates(ctx, tx, cfg, getScannedCandidates, nodeID, nodeName, sessionKey, isPlaceholder, op.CreatedAt)
 				if cerr != nil {
@@ -258,8 +272,9 @@ func runStage0(
 
 				minHumanTimeMs := op.CreatedAt - mcpCandidateHumanMaxAgeMs
 				type candMatch struct {
-					sessionKey string
-					rewritten  outbox.Op
+					cand      mcpSessionCandidate
+					loaded    sessionLoadResult
+					rewritten outbox.Op
 				}
 				var matches []candMatch
 				for _, cand := range cands {
@@ -270,8 +285,9 @@ func runStage0(
 					cDec, cRewritten := tryBackbindMCPOpWindow(op, it.ReceivedAt, nowMs, cfg, loaded.batch, loaded.cleaned, loaded.err, minHumanTimeMs, cand.SessionKey, true)
 					if cDec == backbindReady {
 						matches = append(matches, candMatch{
-							sessionKey: cand.SessionKey,
-							rewritten:  cRewritten,
+							cand:      cand,
+							loaded:    loaded,
+							rewritten: cRewritten,
 						})
 						if len(matches) > 1 {
 							break
@@ -281,10 +297,18 @@ func runStage0(
 
 				switch {
 				case len(matches) == 1:
+					reconciledOp, rerr := reconcileCrossCandidateNoteScopeTx(ctx, tx, cfg, matches[0].rewritten, nodeID, nodeName, sessionKey, isPlaceholder, matches[0].cand, matches[0].loaded)
+					if rerr != nil {
+						return st, rerr
+					}
 					decision = backbindReady
-					rewrittenOp = matches[0].rewritten
+					rewrittenOp = reconciledOp
 				case len(matches) > 1:
-					decision = backbindRejectAmbiguousAuthority
+					if primaryDecision == backbindDefer && !isPlaceholder {
+						decision = backbindDefer
+					} else {
+						decision = backbindRejectAmbiguousAuthority
+					}
 				default:
 					if isPlaceholder {
 						if nowMs-it.ReceivedAt > mcpBackbindTimeoutMs {
@@ -413,6 +437,141 @@ func runStage0(
 	return st, nil
 }
 
+func opHasExplicitHumanQuote(op outbox.Op) bool {
+	if strings.TrimSpace(op.HumanQuote) != "" {
+		return true
+	}
+	if op.Kind == outbox.KindNote {
+		var p outbox.NotePayload
+		if json.Unmarshal(op.Payload, &p) == nil && strings.TrimSpace(p.HumanQuote) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func maxSessionActivityMs(loaded sessionLoadResult) int64 {
+	var maxTS int64
+	if loaded.batch.Session != nil && loaded.batch.Session.UpdatedAtMs > maxTS {
+		maxTS = loaded.batch.Session.UpdatedAtMs
+	}
+	for _, cm := range loaded.cleaned {
+		if cm.Raw.Time > maxTS {
+			maxTS = cm.Raw.Time
+		}
+	}
+	return maxTS
+}
+
+func lookupBoundSessionScopeTx(ctx context.Context, tx *sql.Tx, nodeID, nodeName, sessionKey string) (string, error) {
+	if sessionKey == "" || sessionKey == "mcp:default" {
+		return "", nil
+	}
+	var scope string
+	var err error
+	if nodeID != "" {
+		err = tx.QueryRowContext(ctx, `SELECT scope FROM session_bindings WHERE node_id = ? AND session_key = ? ORDER BY bound_at DESC LIMIT 1`, nodeID, sessionKey).Scan(&scope)
+	} else if nodeName != "" {
+		err = tx.QueryRowContext(ctx, `SELECT scope FROM session_bindings WHERE node_name = ? AND session_key = ? ORDER BY bound_at DESC LIMIT 1`, nodeName, sessionKey).Scan(&scope)
+	} else {
+		return "", nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(scope), nil
+}
+
+// reconcileCrossCandidateNoteScopeTx repairs NotePayload.Scope (and Domain when needed) when
+// cross-candidate back-binding switches an op away from a misattributed primary session whose
+// bound scope had poisoned defaultScope recovery, or upgrades an unrecovered placeholder scope.
+func reconcileCrossCandidateNoteScopeTx(
+	ctx context.Context,
+	tx *sql.Tx,
+	cfg *config.Config,
+	op outbox.Op,
+	origNodeID string,
+	origNodeName string,
+	origSessionKey string,
+	isPlaceholder bool,
+	matched mcpSessionCandidate,
+	matchedLoaded sessionLoadResult,
+) (outbox.Op, error) {
+	if op.Kind != outbox.KindNote {
+		return op, nil
+	}
+	if !isPlaceholder && matched.SessionKey == origSessionKey {
+		return op, nil
+	}
+	var p outbox.NotePayload
+	if err := json.Unmarshal(op.Payload, &p); err != nil {
+		return op, nil
+	}
+
+	targetScope, err := lookupBoundSessionScopeTx(ctx, tx, matched.NodeID, matched.NodeName, matched.SessionKey)
+	if err != nil {
+		return op, err
+	}
+	if targetScope == "" {
+		projPath := strings.TrimSpace(matched.ProjectPath)
+		if projPath == "" && matchedLoaded.batch.Session != nil {
+			projPath = strings.TrimSpace(matchedLoaded.batch.Session.ProjectPath)
+		}
+		if projPath != "" {
+			targetScope = spine.ResolveScopeWithEnv(cfg, projPath, "", "", "", func(string) string { return "" }).Scope
+		}
+		if (targetScope == "" || targetScope == "workspace:general") && matchedLoaded.extractedScope != "" {
+			targetScope = matchedLoaded.extractedScope
+		}
+	}
+
+	curScope := strings.TrimSpace(p.Scope)
+	shouldRebind := false
+	switch {
+	case curScope == "" || curScope == "workspace:general":
+		if targetScope != "" && targetScope != curScope {
+			shouldRebind = true
+		}
+	case !isPlaceholder:
+		origScope, oerr := lookupBoundSessionScopeTx(ctx, tx, origNodeID, origNodeName, origSessionKey)
+		if oerr != nil {
+			return op, oerr
+		}
+		if origScope != "" && origScope != "workspace:general" && curScope == origScope {
+			if targetScope == "" {
+				targetScope = "workspace:general"
+			}
+			if targetScope != curScope {
+				shouldRebind = true
+			}
+		}
+	}
+	if !shouldRebind {
+		return op, nil
+	}
+
+	oldScope := curScope
+	p.Scope = targetScope
+	if cfg != nil {
+		oldDefaultDom, oldErr := cfg.ResolveDomain(oldScope, "")
+		if p.Domain == "" || !cfg.IsDomainVisible(p.Scope, p.Domain) || (oldErr == nil && p.Domain == oldDefaultDom) {
+			if dom, derr := cfg.ResolveDomain(p.Scope, ""); derr == nil && dom != "" {
+				p.Domain = dom
+			}
+		}
+	}
+	b, err := outbox.MarshalPayload(p)
+	if err != nil {
+		return op, err
+	}
+	out := op
+	out.Payload = b
+	return out, nil
+}
+
 func isDeferredMCPKind(op outbox.Op) bool {
 	if op.Origin != outbox.OriginMCP {
 		return false
@@ -435,10 +594,11 @@ const (
 )
 
 type mcpSessionCandidate struct {
-	NodeID     string
-	NodeName   string
-	SessionKey string
-	Locator    string
+	NodeID      string
+	NodeName    string
+	SessionKey  string
+	Locator     string
+	ProjectPath string
 }
 
 func collectMCPSessionCandidates(
@@ -465,6 +625,7 @@ func collectMCPSessionCandidates(
 		c.NodeName = strings.TrimSpace(c.NodeName)
 		c.SessionKey = strings.TrimSpace(c.SessionKey)
 		c.Locator = strings.TrimSpace(c.Locator)
+		c.ProjectPath = strings.TrimSpace(c.ProjectPath)
 		if c.SessionKey == "" || c.SessionKey == "mcp:default" {
 			return
 		}
@@ -489,6 +650,9 @@ func collectMCPSessionCandidates(
 			}
 			if cands[idx].Locator == "" {
 				cands[idx].Locator = c.Locator
+			}
+			if cands[idx].ProjectPath == "" {
+				cands[idx].ProjectPath = c.ProjectPath
 			}
 			return
 		}
@@ -603,10 +767,11 @@ LIMIT ?;`, nodeName, mcpBindingQueryLimit)
 			continue
 		}
 		addOrMerge(mcpSessionCandidate{
-			NodeID:     sc.Ref.NodeID,
-			NodeName:   sc.Ref.NodeName,
-			SessionKey: sc.Ref.SessionKey,
-			Locator:    sc.Ref.Locator,
+			NodeID:      sc.Ref.NodeID,
+			NodeName:    sc.Ref.NodeName,
+			SessionKey:  sc.Ref.SessionKey,
+			Locator:     sc.Ref.Locator,
+			ProjectPath: sc.ProjectPath,
 		})
 	}
 

@@ -249,26 +249,50 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		}
 		return true
 	}
+	prefFloor := protectedRules
+	if !delta && !isWorker {
+		prefFloor = min(len(rules.lines), protectedRules+2)
+	}
+	isGeneralScope := opts.Scope == "workspace:general"
 	trim2 := func() bool {
-		// New preferences can wait. Never drop an edit or withdrawal of a
-		// rule already present in the host's global instructions.
+		// New unsynced preferences in delta tier yield first; never drop an edit
+		// or withdrawal of a rule already present in the host's global instructions.
 		if delta && len(rules.lines) > protectedRules {
 			return rules.dropLast()
 		}
-		// Give the two newest scope notes priority over weaker marks and preferences.
-		if n := len(noteBlock.lines); n > 0 && n <= 2 {
-			if len(marks.lines) > 1 {
-				return marks.dropLast()
-			}
-			if len(rules.lines) > protectedRules {
-				return rules.dropLast()
-			}
+		// In workspace:general, catch-all notes (already summarized in trunk) yield
+		// before marks, top behavioral preferences, and active open_works.
+		if isGeneralScope && noteBlock.dropLast() {
+			notesFolded++
+			return true
+		}
+		if len(noteBlock.lines) > 2 {
+			noteBlock.dropLast()
+			notesFolded++
+			return true
+		}
+		if len(marks.lines) > 1 {
+			return marks.dropLast()
+		}
+		if len(rules.lines) > prefFloor {
+			return rules.dropLast()
+		}
+		if worksBlock.dropLast() {
+			return true
+		}
+		if len(noteBlock.lines) > 1 {
+			noteBlock.dropLast()
+			notesFolded++
+			return true
+		}
+		if len(rules.lines) > protectedRules {
+			return rules.dropLast()
 		}
 		if noteBlock.dropLast() {
 			notesFolded++
 			return true
 		}
-		return worksBlock.dropLast() || marks.dropLast() ||
+		return marks.dropLast() ||
 			(!delta && len(rules.lines) > redlines && rules.dropLast())
 	}
 	for sec1Cost().Tokens() > sec1Budget && trim1() {
@@ -288,6 +312,24 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		if !trim2() && !proposals.dropLast() && !trim1() {
 			break
 		}
+	}
+
+	// Reclaim headroom freed when oversized notes or handoffs were evicted after soft rules,
+	// strictly advancing monotonic cursors in keep-priority order.
+	fitsSec2AndTotal := func() bool {
+		return sec2Cost().Tokens() <= sec2Budget && totalCost() <= totalBudget
+	}
+	if !delta {
+		rules.backfillUpTo(protectedRules, fitsSec2AndTotal)
+	}
+	marks.backfillUpTo(1, fitsSec2AndTotal)
+	if !delta {
+		rules.backfillUpTo(prefFloor, fitsSec2AndTotal)
+		worksBlock.backfillUpTo(len(worksBlock.origLines), fitsSec2AndTotal)
+		rules.backfillUpTo(len(rules.origLines), fitsSec2AndTotal)
+	} else {
+		worksBlock.backfillUpTo(len(worksBlock.origLines), fitsSec2AndTotal)
+		rules.backfillUpTo(len(rules.origLines), fitsSec2AndTotal)
 	}
 
 	// Assemble only once, after all section and total budgets are settled.
@@ -339,22 +381,38 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 
 // Each line owns its preceding newline. Removing the last line also removes the heading.
 type lineBlock struct {
-	heading string
-	lines   []string
-	costs   []guard.TokenUnits
-	units   guard.TokenUnits
+	heading     string
+	headingCost guard.TokenUnits
+	lines       []string
+	costs       []guard.TokenUnits
+	origLines   []string
+	origCosts   []guard.TokenUnits
+	cursor      int
+	units       guard.TokenUnits
 }
 
 func measureBlock(heading string, lines []string) lineBlock {
-	b := lineBlock{heading: heading, lines: lines, costs: make([]guard.TokenUnits, len(lines))}
+	hc := guard.MeasureTokens(heading)
+	origLines := slices.Clone(lines)
+	origCosts := make([]guard.TokenUnits, len(lines))
+	var units guard.TokenUnits
 	if len(lines) > 0 {
-		b.units = guard.MeasureTokens(heading)
+		units = hc
 	}
 	for i, line := range lines {
-		b.costs[i] = guard.MeasureTokens(line) + 1
-		b.units += b.costs[i]
+		origCosts[i] = guard.MeasureTokens(line) + 1
+		units += origCosts[i]
 	}
-	return b
+	return lineBlock{
+		heading:     heading,
+		headingCost: hc,
+		lines:       slices.Clone(origLines),
+		costs:       slices.Clone(origCosts),
+		origLines:   origLines,
+		origCosts:   origCosts,
+		cursor:      len(origLines),
+		units:       units,
+	}
 }
 
 func (b *lineBlock) dropLast() bool {
@@ -364,10 +422,35 @@ func (b *lineBlock) dropLast() bool {
 	}
 	b.units -= b.costs[n-1]
 	b.lines = b.lines[:n-1]
+	b.costs = b.costs[:n-1]
+	b.cursor = n - 1
 	if n == 1 {
 		b.units = 0
 	}
 	return true
+}
+
+func (b *lineBlock) backfillUpTo(limit int, fits func() bool) {
+	if limit > len(b.origLines) {
+		limit = len(b.origLines)
+	}
+	for b.cursor < limit {
+		i := b.cursor
+		b.cursor++
+		prevUnits := b.units
+		if len(b.lines) == 0 {
+			b.units = b.headingCost + b.origCosts[i]
+		} else {
+			b.units += b.origCosts[i]
+		}
+		b.lines = append(b.lines, b.origLines[i])
+		b.costs = append(b.costs, b.origCosts[i])
+		if !fits() {
+			b.lines = b.lines[:len(b.lines)-1]
+			b.costs = b.costs[:len(b.costs)-1]
+			b.units = prevUnits
+		}
+	}
 }
 
 func digitUnits(n int) guard.TokenUnits {
@@ -394,6 +477,7 @@ func fullRules(all []spine.SlotRule, visibleDomains []string, scope string, isWo
 	var pendingRedlineLines []string
 	var softRuleLines []string
 	var lexiconParts []string
+	var prefRules []spine.SlotRule
 	for _, sr := range all {
 		if !sr.Active || !slices.Contains(visibleDomains, sr.Domain) {
 			continue
@@ -426,9 +510,13 @@ func fullRules(all []spine.SlotRule, visibleDomains []string, scope string, isWo
 			}
 		case "preference":
 			if !isWorker {
-				softRuleLines = append(softRuleLines, formatPreferenceLine(sr))
+				prefRules = append(prefRules, sr)
 			}
 		}
+	}
+	slices.SortStableFunc(prefRules, comparePreferenceRules)
+	for _, sr := range prefRules {
+		softRuleLines = append(softRuleLines, formatPreferenceLine(sr))
 	}
 	protectedRules := len(redlineLines) + len(pendingRedlineLines)
 	if len(lexiconParts) > 0 {

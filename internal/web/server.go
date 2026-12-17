@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
+	"github.com/Hebi8/hebi8-spine/internal/syncer"
 	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
 
@@ -105,6 +106,8 @@ type server struct {
 	host, token string
 	api         *http.ServeMux
 	static      http.Handler
+	getenv      func(string) string
+	spawnSyncFn func() error
 
 	// Each read takes an immutable configuration snapshot. Changes become
 	// visible only after config.json has been atomically replaced.
@@ -119,6 +122,7 @@ func newServer(paths config.Paths, cfg *config.Config, host, token string) *serv
 		paths: paths, cfg: cfg, node: config.ResolveNodeIdentity(cfg),
 		reader: spine.NewReader(paths, cfg), host: host, token: token,
 		api: http.NewServeMux(), static: http.FileServerFS(files),
+		getenv: os.Getenv, spawnSyncFn: syncer.SpawnBackgroundSync,
 	}
 	s.api.HandleFunc("GET /api/v1/state", s.state)
 	s.api.HandleFunc("GET /api/v1/open", s.open)

@@ -18,17 +18,18 @@ const (
 )
 
 type localBinding struct {
-	NodeID        string
-	NodeName      string
-	SessionKey    string
-	Host          string
-	HostSessionID string
-	Cwd           string
-	Scope         string
-	Domain        string
-	PersonaMode   string
-	BoundAt       int64
-	UpdatedAt     int64
+	NodeID           string
+	NodeName         string
+	SessionKey       string
+	Host             string
+	HostSessionID    string
+	AmbientNativeKey string
+	Cwd              string
+	Scope            string
+	Domain           string
+	PersonaMode      string
+	BoundAt          int64
+	UpdatedAt        int64
 }
 
 func (b localBinding) activityTime() int64 {
@@ -105,16 +106,75 @@ func (s *Server) firstNonEmptyHostSessionID() string {
 	return ""
 }
 
+// evaluateNativeSessionKey cross-checks a Priority 4 native CLI session env var against
+// local session bindings so inherited parent/daemon env vars cannot mis-attribute writes
+// or poison workspace scope recovery:
+//   - If nativeKey's active binding has PersonaMode == "off", forceOffBlock=true blocks writes/recovery immediately.
+//   - If another active top-level session recorded AmbientNativeKey == nativeKey (at or after nativeKey's activity), reject nativeKey.
+//   - If nativeKey has no active 24h binding and is recorded as expired (>24h old) in local hints, reject nativeKey.
+//   - If nativeKey's non-general bound Scope conflicts with s.scope (when non-general), reject nativeKey.
+//   - If nativeKey's CWD differs from s.cwd/parentCwd while an active newer binding matches s.cwd/parentCwd, reject nativeKey.
+func (s *Server) evaluateNativeSessionKey(
+	nativeKey string,
+	active []localBinding,
+	expiredKeys map[string]bool,
+	parentCwd string,
+) (accept bool, forceOffBlock bool, bound localBinding, hasBound bool) {
+	bound, hasBound = findBindingByKey(active, nativeKey)
+	if hasBound && bound.PersonaMode == "off" {
+		return false, true, bound, true
+	}
+	for _, other := range active {
+		if other.SessionKey != nativeKey && other.AmbientNativeKey == nativeKey {
+			if !hasBound || other.activityTime() >= bound.activityTime() {
+				return false, false, localBinding{}, false
+			}
+		}
+	}
+	if !hasBound && expiredKeys[nativeKey] {
+		return false, false, localBinding{}, false
+	}
+	if hasBound && bound.Scope != "" && bound.Scope != "workspace:general" &&
+		s.scope != "" && s.scope != "workspace:general" && s.scope != bound.Scope {
+		return false, false, localBinding{}, false
+	}
+	for _, dir := range []string{s.cwd, parentCwd} {
+		if dir == "" {
+			continue
+		}
+		if hasBound && bound.Cwd == dir {
+			break
+		}
+		for _, other := range filterBindingsByCwd(active, dir) {
+			if other.SessionKey == nativeKey || other.PersonaMode == "off" {
+				continue
+			}
+			if !hasBound || (bound.Cwd != "" && other.activityTime() > bound.activityTime()) {
+				return false, false, localBinding{}, false
+			}
+		}
+	}
+	return true, false, bound, hasBound
+}
+
 func (s *Server) resolveEffectiveWorkspaceScope(nowMs int64) string {
 	if !s.canRecoverDefaultScope() {
 		return s.scope
 	}
-	bindings := loadActiveLocalBindings(s.paths, s.node.NodeID, nowMs)
+	bindings, expiredKeys := loadLocalBindingState(s.paths, s.node.NodeID, nowMs)
 	if len(bindings) == 0 {
 		return s.scope
 	}
+	parentCwd := ""
+	if strings.TrimSpace(s.opts.Cwd) == "" && s.parentCwdFn != nil {
+		parentCwd = cleanDir(s.parentCwdFn())
+	}
 	if nativeKey := s.resolveNativeSessionKey(); nativeKey != "" {
-		if b, found := findBindingByKey(bindings, nativeKey); found {
+		accept, forceOffBlock, b, hasBound := s.evaluateNativeSessionKey(nativeKey, bindings, expiredKeys, parentCwd)
+		if forceOffBlock {
+			return s.scope
+		}
+		if accept && hasBound {
 			if b.PersonaMode != "off" && b.Scope != "" && b.Scope != "workspace:general" {
 				return b.Scope
 			}
@@ -128,10 +188,6 @@ func (s *Server) resolveEffectiveWorkspaceScope(nowMs int64) string {
 			}
 			return s.scope
 		}
-	}
-	parentCwd := ""
-	if strings.TrimSpace(s.opts.Cwd) == "" && s.parentCwdFn != nil {
-		parentCwd = cleanDir(s.parentCwdFn())
 	}
 	if b, ok := matchBindingByCwdOrScope(bindings, s.cwd, parentCwd, ""); ok {
 		if b.PersonaMode != "off" && b.Scope != "" && b.Scope != "workspace:general" {
@@ -178,13 +234,14 @@ func (s *Server) resolveRecordSessionAndScope(argSessionKey, reqScope string, no
 	var (
 		bindingsLoaded bool
 		bindings       []localBinding
+		expiredKeys    map[string]bool
 	)
-	getBindings := func() []localBinding {
+	getBindings := func() ([]localBinding, map[string]bool) {
 		if !bindingsLoaded {
 			bindingsLoaded = true
-			bindings = loadActiveLocalBindings(s.paths, s.node.NodeID, nowMs)
+			bindings, expiredKeys = loadLocalBindingState(s.paths, s.node.NodeID, nowMs)
 		}
-		return bindings
+		return bindings, expiredKeys
 	}
 
 	wantRecoverScope := strings.TrimSpace(reqScope) == "" && s.canRecoverDefaultScope()
@@ -193,7 +250,8 @@ func (s *Server) resolveRecordSessionAndScope(argSessionKey, reqScope string, no
 	// that exact session's non-off binding; never borrow scope from another host_session_id.
 	if explicitKey {
 		if wantRecoverScope {
-			if b, found := findBindingByKey(getBindings(), sessionKey); found &&
+			active, _ := getBindings()
+			if b, found := findBindingByKey(active, sessionKey); found &&
 				b.PersonaMode != "off" && b.Scope != "" && b.Scope != "workspace:general" {
 				defaultScope = b.Scope
 			}
@@ -201,20 +259,31 @@ func (s *Server) resolveRecordSessionAndScope(argSessionKey, reqScope string, no
 		return sessionKey, defaultScope, nil
 	}
 
-	// Priority 4: official native CLI session environment variables (must be unambiguous).
+	parentCwd := ""
+	if strings.TrimSpace(s.opts.Cwd) == "" && s.parentCwdFn != nil {
+		parentCwd = cleanDir(s.parentCwdFn())
+	}
+
+	// Priority 4: official native CLI session environment variables (validated against leaked/off/stale state).
 	if nativeKey := s.resolveNativeSessionKey(); nativeKey != "" {
-		if wantRecoverScope {
-			if b, found := findBindingByKey(getBindings(), nativeKey); found &&
+		active, expired := getBindings()
+		accept, forceOffBlock, b, hasBound := s.evaluateNativeSessionKey(nativeKey, active, expired, parentCwd)
+		if forceOffBlock {
+			return "mcp:default", defaultScope, nil
+		}
+		if accept {
+			if wantRecoverScope && hasBound &&
 				b.PersonaMode != "off" && b.Scope != "" && b.Scope != "workspace:general" {
 				defaultScope = b.Scope
 			}
+			return nativeKey, defaultScope, nil
 		}
-		return nativeKey, defaultScope, nil
 	}
 
 	// Priority 5a: exact match via cfg.HostSessionIDEnvs.
 	if hostSID := s.firstNonEmptyHostSessionID(); hostSID != "" {
-		if b, found := matchBindingByHostSessionID(getBindings(), hostSID); found {
+		active, _ := getBindings()
+		if b, found := matchBindingByHostSessionID(active, hostSID); found {
 			if b.PersonaMode == "off" {
 				// Current host session was explicitly switched to off: never adopt it,
 				// never recover its scope, and never fall through to step 5b guessing.
@@ -232,11 +301,8 @@ func (s *Server) resolveRecordSessionAndScope(argSessionKey, reqScope string, no
 	if effectiveScope == "" {
 		effectiveScope = defaultScope
 	}
-	parentCwd := ""
-	if strings.TrimSpace(s.opts.Cwd) == "" && s.parentCwdFn != nil {
-		parentCwd = cleanDir(s.parentCwdFn())
-	}
-	if b, ok := matchBindingByCwdOrScope(getBindings(), s.cwd, parentCwd, effectiveScope); ok {
+	active, _ := getBindings()
+	if b, ok := matchBindingByCwdOrScope(active, s.cwd, parentCwd, effectiveScope); ok {
 		if wantRecoverScope && b.PersonaMode != "off" && b.Scope != "" && b.Scope != "workspace:general" {
 			defaultScope = b.Scope
 		}
@@ -262,14 +328,20 @@ func hasActiveWorkspaceCwd(paths config.Paths, nodeID, targetCwd string, nowMs i
 	return false
 }
 
-// loadActiveLocalBindings aggregates recent session hints for nodeID strictly from local
-// hot-path artifacts: outbox.jsonl (KindSessionBind) and $H8S_CACHE_DIR/recent_sessions.json.
-// Entries whose latest state is persona_mode=="off" are retained within [now-24h, now+2m] so
-// downstream matchers can detect active off sessions and avoid mis-attributing writes.
+// loadActiveLocalBindings returns active [now-24h, now+2m] local session hints for nodeID.
 func loadActiveLocalBindings(paths config.Paths, nodeID string, nowMs int64) []localBinding {
+	active, _ := loadLocalBindingState(paths, nodeID, nowMs)
+	return active
+}
+
+// loadLocalBindingState aggregates session hints for nodeID strictly from local hot-path
+// artifacts: outbox.jsonl (KindSessionBind) and $H8S_CACHE_DIR/recent_sessions.json.
+// Entries within [now-24h, now+2m] are returned in active (preserving persona_mode=="off"),
+// while entries older than 24h are recorded in expiredKeys so inherited daemon env vars can be rejected.
+func loadLocalBindingState(paths config.Paths, nodeID string, nowMs int64) ([]localBinding, map[string]bool) {
 	nodeID = strings.TrimSpace(nodeID)
 	if nodeID == "" {
-		return nil
+		return nil, nil
 	}
 	byKey := make(map[string]localBinding)
 
@@ -323,17 +395,18 @@ func loadActiveLocalBindings(paths config.Paths, nodeID string, nowMs int64) []l
 					continue
 				}
 				mergeLocalBinding(byKey, localBinding{
-					NodeID:        r.NodeID,
-					NodeName:      r.NodeName,
-					SessionKey:    r.SessionKey,
-					Host:          r.Host,
-					HostSessionID: r.HostSessionID,
-					Cwd:           r.Cwd,
-					Scope:         r.Scope,
-					Domain:        r.Domain,
-					PersonaMode:   r.PersonaMode,
-					BoundAt:       r.BoundAt,
-					UpdatedAt:     r.UpdatedAt,
+					NodeID:           r.NodeID,
+					NodeName:         r.NodeName,
+					SessionKey:       r.SessionKey,
+					Host:             r.Host,
+					HostSessionID:    r.HostSessionID,
+					AmbientNativeKey: r.AmbientNativeKey,
+					Cwd:              r.Cwd,
+					Scope:            r.Scope,
+					Domain:           r.Domain,
+					PersonaMode:      r.PersonaMode,
+					BoundAt:          r.BoundAt,
+					UpdatedAt:        r.UpdatedAt,
 				})
 			}
 		}
@@ -342,17 +415,22 @@ func loadActiveLocalBindings(paths config.Paths, nodeID string, nowMs int64) []l
 	minTS := nowMs - recentBindingWindowMs
 	maxTS := nowMs + recentBindingFutureSkewMs
 	active := make([]localBinding, 0, len(byKey))
+	expiredKeys := make(map[string]bool)
 	for _, b := range byKey {
 		if b.SessionKey == "mcp:default" || guard.ValidateSessionKey(b.SessionKey) != nil {
 			continue
 		}
 		ts := b.activityTime()
-		if ts < minTS || ts > maxTS {
+		if ts < minTS {
+			expiredKeys[b.SessionKey] = true
+			continue
+		}
+		if ts > maxTS {
 			continue
 		}
 		active = append(active, b)
 	}
-	return active
+	return active, expiredKeys
 }
 
 func mergeLocalBinding(byKey map[string]localBinding, cand localBinding) {
@@ -361,6 +439,7 @@ func mergeLocalBinding(byKey map[string]localBinding, cand localBinding) {
 	cand.SessionKey = strings.TrimSpace(cand.SessionKey)
 	cand.Host = strings.TrimSpace(cand.Host)
 	cand.HostSessionID = strings.TrimSpace(cand.HostSessionID)
+	cand.AmbientNativeKey = strings.TrimSpace(cand.AmbientNativeKey)
 	cand.Cwd = cleanDir(cand.Cwd)
 	cand.Scope = strings.TrimSpace(cand.Scope)
 	cand.Domain = strings.TrimSpace(cand.Domain)
@@ -383,6 +462,9 @@ func mergeLocalBinding(byKey map[string]localBinding, cand localBinding) {
 		}
 		if cand.HostSessionID == "" {
 			cand.HostSessionID = cur.HostSessionID
+		}
+		if cand.AmbientNativeKey == "" {
+			cand.AmbientNativeKey = cur.AmbientNativeKey
 		}
 		if cand.NodeName == "" {
 			cand.NodeName = cur.NodeName
@@ -407,6 +489,9 @@ func mergeLocalBinding(byKey map[string]localBinding, cand localBinding) {
 		if cur.HostSessionID == "" {
 			cur.HostSessionID = cand.HostSessionID
 		}
+		if cur.AmbientNativeKey == "" {
+			cur.AmbientNativeKey = cand.AmbientNativeKey
+		}
 		if (cur.Scope == "" || cur.Scope == "workspace:general") && cand.Scope != "" {
 			cur.Scope = cand.Scope
 		}
@@ -429,8 +514,11 @@ func mergeLocalBinding(byKey map[string]localBinding, cand localBinding) {
 	default:
 		if cur.Cwd == "" && cand.Cwd != "" {
 			cur.Cwd = cand.Cwd
-			byKey[cand.SessionKey] = cur
 		}
+		if cur.AmbientNativeKey == "" && cand.AmbientNativeKey != "" {
+			cur.AmbientNativeKey = cand.AmbientNativeKey
+		}
+		byKey[cand.SessionKey] = cur
 	}
 }
 

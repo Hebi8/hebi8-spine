@@ -1,0 +1,251 @@
+package opening_test
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Hebi8/hebi8-spine/internal/config"
+	"github.com/Hebi8/hebi8-spine/internal/guard"
+	"github.com/Hebi8/hebi8-spine/pkg/opening"
+	"github.com/Hebi8/hebi8-spine/pkg/spine"
+)
+
+func TestPreferenceOrderingScopeAndRecencyBeatAlphabeticalSlotKey(t *testing.T) {
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.Budgets.Section2Max = 540
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	const anchor = "h8c://desk/codex:example-00000000-1111-2222-3333#id1"
+
+	st := &spine.State{Rev: 12}
+	for i := range 5 {
+		st.SlotRules = append(st.SlotRules, spine.SlotRule{
+			SlotKey:         fmt.Sprintf("redline:%02d", i),
+			Active:          true,
+			Domain:          "work",
+			ScopeFilter:     "*",
+			Category:        "redline",
+			Statement:       fmt.Sprintf("红线约束%d：未获确认不得推送远端分支或发布生产构建产物", i),
+			AuthorityAnchor: anchor,
+			DecidedAt:       now.Add(-72 * time.Hour).UnixMilli(),
+		})
+	}
+	st.SlotRules = append(st.SlotRules, spine.SlotRule{
+		SlotKey:   "lexicon:core",
+		Active:    true,
+		Domain:    "work",
+		Category:  "lexicon",
+		Statement: "h8s=主体结构层",
+		DecidedAt: now.Add(-72 * time.Hour).UnixMilli(),
+	})
+
+	// Eight older global preferences with alphabetically early slot_keys ("pref:aaa-*").
+	for i := range 8 {
+		st.SlotRules = append(st.SlotRules, spine.SlotRule{
+			SlotKey:         fmt.Sprintf("pref:aaa-old-habit-%02d", i),
+			Active:          true,
+			Domain:          "work",
+			ScopeFilter:     "*",
+			Category:        "preference",
+			Statement:       fmt.Sprintf("早期全局习惯%d：整理提交记录时附带完整模块影响说明与验证摘要", i),
+			AuthorityAnchor: anchor,
+			DecidedAt:       now.Add(-120 * time.Hour).UnixMilli(),
+		})
+	}
+
+	// Newer global preference with alphabetically late slot_key ("pref:worker-*") plus scope-specific preference.
+	st.SlotRules = append(st.SlotRules,
+		spine.SlotRule{
+			SlotKey:         "pref:worker-default-executor",
+			Active:          true,
+			Domain:          "work",
+			ScopeFilter:     "*",
+			Category:        "preference",
+			Statement:       "最新全局派单分工：本月工程执行统一优先派持久化高阶执行模型",
+			AuthorityAnchor: anchor,
+			DecidedAt:       now.Add(-2 * time.Hour).UnixMilli(),
+		},
+		spine.SlotRule{
+			SlotKey:         "pref:zzz-repo-specific",
+			Active:          true,
+			Domain:          "work",
+			ScopeFilter:     "repo:acme/app",
+			Category:        "preference",
+			Statement:       "本仓专属偏好：优先保持单写者快照导出零副作用",
+			AuthorityAnchor: anchor,
+			DecidedAt:       now.Add(-48 * time.Hour).UnixMilli(),
+		},
+	)
+
+	res := opening.Render(cfg, st, opening.Options{
+		Scope: "repo:acme/app",
+		Now:   now,
+	})
+	if !strings.Contains(res.XML, "本仓专属偏好") {
+		t.Fatalf("expected exact-scope preference to survive first: %s", res.XML)
+	}
+	if !strings.Contains(res.XML, "最新全局派单分工") {
+		t.Fatalf("expected newest global preference with 'w' slot_key to survive ahead of older 'a' keys: %s", res.XML)
+	}
+	if strings.Index(res.XML, "本仓专属偏好") > strings.Index(res.XML, "最新全局派单分工") {
+		t.Fatalf("expected exact-scope preference ordered before global preference: %s", res.XML)
+	}
+	if got := guard.EstimateTokens(res.XML); res.EstimatedTokens != got {
+		t.Fatalf("token mismatch: reported=%d measured=%d", res.EstimatedTokens, got)
+	}
+
+	// Verify static tier also prioritizes scope specificity and recency over alphabetical slot_key.
+	staticRes := opening.Render(cfg, st, opening.Options{
+		Tier:  opening.TierStatic,
+		Scope: "repo:acme/app",
+		Now:   now,
+	})
+	if !strings.Contains(staticRes.XML, "本仓专属偏好") || !strings.Contains(staticRes.XML, "最新全局派单分工") {
+		t.Fatalf("expected static tier to include top scope/recent preferences within 1400 UTF-16 budget: %s", staticRes.XML)
+	}
+}
+
+func TestWorkspaceGeneralFoldsCatchAllNotesAndBackfillsPreferences(t *testing.T) {
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.Budgets.Section2Max = 850
+	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
+	const anchor = "h8c://desk/antigravity:example-11111111-2222-3333-4444#id9"
+
+	st := &spine.State{Rev: 48}
+	for i := range 7 {
+		cat := "redline"
+		if i < 2 {
+			cat = "intentional"
+		}
+		st.SlotRules = append(st.SlotRules, spine.SlotRule{
+			SlotKey:         fmt.Sprintf("hard:%02d", i),
+			Active:          true,
+			Domain:          "work",
+			ScopeFilter:     "*",
+			Category:        cat,
+			Statement:       fmt.Sprintf("硬性基线%d：未经本人明确指令不得执行远端推送、发版打标或修改生产实例配置", i),
+			AuthorityAnchor: anchor,
+			DecidedAt:       now.Add(-96 * time.Hour).UnixMilli(),
+		})
+	}
+	st.SlotRules = append(st.SlotRules,
+		spine.SlotRule{
+			SlotKey:   "lexicon:short",
+			Active:    true,
+			Domain:    "work",
+			Category:  "lexicon",
+			Statement: "h8c=原片归档 | h8s=主体结构层",
+			DecidedAt: now.Add(-96 * time.Hour).UnixMilli(),
+		},
+		spine.SlotRule{
+			SlotKey:         "pref:worker-default-executor",
+			Active:          true,
+			Domain:          "work",
+			ScopeFilter:     "*",
+			Category:        "preference",
+			Statement:       "派单默认模型：本月工程实现与审查循环统一优先使用高阶持久化执行模型",
+			AuthorityAnchor: anchor,
+			DecidedAt:       now.Add(-1 * time.Hour).UnixMilli(),
+		},
+		spine.SlotRule{
+			SlotKey:         "pref:todo-atomic-today",
+			Active:          true,
+			Domain:          "life",
+			ScopeFilter:     "*",
+			Category:        "preference",
+			Statement:       "待办粒度：当日列表只放今天能独立闭环勾掉的原子单件，跨天规划留文档",
+			AuthorityAnchor: anchor,
+			DecidedAt:       now.Add(-3 * time.Hour).UnixMilli(),
+		},
+		spine.SlotRule{
+			SlotKey:         "pref:compact-backfill",
+			Active:          true,
+			Domain:          "work",
+			ScopeFilter:     "*",
+			Category:        "preference",
+			Statement:       "简短偏好：排障直追根因",
+			AuthorityAnchor: anchor,
+			DecidedAt:       now.Add(-5 * time.Hour).UnixMilli(),
+		},
+	)
+
+	// Two bulky active handoffs plus two catch-all workspace:general notes that used to wipe out all preferences.
+	for i := range 2 {
+		st.OpenWorks = append(st.OpenWorks, spine.OpenWork{
+			WorkKey:   fmt.Sprintf("wk:pipeline-phase-%d", i+1),
+			Scope:     "workspace:general",
+			Domain:    "work",
+			NodeID:    "desk",
+			Status:    "open",
+			UpdatedAt: now.Add(-time.Duration(i+1) * time.Hour).UnixMilli(),
+			Summary:   "已完成全量单元测试与隐私门禁核验，完成多节点配置对齐并清理遗留缓存状态，保持主分支干净可随时切流",
+			NextStep:  "唤醒其余边缘节点后切换正式守护进程并按需确认是否打发版标签",
+			Anchor:    anchor,
+		})
+	}
+	for i := range 2 {
+		st.EventNotes = append(st.EventNotes, spine.EventNote{
+			ID:              fmt.Sprintf("n_20261216_%02d", i+1),
+			Domain:          "work",
+			Scope:           "workspace:general",
+			DayLocal:        "2026-12-16",
+			StatusTag:       "decided",
+			OccurredAt:      now.Add(-time.Duration(i+1) * 30 * time.Minute).UnixMilli(),
+			Title:           fmt.Sprintf("通用场域杂项便签%d", i+1),
+			Decision:        "这条杂项决定已经在近期主干中完整覆盖，在通用场域预算紧张时应当优先折叠让位给行为偏好与活跃交接",
+			Premise:         "通用工作区无特定代码仓绑定",
+			AuthorityAnchor: anchor,
+			Anchors:         []string{anchor},
+		})
+	}
+
+	res := opening.Render(cfg, st, opening.Options{
+		Scope: "workspace:general",
+		Now:   now,
+	})
+	if res.Sections.NotesIncluded != 0 || res.Sections.NotesFolded != 2 {
+		t.Fatalf("expected workspace:general catch-all notes folded first under tight Section 2 budget, got %+v\n%s", res.Sections, res.XML)
+	}
+	if !strings.Contains(res.XML, "派单默认模型") || !strings.Contains(res.XML, "待办粒度") {
+		t.Fatalf("expected top-2 behavioral preferences preserved in workspace:general opening:\n%s", res.XML)
+	}
+	if got := guard.EstimateTokens(res.XML); res.EstimatedTokens != got {
+		t.Fatalf("token estimate mismatch: reported=%d measured=%d", res.EstimatedTokens, got)
+	}
+
+	// Also verify post-trimming backfill in repo:* when an oversized note is evicted after preferences.
+	repoSt := &spine.State{Rev: 49}
+	repoSt.SlotRules = append(repoSt.SlotRules, st.SlotRules...)
+	repoSt.EventNotes = []spine.EventNote{
+		{
+			ID:              "n_repo_huge",
+			Domain:          "work",
+			Scope:           "repo:acme/app",
+			DayLocal:        "2026-12-16",
+			StatusTag:       "decided",
+			OccurredAt:      now.UnixMilli(),
+			Title:           "超长架构便签标题用于触发预算回退后再检验剩余空位回填机制是否正常生效",
+			Decision:        strings.Repeat("这是一段较长的本场域封口便签正文，用来占用超出单节剩余预算的令牌额度并在最后一步被整条折叠。", 3),
+			Premise:         strings.Repeat("前提条件同样占用了较多令牌预算以复现空位浪费场景。", 2),
+			HumanQuote:      strings.Repeat("把这段长决策记下来作为压测样本。", 2),
+			AuthorityAnchor: anchor,
+			Anchors:         []string{anchor},
+		},
+	}
+	tightCfg := *cfg
+	tightCfg.Budgets.Section2Max = 610
+	repoRes := opening.Render(&tightCfg, repoSt, opening.Options{
+		Scope: "repo:acme/app",
+		Now:   now,
+	})
+	if repoRes.Sections.NotesIncluded != 0 {
+		t.Fatalf("expected oversized repo note to exceed remaining Section2Max=610 and fold, got %+v", repoRes.Sections)
+	}
+	if !strings.Contains(repoRes.XML, "派单默认模型") {
+		t.Fatalf("expected backfillUpTo to restore evicted preference into freed note headroom:\n%s", repoRes.XML)
+	}
+	if got := guard.EstimateTokens(repoRes.XML); repoRes.EstimatedTokens != got {
+		t.Fatalf("repoRes token estimate mismatch: reported=%d measured=%d", repoRes.EstimatedTokens, got)
+	}
+}
