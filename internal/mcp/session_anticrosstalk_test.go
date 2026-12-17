@@ -56,6 +56,27 @@ func callMCPToolJSONL(t *testing.T, srv *mcp.Server, toolName string, args map[s
 	return resp.Result.Content[0].Text, resp.Result.IsError
 }
 
+func sendMCPHandshakeJSONL(t *testing.T, srv *mcp.Server) {
+	t.Helper()
+	var in bytes.Buffer
+	for i, method := range []string{"initialize", "tools/list"} {
+		b, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      i + 1,
+			"method":  method,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		in.Write(b)
+		in.WriteByte('\n')
+	}
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), &in, &out); err != nil {
+		t.Fatalf("mcp handshake Serve: %v", err)
+	}
+}
+
 func TestLeakedDaemonNativeEnvRejectedViaHookAmbientDetection(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()
@@ -226,9 +247,12 @@ func TestNestedCLISpawningInsideActiveParentPreservesParentIdentityAndDomainIsol
 		DataDir:   filepath.Join(base, "data"),
 		CacheDir:  filepath.Join(base, "cache"),
 	}
-	workDir := filepath.Join(base, "workspace")
-	if err := os.MkdirAll(workDir, 0o755); err != nil {
-		t.Fatal(err)
+	boundDir := filepath.Join(base, "workspace", "bound-sub")
+	mcpDir := filepath.Join(base, "workspace", "mcp-root")
+	for _, d := range []string{boundDir, mcpDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	cfg := config.DefaultConfig(config.ProfileCompanion)
@@ -267,12 +291,12 @@ func TestNestedCLISpawningInsideActiveParentPreservesParentIdentityAndDomainIsol
 		t.Fatal(err)
 	}
 
-	// 1. Parent Codex sessionA starts in workDir with H8S_SCOPE=repo:acme/app.
+	// 1. Parent Codex sessionA hooks in boundDir with H8S_SCOPE=repo:acme/app.
 	const parentThread = "session-parent-codex"
 	var outA bytes.Buffer
 	if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
-		Host:  hook.HostCodex,
-		Stdin: strings.NewReader(`{"session_id":"` + parentThread + `","cwd":` + mustJSONString(t, workDir) + `}`),
+		Host:   hook.HostCodex,
+		Stdin:  strings.NewReader(`{"session_id":"` + parentThread + `","cwd":` + mustJSONString(t, boundDir) + `}`),
 		Stdout: &outA,
 		Getenv: func(k string) string {
 			switch k {
@@ -290,62 +314,51 @@ func TestNestedCLISpawningInsideActiveParentPreservesParentIdentityAndDomainIsol
 		t.Fatal(err)
 	}
 
+	// 2. Parent MCP server starts in mcpDir (bound.Cwd != s.cwd!) and completes ONLY initialize + tools/list
+	// (ZERO prior tools/call before nested cross-host children start!).
 	nowCur := t0.Add(2 * time.Second)
 	parentSrv := mcp.NewServer(paths, cfg, reader, mcp.Options{
-		Cwd: workDir,
+		Cwd: mcpDir,
 		Getenv: func(k string) string {
 			if k == "CODEX_THREAD_ID" {
 				return parentThread
 			}
 			return ""
 		},
-		ParentCwdFn:      func() string { return workDir },
+		ParentCwdFn:      func() string { return mcpDir },
 		NowFn:            func() time.Time { return nowCur },
 		DisableSpawnSync: true,
 	})
+	sendMCPHandshakeJSONL(t, parentSrv)
 
-	txt1, isErr := callMCPToolJSONL(t, parentSrv, "h8s_record", map[string]any{
-		"action":   "handoff",
-		"work_key": "wk:parent-before-nested",
-		"summary":  "父会话在启动嵌套工具前的正常写入",
-	})
-	if isErr {
-		t.Fatalf("parent initial handoff failed: %s", txt1)
-	}
-	var res1 record.Result
-	_ = json.Unmarshal([]byte(txt1), &res1)
-	if !strings.Contains(res1.Anchor, "codex:"+parentThread) || res1.Scope != "repo:acme/app" {
-		t.Fatalf("expected parent codex:%s in repo:acme/app, got %+v", parentThread, res1)
-	}
-
-	// 2. While parentSrv is STILL running, a nested Claude sessionB hooks in workDir (both with
-	// CLAUDE_CODE_SESSION_ID+CODEX_THREAD_ID and a second nested Claude sessionC with ONLY inherited CODEX_THREAD_ID).
+	// 3. Before parentSrv makes its first tools/call, BOTH single-env (only inherited CODEX_THREAD_ID)
+	// and multi-env (CLAUDE_CODE_SESSION_ID + CODEX_THREAD_ID) nested Claude children hook in mcpDir!
 	for i, envFn := range []func(string) string{
-		func(k string) string {
-			switch k {
-			case "CLAUDE_CODE_SESSION_ID":
-				return "nested-claude-b"
-			case "CODEX_THREAD_ID":
-				return parentThread
-			default:
-				return ""
-			}
-		},
 		func(k string) string {
 			if k == "CODEX_THREAD_ID" {
 				return parentThread
 			}
 			return ""
 		},
+		func(k string) string {
+			switch k {
+			case "CLAUDE_CODE_SESSION_ID":
+				return "nested-claude-multi"
+			case "CODEX_THREAD_ID":
+				return parentThread
+			default:
+				return ""
+			}
+		},
 	} {
-		sid := "nested-claude-b"
+		sid := "nested-claude-single"
 		if i == 1 {
-			sid = "nested-claude-c"
+			sid = "nested-claude-multi"
 		}
 		var outChild bytes.Buffer
 		if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
 			Host:             hook.HostClaude,
-			Stdin:            strings.NewReader(`{"session_id":"` + sid + `","cwd":` + mustJSONString(t, workDir) + `}`),
+			Stdin:            strings.NewReader(`{"session_id":"` + sid + `","cwd":` + mustJSONString(t, mcpDir) + `}`),
 			Stdout:           &outChild,
 			Getenv:           envFn,
 			Now:              t0.Add(time.Duration(5+i) * time.Second),
@@ -355,12 +368,13 @@ func TestNestedCLISpawningInsideActiveParentPreservesParentIdentityAndDomainIsol
 		}
 	}
 
-	// 3. Parent parentSrv MUST preserve its own codex:parentThread identity and work-only repo:acme/app scope!
+	// 4. Parent parentSrv MUST preserve its own codex:parentThread identity and work-only repo:acme/app scope
+	// even though it had made no prior tool calls and its MCP CWD differs from boundDir!
 	nowCur = t0.Add(10 * time.Second)
 	txt2, isErr := callMCPToolJSONL(t, parentSrv, "h8s_record", map[string]any{
 		"action":   "handoff",
 		"work_key": "wk:parent-after-nested",
-		"summary":  "父会话在嵌套子会话启动后仍保持自身身份与工程域隔离",
+		"summary":  "父会话在首次工具调用前启动跨目录嵌套子会话后仍保持自身身份与工程域隔离",
 	})
 	if isErr {
 		t.Fatalf("parent post-nested handoff failed: %s", txt2)
@@ -381,6 +395,29 @@ func TestNestedCLISpawningInsideActiveParentPreservesParentIdentityAndDomainIsol
 	_ = json.Unmarshal([]byte(recallTxt), &recallRes)
 	if !reflect.DeepEqual(recallRes.VisibleDomains, []string{"work"}) || len(recallRes.Notes) != 0 {
 		t.Fatalf("parent work-only MCP session leaked life domain after nested CLI hook: %+v", recallRes)
+	}
+
+	// 5. Meanwhile, if the established parent itself transitions to PersonaMode == "off", off-blocking MUST still take effect!
+	if err := outbox.UpsertRecentSession(paths.RecentSessionsLock(), paths.RecentSessionsFile(), outbox.RecentSession{
+		NodeID: cfg.NodeID, NodeName: cfg.NodeName, SessionKey: "codex:" + parentThread,
+		Host: hook.HostCodex, Cwd: boundDir, Scope: "repo:acme/app", Domain: "work",
+		PersonaMode: "off", BoundAt: t0.UnixMilli(), UpdatedAt: t0.Add(12 * time.Second).UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	nowCur = t0.Add(15 * time.Second)
+	txtOff, isErr := callMCPToolJSONL(t, parentSrv, "h8s_record", map[string]any{
+		"action":   "handoff",
+		"work_key": "wk:parent-turned-off",
+		"summary":  "验证已建立父会话切为隐私关闭态后立即降级为占位锚点",
+	})
+	if isErr {
+		t.Fatalf("parent off handoff failed: %s", txtOff)
+	}
+	var resParentOff record.Result
+	_ = json.Unmarshal([]byte(txtOff), &resParentOff)
+	if !strings.Contains(resParentOff.Anchor, "mcp:default") || resParentOff.Scope != "workspace:general" {
+		t.Fatalf("expected established parent switched to off to hard-block to mcp:default + workspace:general, got %+v", resParentOff)
 	}
 }
 

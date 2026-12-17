@@ -916,28 +916,29 @@ func isASCIIAlnum(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
-// containsQuoteBoundaryAware checks whether normQuote occurs inside normText without
-// splitting ASCII alphanumeric words at either boundary (preventing false matches such
-// as "ok" inside "look" or "approve" inside "disapprove"), while preserving CJK matching.
-func containsQuoteBoundaryAware(normText, normQuote string) bool {
-	if normQuote == "" || len(normQuote) > len(normText) {
+// containsQuoteBoundaryAware checks whether boundQuote occurs inside boundText (produced by
+// guard.NormalizeQuoteBoundary) without splitting ASCII alphanumeric words at either boundary
+// (preventing false matches such as "ok" inside "look" or "approve" inside "disapprove"),
+// while preserving multi-word English phrases and tolerant CJK/mixed matching.
+func containsQuoteBoundaryAware(boundText, boundQuote string) bool {
+	if boundQuote == "" || len(boundQuote) > len(boundText) {
 		return false
 	}
-	checkStart := isASCIIAlnum(normQuote[0])
-	checkEnd := isASCIIAlnum(normQuote[len(normQuote)-1])
+	checkStart := isASCIIAlnum(boundQuote[0])
+	checkEnd := isASCIIAlnum(boundQuote[len(boundQuote)-1])
 	if !checkStart && !checkEnd {
-		return strings.Contains(normText, normQuote)
+		return strings.Contains(boundText, boundQuote)
 	}
 	offset := 0
-	for offset <= len(normText)-len(normQuote) {
-		idx := strings.Index(normText[offset:], normQuote)
+	for offset <= len(boundText)-len(boundQuote) {
+		idx := strings.Index(boundText[offset:], boundQuote)
 		if idx < 0 {
 			return false
 		}
 		pos := offset + idx
-		end := pos + len(normQuote)
-		startOK := !checkStart || pos == 0 || !isASCIIAlnum(normText[pos-1])
-		endOK := !checkEnd || end == len(normText) || !isASCIIAlnum(normText[end])
+		end := pos + len(boundQuote)
+		startOK := !checkStart || pos == 0 || !isASCIIAlnum(boundText[pos-1])
+		endOK := !checkEnd || end == len(boundText) || !isASCIIAlnum(boundText[end])
 		if startOK && endOK {
 			return true
 		}
@@ -1054,12 +1055,13 @@ func tryBackbindMCPOpWindow(
 			// For >= 12 runes, rule|retract|proposal|note(decided) strictly require non-empty
 			// boundary-aware human_quote matching normalized clean_human_text (doc 02 §IV.3).
 			// In cross-candidate search, substring matches on >=12-rune turns require a substantive
-			// quote (>= 8 normalized runes) so generic short words ("OK", "approve", "同意") can
-			// never hijack a long unrelated or dissenting turn.
+			// quote (>= 8 non-whitespace normalized runes) so generic short words ("OK", "approve",
+			// "同意") can never hijack a long unrelated or dissenting turn.
 			if quote != "" {
-				normText := guard.NormalizeQuote(cleanText)
 				normQuote := guard.NormalizeQuote(quote)
-				if containsQuoteBoundaryAware(normText, normQuote) {
+				boundText := guard.NormalizeQuoteBoundary(cleanText)
+				boundQuote := guard.NormalizeQuoteBoundary(quote)
+				if normQuote != "" && containsQuoteBoundaryAware(boundText, boundQuote) {
 					if !crossCandidate || utf8.RuneCountInString(normQuote) >= mcpRescueMinQuoteRunes {
 						authorized = true
 					}

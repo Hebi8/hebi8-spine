@@ -73,18 +73,10 @@ func sessionKeyHostPrefix(key string) string {
 	return prefix
 }
 
-func (s *Server) markEstablishedNative(nativeKey string, nowMs int64) {
+func (s *Server) markEstablishedNative(nativeKey string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.establishedNative == nativeKey {
-		return
-	}
 	s.establishedNative = nativeKey
-	if s.startedAtMs > 0 && (nowMs <= 0 || s.startedAtMs < nowMs) {
-		s.establishedAtMs = s.startedAtMs
-	} else {
-		s.establishedAtMs = nowMs
-	}
 }
 
 func (s *Server) clearEstablishedNative(nativeKey string) {
@@ -92,17 +84,31 @@ func (s *Server) clearEstablishedNative(nativeKey string) {
 	defer s.mu.Unlock()
 	if s.establishedNative == nativeKey {
 		s.establishedNative = ""
-		s.establishedAtMs = 0
 	}
 }
 
-func (s *Server) isEstablishedBefore(nativeKey string, otherBoundAt int64) bool {
+func (s *Server) isEstablishedNative(nativeKey string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.establishedNative != nativeKey {
-		return false
+	return nativeKey != "" && s.establishedNative == nativeKey
+}
+
+// primeNativeIdentity validates and locks in an active bound native session key at MCP server
+// startup / handshake so a later nested cross-host CLI cannot displace this running server.
+func (s *Server) primeNativeIdentity(nowMs int64) {
+	if s.resolveExplicitServerSessionKey() != "" {
+		return
 	}
-	return otherBoundAt <= 0 || s.establishedAtMs <= otherBoundAt
+	nativeKey := s.resolveNativeSessionKey()
+	if nativeKey == "" || s.isEstablishedNative(nativeKey) {
+		return
+	}
+	parentCwd := ""
+	if strings.TrimSpace(s.opts.Cwd) == "" && s.parentCwdFn != nil {
+		parentCwd = cleanDir(s.parentCwdFn())
+	}
+	active, expired := loadLocalBindingState(s.paths, s.node.NodeID, nowMs)
+	s.evaluateNativeSessionKey(nativeKey, active, expired, parentCwd, nowMs)
 }
 
 // resolveNativeSessionKey reads the three official native CLI session environment variables.
@@ -155,7 +161,8 @@ func (s *Server) firstNonEmptyHostSessionID() string {
 //     reject nativeKey unless this Server instance had already established nativeKey before a cross-host child started.
 //   - If nativeKey has no active 24h binding and is recorded as expired (>24h old) in local hints, reject nativeKey.
 //   - If nativeKey's non-general bound Scope conflicts with s.scope (when non-general), reject nativeKey.
-//   - If nativeKey has an active binding in a different CWD while an active newer binding matches s.cwd/parentCwd, reject nativeKey.
+//   - If nativeKey has an active binding in a different CWD while an active newer binding matches s.cwd/parentCwd,
+//     reject nativeKey unless the newer CWD binding is a cross-host session and this Server already established nativeKey.
 func (s *Server) evaluateNativeSessionKey(
 	nativeKey string,
 	active []localBinding,
@@ -163,16 +170,28 @@ func (s *Server) evaluateNativeSessionKey(
 	parentCwd string,
 	nowMs int64,
 ) (accept bool, forceOffBlock bool, bound localBinding, hasBound bool) {
+	_ = nowMs
 	bound, hasBound = findBindingByKey(active, nativeKey)
 	if hasBound && bound.PersonaMode == "off" {
 		s.clearEstablishedNative(nativeKey)
 		return false, true, bound, true
 	}
+	if !hasBound && expiredKeys[nativeKey] {
+		s.clearEstablishedNative(nativeKey)
+		return false, false, localBinding{}, false
+	}
+	if hasBound && bound.Scope != "" && bound.Scope != "workspace:general" &&
+		s.scope != "" && s.scope != "workspace:general" && s.scope != bound.Scope {
+		s.clearEstablishedNative(nativeKey)
+		return false, false, localBinding{}, false
+	}
+
 	nativeHostPrefix := sessionKeyHostPrefix(nativeKey)
+	established := s.isEstablishedNative(nativeKey)
 	for _, other := range active {
 		if other.SessionKey != nativeKey && other.AmbientNativeKey == nativeKey {
 			sameHost := nativeHostPrefix != "" && sessionKeyHostPrefix(other.SessionKey) == nativeHostPrefix
-			if !sameHost && s.isEstablishedBefore(nativeKey, other.BoundAt) {
+			if !sameHost && established {
 				// Keep established parent MCP server identity when a nested cross-host CLI starts later.
 				continue
 			}
@@ -181,13 +200,6 @@ func (s *Server) evaluateNativeSessionKey(
 				return false, false, localBinding{}, false
 			}
 		}
-	}
-	if !hasBound && expiredKeys[nativeKey] {
-		return false, false, localBinding{}, false
-	}
-	if hasBound && bound.Scope != "" && bound.Scope != "workspace:general" &&
-		s.scope != "" && s.scope != "workspace:general" && s.scope != bound.Scope {
-		return false, false, localBinding{}, false
 	}
 	if hasBound && bound.Cwd != "" {
 		for _, dir := range []string{s.cwd, parentCwd} {
@@ -201,14 +213,20 @@ func (s *Server) evaluateNativeSessionKey(
 				if other.SessionKey == nativeKey || other.PersonaMode == "off" {
 					continue
 				}
+				sameHost := nativeHostPrefix != "" && sessionKeyHostPrefix(other.SessionKey) == nativeHostPrefix
+				if !sameHost && established {
+					// Keep established parent MCP server identity even when bound.Cwd differs from MCP CWD.
+					continue
+				}
 				if other.activityTime() > bound.activityTime() {
+					s.clearEstablishedNative(nativeKey)
 					return false, false, localBinding{}, false
 				}
 			}
 		}
 	}
 	if hasBound {
-		s.markEstablishedNative(nativeKey, nowMs)
+		s.markEstablishedNative(nativeKey)
 	}
 	return true, false, bound, hasBound
 }
@@ -555,6 +573,9 @@ func mergeLocalBinding(byKey map[string]localBinding, cand localBinding) {
 	curTS := cur.activityTime()
 	switch {
 	case candTS > curTS:
+		if cur.BoundAt > 0 && (cand.BoundAt <= 0 || cur.BoundAt < cand.BoundAt) {
+			cand.BoundAt = cur.BoundAt
+		}
 		if cand.Cwd == "" {
 			cand.Cwd = cur.Cwd
 		}
@@ -605,11 +626,14 @@ func mergeLocalBinding(byKey map[string]localBinding, cand localBinding) {
 		if cand.UpdatedAt > cur.UpdatedAt {
 			cur.UpdatedAt = cand.UpdatedAt
 		}
-		if cand.BoundAt > cur.BoundAt {
+		if cand.BoundAt > 0 && (cur.BoundAt <= 0 || cand.BoundAt < cur.BoundAt) {
 			cur.BoundAt = cand.BoundAt
 		}
 		byKey[cand.SessionKey] = cur
 	default:
+		if cand.BoundAt > 0 && (cur.BoundAt <= 0 || cand.BoundAt < cur.BoundAt) {
+			cur.BoundAt = cand.BoundAt
+		}
 		if cur.Cwd == "" && cand.Cwd != "" {
 			cur.Cwd = cand.Cwd
 		}

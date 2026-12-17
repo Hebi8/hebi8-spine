@@ -161,6 +161,16 @@ func TestStage0BoundaryAwareQuotesAndProvisionalStaleDecidedAtStaysDeferred(t *t
 			Host: "codex", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
 			BoundAt: nowMs - 30*60*1000,
 		},
+		{
+			NodeID: "n23", NodeName: "desk", SessionKey: "codex:english-primary",
+			Host: "codex", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
+			BoundAt: nowMs - 6*60*1000,
+		},
+		{
+			NodeID: "n23", NodeName: "desk", SessionKey: "codex:english-rescue-target",
+			Host: "codex", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
+			BoundAt: nowMs - 5*60*1000,
+		},
 	} {
 		if err := store.UpsertSessionBinding(ctx, tx0, cfg, b); err != nil {
 			t.Fatal(err)
@@ -208,6 +218,14 @@ func TestStage0BoundaryAwareQuotesAndProvisionalStaleDecidedAtStaysDeferred(t *t
 			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "codex:older-discussion"},
 			CreatedAtMs: nowMs - 30*60*1000, UpdatedAtMs: nowMs - 180*1000, MessageCount: 1,
 		},
+		{
+			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "codex:english-primary"},
+			CreatedAtMs: nowMs - 6*60*1000, UpdatedAtMs: nowMs - 2*1000, MessageCount: 2,
+		},
+		{
+			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "codex:english-rescue-target"},
+			CreatedAtMs: nowMs - 5*60*1000, UpdatedAtMs: nowMs - 2*1000, MessageCount: 1,
+		},
 	}
 	fs.messages["n23/antigravity:stale-primary"] = []source.RawMessage{
 		{ID: 1, Seq: 0, Role: "user", Time: nowMs - 20*3600*1000, Text: "昨日旧守护进程会话内容。", Anchor: "h8c://desk/antigravity:stale-primary#id1"},
@@ -225,6 +243,15 @@ func TestStage0BoundaryAwareQuotesAndProvisionalStaleDecidedAtStaysDeferred(t *t
 	// Older candidate has the exact long quote at nowMs - 180s (older than current slot decided_at nowMs - 60s).
 	fs.messages["n23/codex:older-discussion"] = []source.RawMessage{
 		{ID: 5, Seq: 0, Role: "user", Time: nowMs - 180*1000, Text: "统一启用新版双阶段构建缓存校验策略", Anchor: "h8c://desk/codex:older-discussion#id5"},
+	}
+	// Primary session with a valid multi-word English phrase quote inside a longer sentence.
+	fs.messages["n23/codex:english-primary"] = []source.RawMessage{
+		{ID: 6, Seq: 0, Role: "user", Time: nowMs - 8*1000, Text: "Please enable the build cache now.", Anchor: "h8c://desk/codex:english-primary#id6"},
+		{ID: 7, Seq: 1, Role: "assistant", Time: nowMs - 2*1000, Text: "Recorded.", Anchor: "h8c://desk/codex:english-primary#id7"},
+	}
+	// Cross-candidate session with another valid multi-word English phrase quote inside a longer sentence.
+	fs.messages["n23/codex:english-rescue-target"] = []source.RawMessage{
+		{ID: 8, Seq: 0, Role: "user", Time: nowMs - 7*1000, Text: "Always prefer persistent worker builds in CI.", Anchor: "h8c://desk/codex:english-rescue-target#id8"},
 	}
 
 	// Op 1: Stale primary + HumanQuote="OK" + assistant mentioning pref:short-ok-guard -> MUST NOT match "look"!
@@ -291,12 +318,54 @@ func TestStage0BoundaryAwareQuotesAndProvisionalStaleDecidedAtStaysDeferred(t *t
 		t.Fatal(err)
 	}
 
+	// Op 4: Primary session with valid multi-word English phrase quote ("enable the build cache" in "Please enable the build cache now.") -> MUST apply!
+	engPrimaryPayload, err := outbox.MarshalPayload(outbox.RulePayload{
+		SlotKey:         "pref:english-multiword-primary",
+		Domain:          "work",
+		Category:        "preference",
+		ScopeFilter:     "*",
+		Statement:       "启用构建缓存加速编译",
+		AuthorityAnchor: "h8c://desk/codex:english-primary@t1797404996000",
+		DecidedAt:       nowMs - 4*1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+		V: 1, OpID: "op_english_multiword_primary", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		NodeID: "n23", SessionKey: "codex:english-primary", CreatedAt: nowMs - 4*1000,
+		HumanQuote: "enable the build cache", Payload: engPrimaryPayload,
+	}, nowMs-3*1000); err != nil {
+		t.Fatal(err)
+	}
+
+	// Op 5: Stale primary + valid multi-word English phrase quote ("prefer persistent worker builds") -> MUST rescue from codex:english-rescue-target!
+	engRescuePayload, err := outbox.MarshalPayload(outbox.RulePayload{
+		SlotKey:         "pref:english-multiword-rescue",
+		Domain:          "work",
+		Category:        "preference",
+		ScopeFilter:     "*",
+		Statement:       "持续集成优先使用持久化工作节点构建",
+		AuthorityAnchor: "h8c://desk/antigravity:stale-primary@t1797404996500",
+		DecidedAt:       nowMs - 3500,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+		V: 1, OpID: "op_english_multiword_rescue", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		NodeID: "n23", SessionKey: "antigravity:stale-primary", CreatedAt: nowMs - 3500,
+		HumanQuote: "prefer persistent worker builds", Payload: engRescuePayload,
+	}, nowMs-3*1000); err != nil {
+		t.Fatal(err)
+	}
+
 	res1, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
 	if err != nil {
 		t.Fatalf("stage0 pass 1: %v", err)
 	}
-	if res1.Stage0Applied != 0 || res1.Stage0Rejected != 0 || res1.Stage0Deferred != 3 {
-		t.Fatalf("expected all 3 ops to remain safely deferred (0 applied, 0 rejected), got %+v", res1)
+	if res1.Stage0Applied != 2 || res1.Stage0Backbound != 2 || res1.Stage0Rejected != 0 || res1.Stage0Deferred != 3 {
+		t.Fatalf("expected 2 multi-word English ops applied and 3 unsafe/stale ops safely deferred (0 rejected), got %+v", res1)
 	}
 
 	// Now antigravity:pending-primary transcript arrives at nowMs - 10s (> existing decided_at nowMs - 60s):
@@ -322,12 +391,21 @@ func TestStage0BoundaryAwareQuotesAndProvisionalStaleDecidedAtStaysDeferred(t *t
 		t.Fatal(err)
 	}
 	defer w.Close()
-	var stmt, anchor string
-	if err := w.DB().QueryRowContext(ctx, `SELECT statement, authority_anchor FROM slot_rules WHERE slot_key = 'pref:cache-validation-mode'`).Scan(&stmt, &anchor); err != nil {
-		t.Fatal(err)
-	}
-	if stmt != "统一启用新版双阶段构建缓存校验策略" || anchor != "h8c://desk/antigravity:pending-primary#id99" {
-		t.Fatalf("unexpected final slot_rule state: stmt=%q anchor=%q", stmt, anchor)
+	for _, want := range []struct {
+		slot   string
+		anchor string
+	}{
+		{"pref:cache-validation-mode", "h8c://desk/antigravity:pending-primary#id99"},
+		{"pref:english-multiword-primary", "h8c://desk/codex:english-primary#id6"},
+		{"pref:english-multiword-rescue", "h8c://desk/codex:english-rescue-target#id8"},
+	} {
+		var anchor string
+		if err := w.DB().QueryRowContext(ctx, `SELECT authority_anchor FROM slot_rules WHERE slot_key = ?`, want.slot).Scan(&anchor); err != nil {
+			t.Fatalf("query %s: %v", want.slot, err)
+		}
+		if anchor != want.anchor {
+			t.Fatalf("%s: expected anchor %q, got %q", want.slot, want.anchor, anchor)
+		}
 	}
 }
 

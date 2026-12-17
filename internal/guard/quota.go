@@ -242,6 +242,38 @@ func NormalizeQuote(s string) string {
 	return b.String()
 }
 
+// NormalizeQuoteBoundary applies the same Unicode NFKC normalization, quote-mark stripping,
+// and lowercasing as NormalizeQuote, while preserving a single ASCII space whenever whitespace
+// separates two ASCII alphanumeric runes. This preserves multi-word English phrase boundaries
+// (e.g. "enable the build cache" inside "Please enable the build cache now.") while keeping
+// whitespace-tolerant CJK and mixed CJK/ASCII quote matching intact.
+func NormalizeQuoteBoundary(s string) string {
+	nfkc := norm.NFKC.String(s)
+	var b strings.Builder
+	b.Grow(len(nfkc))
+	lastASCIIAlnum := false
+	sawSpace := false
+	for _, r := range nfkc {
+		if unicode.IsSpace(r) {
+			sawSpace = true
+			continue
+		}
+		switch r {
+		case '"', '\'', '`', '「', '」', '『', '』', '“', '”', '‘', '’':
+			continue
+		}
+		lr := unicode.ToLower(r)
+		curASCIIAlnum := (lr >= 'a' && lr <= 'z') || (lr >= '0' && lr <= '9')
+		if sawSpace && lastASCIIAlnum && curASCIIAlnum {
+			b.WriteByte(' ')
+		}
+		b.WriteRune(lr)
+		lastASCIIAlnum = curASCIIAlnum
+		sawSpace = false
+	}
+	return b.String()
+}
+
 // NormalizeTriggerKey normalizes mark trigger keys to lowercase kebab-case preserving namespace prefix.
 func NormalizeTriggerKey(key string) string {
 	key = strings.TrimSpace(strings.ToLower(key))
