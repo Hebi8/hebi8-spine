@@ -91,13 +91,13 @@ details pre { margin: 8px 0; font-size: 12px }
 .file-head label { color: var(--ink); font-size: 14px; font-weight: 500 }
 .file-head output { margin-left: auto; color: var(--muted) }
 textarea { min-height: 108px; resize: vertical; font-size: 13px; line-height: 1.7; padding: 11px 14px; display: block }
-#queue { display: block; margin-top: 14px }
+#queue { display: block; margin-top: 14px; overflow-wrap: anywhere }
 #bootstrap { margin-top: 24px; border-top: 1px solid var(--line) }
 #bootstrapPrompt { padding: 14px 18px; font-size: 12px; text-wrap: balance; color: #cedbd7 }
 #bootstrap nav { display: flex; flex-wrap: wrap; gap: 8px 32px; margin-top: 14px; font-size: 13px; color: var(--muted) }
 #bootstrap a { color: var(--accent); text-underline-offset: 3px; text-decoration-color: var(--line) }
 #bootstrap a:hover { text-decoration-color: currentColor }
-#toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); width: max-content; max-width: min(94%, 640px); background: #20342f; color: var(--accent); border: 1px solid #426654; border-radius: 9px; padding: 9px 18px; overflow-wrap: anywhere; box-shadow: 0 8px 25px #0004 }
+#toast { pointer-events: none; white-space: pre-line; position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); width: max-content; max-width: min(94%, 640px); background: #20342f; color: var(--accent); border: 1px solid #426654; border-radius: 9px; padding: 9px 18px; overflow-wrap: anywhere; box-shadow: 0 8px 25px #0004 }
 .error, #pairError { color: var(--error) !important }
 #pair { max-width: 420px; margin: clamp(60px,16vh,200px) auto }
 .eyebrow { color: var(--accent); letter-spacing: 2px }
@@ -129,6 +129,7 @@ code { padding: 3px 6px; color: var(--ink); background: var(--field); border-rad
   #actions { flex-wrap: wrap; gap: 5px }
 }
 @media (max-width: 560px) {
+  #toast { bottom: 8px; padding: 7px 12px; font-size: 13px }
   body { padding-inline: 16px }
   .row, .controls { grid-template-columns: 1fr 1fr }
   .identity { grid-column: 1 }

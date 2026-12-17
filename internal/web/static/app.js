@@ -6,7 +6,10 @@ const names = {gemini: "Gemini", chatgpt: "ChatGPT", claude: "Claude", "*": "所
 const storageKey = "h8s.web.token";
 let token = localStorage.getItem(storageKey);
 const queueKey = "h8s.web.pending";
-const pending = new Set((sessionStorage.getItem(queueKey) || "").split(" ").filter(Boolean));
+const savedQueue = sessionStorage.getItem(queueKey) || "";
+// Existing tabs may still have the old space-separated list of IDs.
+const pending = new Map(savedQueue.startsWith("[") ? JSON.parse(savedQueue) :
+  savedQueue.split(" ").filter(Boolean).map(id => [id, "操作 " + id.slice(-6)]));
 let selected, previewTimer, toastTimer;
 let renderId = 0;
 let stateId = 0;
@@ -31,26 +34,38 @@ function notice(message, error = false) {
 
 const report = error => notice(error.message, true);
 
+function saveQueue() {
+  sessionStorage.setItem(queueKey, JSON.stringify([...pending]));
+}
+
 function trackWrite(result, label) {
   if (result.unchanged) return notice("本机内容未变");
-  pending.add(result.op_id);
-  sessionStorage.setItem(queueKey, [...pending].join(" "));
+  pending.set(result.op_id, label);
+  saveQueue();
   notice(label + "已在本机排队，等待账本确认");
 }
 
-function showReceipts(receipts) {
-  let applied = 0, rejected = 0;
+function showReceipts({receipts, pending_outbox}) {
+  const updates = [];
+  let failed = false;
   for (const [id, status] of Object.entries(receipts)) {
-    if (!pending.delete(id)) continue;
-    if (status === "applied") applied++;
-    if (status === "rejected") rejected++;
+    if (!pending.has(id) || (status !== "applied" && status !== "rejected")) continue;
+    const label = pending.get(id);
+    pending.delete(id);
+    if (status === "applied") updates.push(label + "已确认");
+    else {
+      failed = true;
+      updates.push("账本未接受" + label);
+    }
   }
-  if (!applied && !rejected) return;
-  sessionStorage.setItem(queueKey, [...pending].join(" "));
-  const parts = [];
-  if (applied) parts.push(`已应用 ${applied} 项`);
-  if (rejected) parts.push(`已拒绝 ${rejected} 项`);
-  notice("账本回执 · " + parts.join("，"), rejected > 0);
+  const waiting = [...pending.values()].reverse().join("、");
+  $("#queue").textContent = pending_outbox ?
+    [`${pending_outbox} 项已在本机排队，等待账本确认`, waiting].filter(Boolean).join(" · ") : "";
+  if (!updates.length) return;
+  saveQueue();
+  // Never replace a newer queued action with an earlier action's receipt.
+  if (waiting) updates.unshift(waiting + "仍在本机排队");
+  notice(updates.join("\n"), failed);
 }
 
 function domainOptions(select, domains, value) {
@@ -162,7 +177,8 @@ function renderProposals(list) {
         const result = await request("proposals/verdict", "POST", {
           target_id: p.id, verdict: button.value, expected_created_at: p.created_at,
         });
-        trackWrite(result, "审批");
+        const decision = button.value === "reject" ? "驳回" : "同意";
+        trackWrite(result, `提案「${p.target_key || p.id}」的${decision}决定`);
         await refresh();
       } catch (error) {
         report(error);
@@ -208,7 +224,7 @@ function renderCore({core, quotas}) {
         base.content = area.value.trim();
         base.updated_at = res.updated_at;
         area.defaultValue = area.value = base.content;
-        trackWrite(res, "心核修改");
+        trackWrite(res, `心核 ${name} 修改`);
         await refresh();
       } catch (error) {
         report(error);
@@ -226,12 +242,11 @@ function renderCore({core, quotas}) {
 async function refresh() {
   const id = ++stateId;
   const params = new URLSearchParams();
-  for (const op of pending) params.append("op_id", op);
+  for (const op of pending.keys()) params.append("op_id", op);
   const state = await request(pending.size ? "state?" + params : "state");
   if (stateId !== id) return;
   $("#status").textContent = "已连接 · rev " + state.snapshot_rev;
-  $("#queue").textContent = state.pending_outbox ? `${state.pending_outbox} 项已在本机排队，等待账本确认` : "";
-  showReceipts(state.receipts);
+  showReceipts(state);
   domainOptions($("#domain"), state.domains, $("#domain").value);
   renderRoutes(state);
   renderProposals(state.proposals);

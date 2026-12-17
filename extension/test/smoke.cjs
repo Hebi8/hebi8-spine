@@ -340,30 +340,71 @@ async function smoke(dir) {
       const xml = document.querySelector("#xml").textContent;
       return xml.includes('mode="worker"') && xml.includes("craft:ink") && !xml.includes("Local test opening");
     });
-    await ui.fill("#self","Always verify.");
+    await ui.setViewportSize({width:320,height:568});
+    await ui.fill("#self","First change.");
     await ui.locator(".file").first().locator("button").click();
-    await until(async () => (await state()).core["self.md"].content === "Always verify.","core outbox");
+    await until(async () => (await ui.textContent("#queue")).includes("self.md"), "core outbox");
+    // Install just the first write. The next approval is still queued when
+    // this page learns the outcome of that previous edit.
+    assert.equal(JSON.parse(cli("compile","--stage0-only","--json")).stage0_applied,1);
     const proposal = key => ui.locator("article").filter({hasText:"Approve " + key});
     await proposal("keep").locator("summary").click();
     await proposal("keep").getByText("同意").click();
     await proposal("keep").waitFor({state:"detached"});
+    const mixed = await ui.textContent("#toast");
+    assert.match(mixed, /心核 self\.md 修改已确认/);
+    assert.match(mixed, /「keep」的同意决定仍在本机排队/);
+    assert.doesNotMatch(mixed, /同意决定已确认/);
+    assert.match(await ui.textContent("#queue"), /同意决定/);
+    assert.ok(await ui.locator("#toast").isVisible());
+    assert.ok(await ui.locator("#toast").evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight &&
+        el.scrollWidth <= el.clientWidth && getComputedStyle(el).pointerEvents === "none";
+    }));
+    assert.ok(await ui.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await ui.fill("#self","Always verify.");
+    await ui.locator(".file").first().locator("button").click();
+    await until(async () => (await state()).core["self.md"].content === "Always verify.","second core outbox");
     await proposal("skip").getByText("驳回").click();
     await ui.waitForSelector("#proposals .empty");
     assert.equal((await state()).pending_outbox,3);
     await until(async () => (await ui.textContent("#queue")).includes("3 项已在本机排队"),"local queue");
     assert.match(await ui.textContent("#toast"),/等待账本确认/);
+    await ui.reload();
+    await until(async () => (await ui.textContent("#queue")).includes("驳回决定"), "pending labels after reload");
+    assert.match(await ui.textContent("#queue"), /同意决定/);
     const result = JSON.parse(cli("compile","--stage0-only","--json"));
     assert.equal(result.stage0_applied,3);
     assert.equal((await state()).pending_outbox,0);
     await ui.click("#refresh");
-    await until(async () => (await ui.textContent("#toast")).includes("已应用 3 项"), "ledger receipts");
+    await until(async () => (await ui.textContent("#toast")).includes("驳回决定已确认"), "ledger receipts");
+    const final = await ui.textContent("#toast");
+    assert.match(final, /「skip」的驳回决定已确认/);
+    assert.match(final, /「keep」的同意决定已确认/);
+    assert.match(final, /心核 self\.md 修改已确认/);
+    assert.doesNotMatch(final, /排队|已应用/);
+    assert.ok(await ui.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     assert.equal(await ui.textContent("#queue"),"");
     await ui.selectOption("#mode","interactive");
     await ui.waitForFunction(() => document.querySelector("#xml").textContent.includes("Use keep"));
     assert.ok(!(await ui.innerText("#xml")).includes("Use skip"));
+    // Distinguish a rejected operation from a successfully recorded
+    // decision to reject a proposal, without touching the service ledger.
+    await ui.route("**/api/v1/core", route => route.fulfill({
+      json:{op_id:"example-reject",status:"queued",updated_at:Date.now()},
+    }), {times:1});
+    await ui.route("**/api/v1/state?op_id=example-reject", async route => route.fulfill({
+      json:{...await state(),receipts:{"example-reject":"rejected"}},
+    }), {times:1});
+    await ui.fill("#self","Rejected change.");
+    await ui.locator(".file").first().locator("button").click();
+    await until(async () => (await ui.textContent("#toast")).includes("账本未接受心核 self.md 修改"),"rejected operation");
+    assert.ok(await ui.locator("#toast").evaluate(el => el.classList.contains("error")));
+    assert.equal(await ui.inputValue("#self"),"Always verify.");
     await ui.setViewportSize({width:390,height:844});
     assert.ok(await ui.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    console.log("Popup, pairing, routing, worker preview, core edit, verdicts, compile, narrow layout OK");
+    console.log("Popup, pairing, routing, worker preview, mixed receipts, verdicts, compile, 320px layout OK");
 
     const chat = await ctx.newPage();
     await chat.addInitScript(() => {

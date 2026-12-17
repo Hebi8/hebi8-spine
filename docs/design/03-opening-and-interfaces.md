@@ -346,7 +346,7 @@
 
 **规则叠加**。待核写入必须同时有权访问原槽位和目标域，包括已撤回和其他会话排队中的槽位。即使获准换域，旧域的历史正文也不进入新域。
 
-**回执语义**。写入返回的 `queued` 仅表示本地队列追加成功。`accepted_ops` 统计本轮真正新建的收件箱文件。单机同步在取得 `compile.lock` 后先查 `processed_ops`，仅未终结的 MCP 写入需要入箱。重复上传不覆盖首次收件时间，不重复计数，已终结的操作不能重新入箱。只有本机已安装快照中的 `processed_ops` 才能确认 `applied` 或 `rejected`。CLI `record --apply` 同步后查询本次 ID，尚无终态时仍显示 `queued`。工作台通过 `GET /api/v1/state?op_id=…` 查询指定回执，展示与当前快照一致的结果。
+**回执语义**。写入返回的 `queued` 仅表示本地队列追加成功。`accepted_ops` 统计本轮真正新建的收件箱文件。单机同步在取得 `compile.lock` 后先查 `processed_ops`，仅未终结的 MCP 写入需要入箱。重复上传不覆盖首次收件时间，不重复计数，已终结的操作不能重新入箱。只有本机已安装快照中的 `processed_ops` 才能确认 `applied` 或 `rejected`。CLI `record --apply` 同步后查询本次 ID，尚无终态时仍显示 `queued`。工作台通过 `GET /api/v1/state?op_id=…` 查询指定回执，将已确认、账本拒收和本机仍排队的对象合并显示。提案的操作回执指向所提交的同意或驳回决定。
 
 #### C. 常驻进程无锁线性一致读序（`h8s mcp` 与嵌入式 `pkg/spine` 强制遵循）
 因为后台 `h8s sync` 的操作顺序是「① `os.Rename` 换入含新 `op` 的 `snapshot.db` → ② 原子清理 `outbox.jsonl` 中对应的 `op`」，常驻进程每次读请求必须按**严格反序**执行三步读取，无需与后台 `sync` 争锁即可彻底消除切换瞬间的短暂失忆：
