@@ -171,25 +171,37 @@ func (p queuedRecord) matchesInput(input string) bool {
 func (p queuedRecord) matchesCall(op outbox.Op, raw source.ToolCall) (match, conflict bool) {
 	c := unpackMCPTool(raw)
 	isRecord := recordTool.MatchString(strings.TrimSpace(c.Tool))
-	if c.Truncated {
-		// A clipped bridge input may have lost the tool name. By contrast
-		// shell, file and identifiable recall output can never be evidence.
-		return false, !c.Error && (isRecord || strings.EqualFold(strings.TrimSpace(c.Tool), "call_mcp_tool"))
+	sameCall := op.BoundCaller() && op.Caller.CallIDHash != "" && op.Caller.CallIDHash == outbox.CallIDHash(c.Call)
+	unknownBridge := c.Truncated && strings.EqualFold(strings.TrimSpace(c.Tool), "call_mcp_tool")
+	if c.Error || (!isRecord && !unknownBridge) {
+		return false, sameCall
 	}
-	if !isRecord || c.Error {
-		return false, false
+	if c.Truncated {
+		// Input and output share the cut flag. A complete result can
+		// exclude this call, but cannot authorize a write.
+		if sameCall || strings.Contains(c.Output, op.OpID) {
+			return false, true
+		}
+		body := receiptBody(c.Output, true)
+		var result struct {
+			OpID string `json:"op_id"`
+		}
+		if len(body) == 0 || body[0] != '{' || json.Unmarshal(body, &result) != nil {
+			return false, true
+		}
+		return false, result.OpID == op.OpID || (isRecord && result.OpID == "")
 	}
 	if strings.TrimSpace(c.Output) == "" {
 		// Optional native adapter contract: an exact per-call ID, independently
 		// supplied by the host protocol and the archive, in a bound session only.
-		if !op.BoundCaller() || op.Caller.CallIDHash == "" || op.Caller.CallIDHash != outbox.CallIDHash(c.Call) {
+		if !sameCall {
 			return false, false
 		}
 		ok := p.matchesInput(c.Input)
 		return ok, !ok
 	}
 	if !strings.Contains(c.Output, op.OpID) {
-		return false, false
+		return false, sameCall
 	}
 	body := receiptBody(c.Output, strings.EqualFold(strings.TrimSpace(raw.Tool), "call_mcp_tool"))
 	var receipt struct {

@@ -211,7 +211,8 @@ func TestColdReceiptSearchAndRouting(t *testing.T) {
 }
 
 func TestRecordDeadlineAndSourceRestrictions(t *testing.T) {
-	for _, kind := range []string{"handoff", "timeout", "off", "forgotten", "worker", "spawned", "forwarded", "later-only", "repeated", "outside-domain", "native-call-id", "late-off", "wrong-call-id", "plain-quote", "exec", "wait", "unrelated", "cut-record", "cut-wrapper", "cut-approval", "dropped-record"} {
+	for _, kind := range []string{"handoff", "timeout", "off", "forgotten", "worker", "spawned", "forwarded", "later-only", "repeated", "outside-domain", "native-call-id", "late-off", "wrong-call-id", "plain-quote", "exec", "wait", "unrelated", "cut-record", "cut-wrapper", "cut-approval", "dropped-record",
+		"other-results", "partial-result", "clipped-current", "clipped-id-conflict", "native-id-conflict"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx := t.Context()
 			paths, cfg := setupTestEnv(t)
@@ -252,6 +253,7 @@ func TestRecordDeadlineAndSourceRestrictions(t *testing.T) {
 			}
 			ms := []source.RawMessage{msg(1, "user", exampleQuote), msg(2, "assistant", ""), msg(3, "user", exampleQuote)}
 			ms[1].Calls = []source.ToolCall{call}
+			const other = `{"op_id":"op_111111111111111111111111"}`
 			switch kind {
 			case "exec", "wait":
 				ms[1].Calls[0].Tool = kind
@@ -263,6 +265,18 @@ func TestRecordDeadlineAndSourceRestrictions(t *testing.T) {
 					ms[i].Anchor = source.FormatH8CAnchor("desk", exampleNode, key, ms[i].ID)
 				}
 				ms[2].Calls = append(ms[2].Calls, source.ToolCall{Tool: "call_mcp_tool", Input: `{"ToolName":"h8s_recall"}`, Truncated: true})
+			case "other-results":
+				// Clipping a long input also sets Truncated on a complete output.
+				ms[1].Calls = append(ms[1].Calls,
+					source.ToolCall{Tool: "call_mcp_tool", Input: `{"Arguments":`, Output: `{"session_id":"another"}`, Truncated: true},
+					source.ToolCall{Tool: "h8s_record", Output: other, Truncated: true},
+					source.ToolCall{Tool: "call_mcp_tool", Input: `{"ToolName":`, Output: "Completed\n" + other, Truncated: true})
+			case "partial-result":
+				ms[1].Calls = append(ms[1].Calls, source.ToolCall{Tool: "call_mcp_tool", Output: `{"op_`, Truncated: true})
+			case "clipped-current":
+				ms[1].Calls = append(ms[1].Calls, source.ToolCall{Tool: "call_mcp_tool", Output: call.Output, Truncated: true})
+			case "clipped-id-conflict", "native-id-conflict":
+				ms[1].Calls = append(ms[1].Calls, source.ToolCall{Tool: "h8s_record", Call: callID, Input: input, Output: other, Truncated: kind == "clipped-id-conflict"})
 			case "cut-record":
 				ms[1].Calls[0].Truncated = true
 			case "cut-wrapper":
@@ -316,11 +330,12 @@ func TestRecordDeadlineAndSourceRestrictions(t *testing.T) {
 			}
 			entry, ok := seen[res.OpID]
 			switch kind {
-			case "plain-quote", "wrong-call-id", "exec", "wait", "cut-record", "cut-wrapper", "cut-approval", "dropped-record":
+			case "plain-quote", "wrong-call-id", "exec", "wait", "cut-record", "cut-wrapper", "cut-approval", "dropped-record",
+				"partial-result", "clipped-current", "clipped-id-conflict", "native-id-conflict":
 				if ok || outcome.Stage0Deferred != 1 {
 					t.Fatalf("unproven call became final: %+v", entry)
 				}
-			case "handoff", "repeated", "native-call-id", "late-off", "unrelated":
+			case "handoff", "repeated", "native-call-id", "late-off", "unrelated", "other-results":
 				if entry.Status != "applied" {
 					t.Fatalf("valid call rejected: %+v", entry)
 				}
