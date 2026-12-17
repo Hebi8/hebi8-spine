@@ -161,7 +161,15 @@ func (v *recordVerifier) verify(ctx context.Context, tx *sql.Tx, it outbox.Inbox
 	if op.Caller != nil && (op.Caller.PersonaMode == "off" || op.Caller.PersonaMode == "worker" && !handoff) {
 		return op, "source_not_allowed", nil
 	}
-	if op.SessionKey != "mcp:default" {
+	if op.BoundCaller() {
+		var closed int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM processed_ops WHERE op_id=? AND status='applied'`, op.ClosingID()).Scan(&closed)
+		if err == nil {
+			return op, "source_not_allowed", nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return op, "", err
+		}
 		b, blocked, err := v.binding(ctx, tx, source.SessionRef{NodeID: op.NodeID, NodeName: nodeName, SessionKey: op.SessionKey}, forgotten)
 		if err != nil {
 			return op, "", err

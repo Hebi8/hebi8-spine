@@ -721,7 +721,7 @@ ORDER BY created_at DESC, id ASC`)
 			for _, op := range ops {
 				ids = append(ids, op.OpID)
 				if op.Origin == outbox.OriginMCP && op.BoundCaller() {
-					ids = append(ids, outbox.DeterministicBindOpID(op.NodeID, op.SessionKey, "off"))
+					ids = append(ids, op.ClosingID())
 				}
 			}
 			raw, err := json.Marshal(append(ids, receiptIDs...))
@@ -811,7 +811,7 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 			if !op.BoundCaller() || op.Caller.PersonaMode != "interactive" || op.Kind == outbox.KindHandoff {
 				continue
 			}
-			off := outbox.DeterministicBindOpID(op.NodeID, op.SessionKey, "off")
+			off := op.ClosingID()
 			if binds[off] || st.ProcessedOps[off].Status == "applied" {
 				continue
 			}

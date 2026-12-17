@@ -393,3 +393,88 @@ func TestSameNativeKeyKeepsTheHookAtCallTime(t *testing.T) {
 		}
 	}
 }
+func TestClosingRetiresOnlyThatPendingGeneration(t *testing.T) {
+	ctx := t.Context()
+	paths, cfg := setupTestEnv(t)
+	cfg.NodeID, cfg.NodeName = exampleNode, "desk"
+	cfg.Sync.Transport = config.SyncTransportLocal
+	r := spine.NewReader(paths, cfg)
+	defer r.Close()
+	const key = "codex:reopen"
+	now := time.UnixMilli(exampleTime)
+	bind := func(mode string) {
+		t.Helper()
+		now = now.Add(time.Second)
+		if _, err := hook.Run(ctx, paths, cfg, r, hook.Options{Host: hook.HostCodex, ScopeFlag: "repo:example/team", Now: now, DisableSpawnSync: true,
+			Getenv: func(k string) string {
+				if k == "H8S_MODE" {
+					return mode
+				}
+				if k == "HEBI8XC_DIR" {
+					return filepath.Join(paths.DataDir, "empty")
+				}
+				return ""
+			},
+			Stdin: strings.NewReader(`{"session_id":"reopen"}`),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fs := newFakeSource()
+	var ids []string
+	var messages []source.RawMessage
+	for i := range 2 {
+		bind("interactive")
+		name := fmt.Sprintf("note-%d", i)
+		a := record.Request{Action: "note", Title: name, Decision: exampleQuote, HumanQuote: exampleQuote, Scope: "repo:example/team", Domain: "work"}
+		input := jsonText(t, a)
+		a.Origin, a.SessionKey, a.NodeID, a.NodeName, a.NowMs = outbox.OriginMCP, key, exampleNode, "desk", now.UnixMilli()
+		a.Caller = fixtureCaller()
+		a.Caller.Generation = i
+		a.Caller.Scope = a.Scope
+		res, err := record.Execute(ctx, paths, cfg, r, a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, res.OpID)
+		id := int64(2*i + 1)
+		messages = append(messages,
+			source.RawMessage{ID: id, Seq: id - 1, Time: a.NowMs - 1, Role: "user", Text: exampleQuote, Anchor: source.FormatH8CAnchor("desk", exampleNode, key, id)},
+			source.RawMessage{ID: id + 1, Seq: id, Time: a.NowMs, Role: "assistant", Anchor: source.FormatH8CAnchor("desk", exampleNode, key, id+1), Calls: []source.ToolCall{{Tool: "h8s_record", Input: input, Output: jsonText(t, res)}}},
+		)
+		if i == 0 {
+			bind("off")
+		}
+		if _, err := syncer.RunWithOptions(ctx, paths, cfg, syncer.RunOptions{NowMs: now.UnixMilli()}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fs.messages[exampleNode+"/"+key] = messages
+	run := func() {
+		t.Helper()
+		if _, err := compile.Run(ctx, paths, cfg, compile.Options{Reader: fs, Stage0Only: true, NowMs: now.UnixMilli() + 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run()
+	st, err := r.LoadState(ctx, now.UnixMilli())
+	if err != nil || len(st.EventNotes) != 1 || st.EventNotes[0].Title != "note-1" || st.ProcessedOps[ids[0]].Status != "rejected" || st.ProcessedOps[ids[1]].Status != "applied" {
+		t.Fatalf("generation replay: %+v %v", st, err)
+	}
+	// This close erases already published content. A subsequent reopen cannot
+	// remove that tombstone or republish the erased note.
+	bind("off")
+	run()
+	bind("interactive")
+	run()
+	w, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	var tombstones, redacted int
+	err = w.DB().QueryRow(`SELECT (SELECT count(*) FROM tombstones), (SELECT count(*) FROM event_notes WHERE redacted=1 AND title='[redacted]')`).Scan(&tombstones, &redacted)
+	if err != nil || tombstones == 0 || redacted != 1 {
+		t.Fatal(tombstones, redacted, err)
+	}
+}

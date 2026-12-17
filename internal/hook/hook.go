@@ -160,34 +160,32 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 
 	// Deterministic bind op_id + lock-free dedup against outbox.jsonl and snapshot.db(processed_ops).
 	if sessionKey != "" {
-		bindOpID := outbox.DeterministicBindOpID(node.NodeID, sessionKey, personaMode)
-		out.BindOpID = bindOpID
-
-		exists, derr := reader.HasOpIDLockFree(ctx, bindOpID)
-		if derr != nil {
-			return out, derr
-		}
-		// The stable ID proves that the key was seen, not that this Hook's
-		// destination is still the one held by the compiler. Re-entering
-		// unchanged stays lock-free. A changed or evicted binding needs a
-		// distinct operation, including when a domain later switches back.
-		if exists && personaMode != "off" && paths.CacheDir != "" {
+		var previous outbox.RecentSession
+		if paths.CacheDir != "" {
 			recent, _ := outbox.ReadRecentSessions(paths.RecentSessionsFile())
-			same := false
 			for _, b := range recent {
 				if b.NodeID == node.NodeID && b.SessionKey == sessionKey {
-					same = b.Scope == scopeInfo.Scope && b.Domain == domain && b.PersonaMode == personaMode
+					previous = b
 					break
 				}
 			}
-			if !same {
-				bindOpID = outbox.NewOpID("bind")
-				out.BindOpID = bindOpID
-				exists = false
-			}
 		}
+		generation, exists, err := bindingGeneration(ctx, reader, node.NodeID, sessionKey, personaMode, previous)
+		if err != nil {
+			return out, err
+		}
+		bindOpID := outbox.BindingID(node.NodeID, sessionKey, personaMode, generation)
+		// Route changes within the same active period do not invalidate
+		// earlier pending writes. Only the matching off receipt does.
+		if exists && personaMode != "off" && paths.CacheDir != "" &&
+			(previous.Scope != scopeInfo.Scope || previous.Domain != domain || previous.PersonaMode != personaMode) {
+			bindOpID = outbox.NewOpID("bind")
+			exists = false
+		}
+		out.BindOpID = bindOpID
 		if !exists {
 			payload, err := outbox.MarshalPayload(outbox.SessionBindPayload{
+				Generation:    generation,
 				NodeID:        node.NodeID,
 				NodeName:      node.NodeName,
 				SessionKey:    sessionKey,
@@ -227,6 +225,7 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 				ambientNativeKey = ""
 			}
 			_ = outbox.UpsertRecentSession(paths.RecentSessionsLock(), paths.RecentSessionsFile(), outbox.RecentSession{
+				Generation:       generation,
 				NodeID:           node.NodeID,
 				NodeName:         node.NodeName,
 				SessionKey:       sessionKey,
@@ -291,6 +290,42 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 		out.OutputBytes = n
 	}
 	return out, nil
+}
+
+// A generation ends at its deterministic off receipt. Resume from the
+// local hint where possible. After eviction, the same IDs in outbox and
+// processed_ops reconstruct the sequence without relying on wall time.
+func bindingGeneration(ctx context.Context, r *spine.Reader, node, key, mode string, prev outbox.RecentSession) (int, bool, error) {
+	has := func(mode string, n int) (bool, error) {
+		return r.HasOpIDLockFree(ctx, outbox.BindingID(node, key, mode, n))
+	}
+	g := prev.Generation
+	for {
+		closed, err := has("off", g)
+		if err != nil {
+			return 0, false, err
+		}
+		if !closed {
+			break
+		}
+		g++
+	}
+	if mode != "off" {
+		seen, err := has(mode, g)
+		return g, seen, err
+	}
+	if g > 0 && (prev.SessionKey == "" || prev.PersonaMode == "off") {
+		// A repeated close stays in the last closed generation unless an
+		// active binding was published since then (e.g. after cache eviction).
+		opened, err := has("interactive", g)
+		if err == nil && !opened {
+			opened, err = has("worker", g)
+		}
+		if err != nil || !opened {
+			return g - 1, true, err
+		}
+	}
+	return g, false, nil
 }
 
 func resolveHookCwd(cwdFlag string, env StdinEnvelope, getenv func(string) string) string {

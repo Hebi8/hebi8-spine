@@ -42,7 +42,7 @@ func (s *Server) localBindings() (map[string]outbox.RecentSession, error) {
 		}
 		b.UpdatedAt = max(b.BoundAt, b.UpdatedAt)
 		old, ok := entries[b.SessionKey]
-		if !ok || b.UpdatedAt > old.UpdatedAt || b.UpdatedAt == old.UpdatedAt && old.PersonaMode != "off" {
+		if !ok || b.UpdatedAt > old.UpdatedAt || b.UpdatedAt == old.UpdatedAt && (b.PersonaMode == "off" || old.PersonaMode != "off") {
 			entries[b.SessionKey] = b
 		}
 	}
@@ -52,7 +52,7 @@ func (s *Server) localBindings() (map[string]outbox.RecentSession, error) {
 		}
 		var p outbox.SessionBindPayload
 		if json.Unmarshal(op.Payload, &p) == nil {
-			add(outbox.RecentSession{NodeID: p.NodeID, SessionKey: p.SessionKey, HostSessionID: p.HostSessionID,
+			add(outbox.RecentSession{Generation: p.Generation, NodeID: p.NodeID, SessionKey: p.SessionKey, HostSessionID: p.HostSessionID,
 				Scope: p.Scope, Domain: p.Domain, PersonaMode: p.PersonaMode, BoundAt: p.BoundAt})
 		}
 	}
@@ -190,7 +190,7 @@ func (s *Server) captureLaunchLimit() {
 		return
 	}
 	if b.PersonaMode == "off" {
-		s.off = true
+		s.closed = &b
 		return
 	}
 	if b.Scope != "" {
@@ -205,8 +205,7 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 	defer s.mu.Unlock()
 	var c caller
 	mode := strings.ToLower(strings.TrimSpace(s.getenv("H8S_MODE")))
-	if s.off || mode == "off" {
-		s.off = true
+	if mode == "off" {
 		return c, errOff
 	}
 	entries, err := s.localBindings()
@@ -214,7 +213,7 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 		return c, err
 	}
 	if prev := entries[s.pinned]; prev.PersonaMode == "off" {
-		s.off = true
+		s.closed = &prev
 		return c, errOff
 	}
 	sig := host.Identify(s.cfg, s.getenv, s.opts.LauncherID)
@@ -223,11 +222,19 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 		return c, err
 	}
 	if b.PersonaMode == "off" {
-		s.off = true
+		s.closed = &b
 		return c, errOff
 	}
 	if b.SessionKey != "" && (b.UpdatedAt < nowMs-recentBindingWindowMs || b.UpdatedAt > nowMs+120000) {
 		b = outbox.RecentSession{}
+	}
+	if closed := s.closed; closed != nil {
+		// Dropping a cache entry cannot reopen an explicitly closed caller.
+		if b.SessionKey != closed.SessionKey || b.Generation <= closed.Generation ||
+			b.InstanceID != closed.InstanceID || b.HostSessionID != closed.HostSessionID {
+			return c, errOff
+		}
+		s.closed = nil
 	}
 	if s.pinned != "" && b.SessionKey != s.pinned {
 		// Losing the previous generation is not proof of rotation.
@@ -251,6 +258,7 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 		}
 		c.key = b.SessionKey
 		c.HookBound = true
+		c.Generation = b.Generation
 		c.Scope = b.Scope
 		c.Domain = b.Domain
 		c.PersonaMode = b.PersonaMode

@@ -14,6 +14,8 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/mcp"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/record"
+	"github.com/Hebi8/hebi8-spine/internal/store"
+	"github.com/Hebi8/hebi8-spine/internal/syncer"
 	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
 
@@ -174,6 +176,107 @@ func TestUnboundRetainsWriteCeilingWithoutGrantingReads(t *testing.T) {
 			st, err := f.r.LoadState(t.Context(), f.now.UnixMilli())
 			if err != nil || len(st.EventNotes) != 0 {
 				t.Fatal("pending projection leaked", err)
+			}
+		})
+	}
+}
+func TestClosingReceiptsArePerGeneration(t *testing.T) {
+	for _, syncEach := range []bool{false, true} {
+		t.Run(fmt.Sprintf("prune-each-%t", syncEach), func(t *testing.T) {
+			f := launchTest(t)
+			f.cfg.Sync.Transport = config.SyncTransportLocal
+			const instance, sid, scope = "instance", "logical", "repo:example/team"
+			launch := func() *mcp.Server { return f.server(instance, nil) }
+			current := launch()
+			checkProjection := func(want string) {
+				t.Helper()
+				got, err := f.r.Recall(t.Context(), spine.RecallRequest{WorkspaceScope: scope})
+				if err != nil {
+					t.Fatal(err)
+				}
+				st, err := f.r.LoadOpeningState(t.Context(), f.now.UnixMilli(), scope)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, notes := range [][]spine.EventNote{st.EventNotes, got.Notes} {
+					if want == "" && len(notes) != 0 || want != "" && (len(notes) != 1 || notes[0].Title != want) {
+						t.Fatalf("want %q only, found %+v", want, notes)
+					}
+				}
+			}
+			doSync := func(want string) {
+				t.Helper()
+				res, err := syncer.RunWithOptions(t.Context(), f.paths, f.cfg, syncer.RunOptions{NowMs: f.now.UnixMilli()})
+				if err != nil || res.Rejected != 0 {
+					t.Fatal(res, err)
+				}
+				w, err := store.OpenWriter(t.Context(), f.paths)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer w.Close()
+				var mode string
+				if err = w.DB().QueryRow("SELECT persona_mode FROM session_bindings WHERE session_key='codex:key'").Scan(&mode); err != nil || mode != want {
+					t.Fatalf("mode %q expected %q: %v", mode, want, err)
+				}
+			}
+			seen := map[string]bool{}
+			for i := range 3 {
+				if i == 2 {
+					if err := os.Remove(f.paths.RecentSessionsFile()); err != nil {
+						t.Fatal(err)
+					}
+				}
+				on := f.bind(instance, sid, "key", scope, "interactive", "startup")
+				if !on.BindWritten || seen[on.BindOpID] {
+					t.Fatal("missing active generation", on)
+				}
+				seen[on.BindOpID] = true
+				if duplicate := f.bind(instance, sid, "key", scope, "interactive", "compact"); duplicate.BindWritten {
+					t.Fatal("duplicate active bind", duplicate)
+				}
+				if syncEach {
+					doSync("interactive")
+				}
+				checkProjection("")
+				name := fmt.Sprintf("pending-%d", i)
+				if res := invokeMCPTool(t, current, "h8s_record", map[string]any{"action": "note", "title": name, "decision": "test"}); res.IsError || strings.Contains(res.Text, "mcp:default") {
+					t.Fatal(res.Text)
+				}
+				checkProjection(name)
+				idle := launch()
+				off := f.bind(instance, sid, "key", scope, "off", "startup")
+				if !off.BindWritten || seen[off.BindOpID] {
+					t.Fatal("lost off generation", off)
+				}
+				seen[off.BindOpID] = true
+				// No intervening sync. The raw off operation must not obscure the
+				// launcher association provided by the cache at the exact same time.
+				for _, srv := range []*mcp.Server{idle, current, launch()} {
+					if res := invokeMCPTool(t, srv, "h8s_record", map[string]any{"action": "handoff", "work_key": "off", "summary": "cannot queue"}); !res.IsError || !strings.Contains(res.Text, "session is off") {
+						t.Fatalf("off entered placeholder path: %s", res.Text)
+					}
+					if res := invokeMCPTool(t, srv, "h8s_recall", nil); !res.IsError || !strings.Contains(res.Text, "session is off") {
+						t.Fatalf("off read: %s", res.Text)
+					}
+				}
+				if repeat := f.bind(instance, sid, "key", scope, "off", "compact"); repeat.BindWritten || repeat.BindOpID != off.BindOpID {
+					t.Fatal("duplicate off bind", repeat)
+				}
+				checkProjection("")
+				if syncEach || i == 2 {
+					doSync("off")
+					checkProjection("")
+				}
+			}
+			ops, err := outbox.ReadAll(f.paths.OutboxFile())
+			if err != nil || len(ops) != 3 {
+				t.Fatal("wrong number of pending ops", len(ops), err)
+			}
+			for i, op := range ops {
+				if !op.BoundCaller() || op.Caller.Generation != i || !seen[op.ClosingID()] {
+					t.Fatalf("op %d: %+v", i, op)
+				}
 			}
 		})
 	}

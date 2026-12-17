@@ -18,6 +18,7 @@ const recentSessionsMaxEntries = 64
 // It is never synced or exported to snapshot.db, allowing h8s mcp to resolve local cwd/session
 // hints even after outbox.jsonl has been pruned on edge nodes.
 type RecentSession struct {
+	Generation       int    `json:"generation,omitempty"`
 	Resume           bool   `json:"-"` // only an explicit SessionStart resume may reactivate a replaced key
 	NodeID           string `json:"node_id"`
 	NodeName         string `json:"node_name,omitempty"`
@@ -117,8 +118,8 @@ func UpsertRecentSession(lockPath, filePath string, entry RecentSession) error {
 	for i := range entries {
 		if entries[i].NodeID == entry.NodeID && entries[i].SessionKey == entry.SessionKey {
 			found = true
-			if entry.UpdatedAt > entries[i].UpdatedAt || entry.UpdatedAt == entries[i].UpdatedAt && entries[i].PersonaMode != "off" {
-				if entries[i].BoundAt > 0 && entries[i].BoundAt < entry.BoundAt {
+			if entry.UpdatedAt > entries[i].UpdatedAt || entry.UpdatedAt == entries[i].UpdatedAt && (entry.PersonaMode == "off" || entries[i].PersonaMode != "off") {
+				if entry.Generation == entries[i].Generation && entries[i].BoundAt > 0 && entries[i].BoundAt < entry.BoundAt {
 					entry.BoundAt = entries[i].BoundAt
 				}
 				if entry.PersonaMode == "off" {

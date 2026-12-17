@@ -93,7 +93,7 @@ type Server struct {
 	pinnedHostID string
 	cwdScope     string
 	ceiling      []string
-	off          bool
+	closed       *outbox.RecentSession
 }
 
 // NewServer captures the launch configuration. Tool calls resolve Hook state lazily.

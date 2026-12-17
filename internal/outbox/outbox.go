@@ -49,6 +49,7 @@ type Op struct {
 // Caller captures the launch context at enqueue time. Only the stdio
 // adapter supplies it. Older queues have no proof of caller identity.
 type Caller struct {
+	Generation     int      `json:"generation,omitempty"` // number of preceding off transitions
 	HookBound      bool     `json:"hook_bound,omitempty"`
 	CallIDHash     string   `json:"call_id_hash,omitempty"`
 	Scope          string   `json:"scope,omitempty"`
@@ -74,6 +75,7 @@ func (op Op) BoundCaller() bool {
 
 // SessionBindPayload records session binding metadata emitted by h8s hook.
 type SessionBindPayload struct {
+	Generation    int    `json:"generation,omitempty"` // number of preceding off transitions
 	NodeID        string `json:"node_id"`
 	NodeName      string `json:"node_name"`
 	SessionKey    string `json:"session_key"`
@@ -187,6 +189,19 @@ func DeterministicBindOpID(nodeID, sessionKey, personaMode string) string {
 	h.Write([]byte{0})
 	h.Write([]byte(personaMode))
 	return "bind_" + hex.EncodeToString(h.Sum(nil))[:24]
+}
+
+// BindingID keeps the original IDs for generation zero. An off receipt
+// revokes exactly the writes made since the preceding off, even after prune.
+func BindingID(nodeID, sessionKey, mode string, generation int) string {
+	if generation > 0 {
+		mode += fmt.Sprintf(":%d", generation)
+	}
+	return DeterministicBindOpID(nodeID, sessionKey, mode)
+}
+
+func (op Op) ClosingID() string {
+	return BindingID(op.NodeID, op.SessionKey, "off", op.Caller.Generation)
 }
 
 // NewOpID generates a random 24-hex-char operation ID with prefix (default "op").

@@ -71,7 +71,7 @@
 
 ## 二、场域归一化（`scope`）、确定性域路由（`domain`）与 `SessionStart` 会话绑定
 
-`h8s hook <claude|codex|antigravity>` 在会话启动瞬间从宿主 Hook **stdin JSON** 一次性算出权威 `{node_id, node_name, session_key, host, host_session_id, scope, domain, parent_ref, persona_mode}`，生成确定性绑定操作 ID `op_id = "bind_" + hex(sha256(node_id + "\x00" + session_key + "\x00" + persona_mode))[:24]`，**先在已打开的 `outbox.jsonl` 与 `snapshot.db`（`processed_ops` 表）中无锁判重**：若该 `op_id` 已存在且本机记录的场域、域、模式一致（如上下文压缩后的重入），不再写队列。归属变更或本机记录被淘汰后，非关闭模式使用新的操作 ID 通知单写者。首次绑定或需要刷新时拿 `outbox.lock` 追加一条 `session_bind` 记录到本地 `outbox.jsonl`（仅写内核页缓存免硬件 `fsync`）：
+`h8s hook <claude|codex|antigravity>` 在会话启动瞬间从宿主 Hook **stdin JSON** 一次性算出权威 `{node_id, node_name, session_key, host, host_session_id, scope, domain, parent_ref, persona_mode}`，按关闭代次生成确定性绑定 ID。首代保持原公式 `"bind_" + hex(sha256(node_id + "\x00" + session_key + "\x00" + persona_mode))[:24]`，以后在模式后附 `:<generation>` 再计算。每次关闭结束当前代，再开启进入下一代。重复 Hook 不重复入队，活动期间的场域或默认域调整另发操作，仍属于同一关闭代。热路径先按本机绑定提示与队列、快照回执无锁判重。提示被淘汰后可沿连续的关闭 ID 恢复代次。首次绑定或需要刷新时拿 `outbox.lock` 追加一条 `session_bind` 记录到本地 `outbox.jsonl`（仅写内核页缓存免硬件 `fsync`）：
 
 1. **宿主 stdin JSON 权威采集与三端标准 stdout 注入信封（严禁盲用插件子进程 `os.Getwd()`）**：
    - `h8s hook <claude|codex|antigravity>` 统一从宿主传入的 **stdin JSON** 提取原生会话 ID 与真实工作区根目录，并按上游 `h8c` 真实契约规范化为 `<agent>:<native_id>` 作为 `session_key`：
@@ -310,7 +310,7 @@
 }
 ```
 - **无锁判重、先拿锁再打开文件与分级 `fsync` 铁律**：
-  1. **先无锁判重**：`h8s hook` 对 `session_bind` 计算确定性 `op_id`，先在无锁读取的 `outbox.jsonl` 与 `snapshot.db` 的 `processed_ops` 表中判重，已存在且归属相同则跳过追加。非关闭绑定的归属已变或无本机记录时，以独立操作刷新；
+  1. **先无锁判重**：`h8s hook` 对 `session_bind` 计算确定性 `op_id`，先在无锁读取的 `outbox.jsonl` 与 `snapshot.db` 的 `processed_ops` 表中判重，已存在且归属相同则跳过追加。活动绑定的归属已变或无本机记录时，以独立操作刷新；
   2. **先拿锁再 `open`（防 `Rename` 孤儿 inode 丢数据）**：任何进程实际写 `outbox.jsonl` 前，**必须先对 `outbox.lock` 获取排他锁 `flock(LOCK_EX)`，拿到锁后再执行 `open("outbox.jsonl", O_APPEND|O_CREATE|O_WRONLY)`**，彻底杜绝写进已被对账清理 `os.Rename` 替换掉的旧 inode；
   3. **分级 `fsync`（防高并发子代理扇出排队）**：`session_bind` 仅写入内核页缓存即关闭解锁（**免硬件 `fsync`**，单次 `< 0.1ms`，20 并发扇出总排队 `< 1ms`）；而显式写入（`record`、`h8s_record`、`core edit`）及后台 `sync` 对账重写临时文件则**必须执行 `fsync`** 后再关闭或 `os.Rename`。
 
@@ -373,7 +373,7 @@ Hook 的 stdin 标识原生会话。启动、初始化握手和工具列表都�
 
 - 有启动器时，配置 `host_session_id_envs` 指向稳定的逻辑会话 ID，`host_instance_id_envs` 指向同一实例的独立随机标识。各列表按顺序取首个非空值。把同一对值同时交给 Hook 和 stdio，嵌套或独立并行启动时换新实例标识，并清理继承的原生变量。实例标识仅以摘要进入本机瞬态缓存。仅同一逻辑会话、同一实例的新主 Hook 可推进代次，重复 Hook 和 worker 不推进。切回已被替换的原生键需要同一对标识和 `SessionStart` 明确的 `source=resume`，普通重入或压缩不会恢复旧代。跨进程保持长连接的启动器须提供共享实例标识。
 - 没有配置实例标识时，Linux 和 macOS 命令行适配器使用父进程 PID 与内核启动标识，跳过一层命令 shell。若只有一端拿到逻辑会话 ID，同一非空实例唯一且无矛盾的绑定仍可配对。多个候选、非空 ID 不一致、继承变量冲突或 worker 身份不符均不能据此认领。跨启动器或多路复用时应使用上面的显式通道。无进程信号的适配器可用经 Hook stdin 同时核对的原生键。冲突的继承变量、最近时间、同目录或同项目都不足以认领。缓存失效时已绑定连接停止借用该上下文。
-- 手工启动可显式给 `h8s mcp --session-key <agent>:<id> --scope S [--domain D]`。只有启动配置允许在 Hook 之前限定读取。没有绑定或显式启动授权时禁止读取。待核写入仍携带连接已有的可见域与工作区、环境和启动参数限制的交集，空交集拒绝。单写者在校正去向后再次检查此上限。启动时已确认的实例只提供初始可见域上限，不锁定环境中的旧会话键。连接的可见域只能收窄，查询 `scope` 与 `domain` 继续取交集，`all` 仅代表已获准域，空交集报错。受限调用者不读取无域标签的印记。终端人工 `h8s recall --domain all` 仍独立。明确 `off` 时读写都拒绝，本机待核内容也从视图移除。worker 的交接以 worker 身份排队，不能替主会话确认决定或规则。
+- 手工启动可显式给 `h8s mcp --session-key <agent>:<id> --scope S [--domain D]`。只有启动配置允许在 Hook 之前限定读取。没有绑定或显式启动授权时禁止读取。待核写入仍携带连接已有的可见域与工作区、环境和启动参数限制的交集，空交集拒绝。单写者在校正去向后再次检查此上限。启动时已确认的实例只提供初始可见域上限，不锁定环境中的旧会话键。连接的可见域只能收窄，查询 `scope` 与 `domain` 继续取交集，`all` 仅代表已获准域，空交集报错。受限调用者不读取无域标签的印记。终端人工 `h8s recall --domain all` 仍独立。明确 `off` 时读写都拒绝。关闭绑定同毫秒出现于队列和本机缓存时，使用保有实例关联的关闭记录。本机待核内容由 `caller.generation` 对应的关闭 ID 撤销，对账清理后继续查该 ID 的快照回执。同键合法重开只恢复新代的正常可见性。worker 的交接以 worker 身份排队，不能替主会话确认决定或规则。
 - 记录回执的 `status=queued` 表示本机已入队。所有 MCP 操作 `pending_verify=true`。无法证明来源时返回 `pending_source=true` 和 `mcp:default` 临时锚点，省略的域保持空值。仅显式合法目标不随回绑改变。已经绑定的调用者把 `caller` 及可见域上限写入操作信封，工具参数不能提供这些字段。详见[原始操作核验与六小时期限](02-lifecycle-and-llm.md)。
 
 ### 4. 各宿主客户端零侵入挂点与 Go 只读嵌入式包
