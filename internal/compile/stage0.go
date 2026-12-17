@@ -21,13 +21,15 @@ import (
 )
 
 const (
-	mcpBackbindTimeoutMs       = 6 * 3600 * 1000      // 6 hours from Hub inbox received_at (doc 02 §IV.3)
-	mcpTurnSkewToleranceMs     = 2 * 60 * 1000        // 2 minutes write-skew tolerance
-	mcpStalePrimaryRescueLagMs = 2 * 60 * 1000        // 2 minutes stale primary / inbox lag before quoted rescue scan
-	mcpCandidateLookbackMs     = 6 * 3600 * 1000      // 6 hours candidate scan window
-	mcpCandidateHumanMaxAgeMs  = 2 * 3600 * 1000      // 2 hours max age of human turn in cross-candidate search
-	mcpBindingLookbackMs       = 7 * 24 * 3600 * 1000 // 7 days session_bindings candidate lookback
-	mcpBindingQueryLimit       = 64
+	mcpBackbindTimeoutMs        = 6 * 3600 * 1000      // 6 hours from Hub inbox received_at (doc 02 §IV.3)
+	mcpTurnSkewToleranceMs      = 2 * 60 * 1000        // 2 minutes write-skew tolerance
+	mcpStalePrimaryRescueLagMs  = 2 * 60 * 1000        // 2 minutes stale primary / inbox lag before quoted rescue scan
+	mcpRescueMinQuoteRunes      = 8                    // minimum normalized quote runes for unavailable-primary inbox rescue
+	mcpCrossSubstrMinQuoteRunes = 6                    // short quotes (<6 runes) on >=12-rune turns in cross-search require target corroboration
+	mcpCandidateLookbackMs      = 6 * 3600 * 1000      // 6 hours candidate scan window
+	mcpCandidateHumanMaxAgeMs   = 2 * 3600 * 1000      // 2 hours max age of human turn in cross-candidate search
+	mcpBindingLookbackMs        = 7 * 24 * 3600 * 1000 // 7 days session_bindings candidate lookback
+	mcpBindingQueryLimit        = 64
 )
 
 type stage0Stats struct {
@@ -217,6 +219,7 @@ func runStage0(
 			return st, err
 		}
 
+		rescuedFromDefer := false
 		// Handle MCP deferred authority back-binding ops (rule | note | retract | proposal).
 		if isDeferredMCPKind(op) {
 			nodeID, nodeName, sessionKey := extractSessionFromMCPOp(op)
@@ -255,12 +258,14 @@ func runStage0(
 
 			// Fast rescue check: if a non-placeholder primary session deferred a quoted write because
 			// the primary session is already stale (>2m behind op.CreatedAt, e.g. inherited yesterday daemon ID)
-			// or has waited >=2m in inbox without matching, allow a non-destructive unique quote rescue scan.
+			// or has waited >=2m in inbox with a substantive (>=8 normalized rune) quote, allow a provisional
+			// unique cross-candidate rescue scan without ever prematurely rejecting the deferred op.
 			allowQuotedDeferRescue := false
-			if !isPlaceholder && decision == backbindDefer && opHasExplicitHumanQuote(op) {
+			if !isPlaceholder && decision == backbindDefer {
+				quoteRunes := normalizedOpQuoteRunes(op)
 				primaryStale := primaryLoaded.err == nil && maxSessionActivityMs(primaryLoaded) < op.CreatedAt-mcpStalePrimaryRescueLagMs
-				waitedInInbox := nowMs-it.ReceivedAt >= mcpStalePrimaryRescueLagMs
-				allowQuotedDeferRescue = primaryStale || waitedInInbox
+				waitedInInbox := nowMs-it.ReceivedAt >= mcpStalePrimaryRescueLagMs && quoteRunes >= mcpRescueMinQuoteRunes
+				allowQuotedDeferRescue = quoteRunes > 0 && (primaryStale || waitedInInbox)
 			}
 
 			if isPlaceholder || decision == backbindRejectMissingAuthority || allowQuotedDeferRescue {
@@ -303,6 +308,9 @@ func runStage0(
 					}
 					decision = backbindReady
 					rewrittenOp = reconciledOp
+					if !isPlaceholder && primaryDecision == backbindDefer {
+						rescuedFromDefer = true
+					}
 				case len(matches) > 1:
 					if primaryDecision == backbindDefer && !isPlaceholder {
 						decision = backbindDefer
@@ -372,6 +380,16 @@ func runStage0(
 			if _, rbErr := tx.ExecContext(ctx, `ROLLBACK TO SAVEPOINT stage0_op; RELEASE SAVEPOINT stage0_op;`); rbErr != nil {
 				return st, rbErr
 			}
+			// A provisional rescue from a still-deferred primary session must NEVER permanently
+			// reject the operation (e.g. if an older candidate hit stale_decided_at); fall back
+			// to waiting for the real primary transcript.
+			if rescuedFromDefer {
+				st.Deferred++
+				if !inInbox[it.Op.OpID] {
+					localMCPToPersist = append(localMCPToPersist, it)
+				}
+				continue
+			}
 			if recErr := store.RecordProcessedOp(ctx, tx, op.OpID, op.Kind, "rejected", applyErr.Error(), nowMs); recErr != nil {
 				return st, recErr
 			}
@@ -437,17 +455,18 @@ func runStage0(
 	return st, nil
 }
 
-func opHasExplicitHumanQuote(op outbox.Op) bool {
-	if strings.TrimSpace(op.HumanQuote) != "" {
-		return true
-	}
-	if op.Kind == outbox.KindNote {
+func normalizedOpQuoteRunes(op outbox.Op) int {
+	quote := strings.TrimSpace(op.HumanQuote)
+	if quote == "" && op.Kind == outbox.KindNote {
 		var p outbox.NotePayload
-		if json.Unmarshal(op.Payload, &p) == nil && strings.TrimSpace(p.HumanQuote) != "" {
-			return true
+		if json.Unmarshal(op.Payload, &p) == nil {
+			quote = strings.TrimSpace(p.HumanQuote)
 		}
 	}
-	return false
+	if quote == "" {
+		return 0
+	}
+	return utf8.RuneCountInString(guard.NormalizeQuote(quote))
 }
 
 func maxSessionActivityMs(loaded sessionLoadResult) int64 {
@@ -463,31 +482,32 @@ func maxSessionActivityMs(loaded sessionLoadResult) int64 {
 	return maxTS
 }
 
-func lookupBoundSessionScopeTx(ctx context.Context, tx *sql.Tx, nodeID, nodeName, sessionKey string) (string, error) {
+func lookupBoundSessionScopeDomainTx(ctx context.Context, tx *sql.Tx, nodeID, nodeName, sessionKey string) (string, string, error) {
 	if sessionKey == "" || sessionKey == "mcp:default" {
-		return "", nil
+		return "", "", nil
 	}
-	var scope string
+	var scope, domain string
 	var err error
 	if nodeID != "" {
-		err = tx.QueryRowContext(ctx, `SELECT scope FROM session_bindings WHERE node_id = ? AND session_key = ? ORDER BY bound_at DESC LIMIT 1`, nodeID, sessionKey).Scan(&scope)
+		err = tx.QueryRowContext(ctx, `SELECT scope, domain FROM session_bindings WHERE node_id = ? AND session_key = ? ORDER BY bound_at DESC LIMIT 1`, nodeID, sessionKey).Scan(&scope, &domain)
 	} else if nodeName != "" {
-		err = tx.QueryRowContext(ctx, `SELECT scope FROM session_bindings WHERE node_name = ? AND session_key = ? ORDER BY bound_at DESC LIMIT 1`, nodeName, sessionKey).Scan(&scope)
+		err = tx.QueryRowContext(ctx, `SELECT scope, domain FROM session_bindings WHERE node_name = ? AND session_key = ? ORDER BY bound_at DESC LIMIT 1`, nodeName, sessionKey).Scan(&scope, &domain)
 	} else {
-		return "", nil
+		return "", "", nil
 	}
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+		return "", "", nil
 	}
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	return strings.TrimSpace(scope), nil
+	return strings.TrimSpace(scope), strings.TrimSpace(domain), nil
 }
 
-// reconcileCrossCandidateNoteScopeTx repairs NotePayload.Scope (and Domain when needed) when
-// cross-candidate back-binding switches an op away from a misattributed primary session whose
-// bound scope had poisoned defaultScope recovery, or upgrades an unrecovered placeholder scope.
+// reconcileCrossCandidateNoteScopeTx repairs inferred NotePayload.Scope (and Domain when needed)
+// when cross-candidate back-binding switches an op away from a misattributed primary session whose
+// bound scope had poisoned defaultScope recovery, or upgrades an unrecovered placeholder scope/domain.
+// Explicitly supplied scope/domain values from the caller are strictly preserved.
 func reconcileCrossCandidateNoteScopeTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -510,8 +530,11 @@ func reconcileCrossCandidateNoteScopeTx(
 	if err := json.Unmarshal(op.Payload, &p); err != nil {
 		return op, nil
 	}
+	if p.ExplicitScope {
+		return op, nil
+	}
 
-	targetScope, err := lookupBoundSessionScopeTx(ctx, tx, matched.NodeID, matched.NodeName, matched.SessionKey)
+	targetScope, targetDomain, err := lookupBoundSessionScopeDomainTx(ctx, tx, matched.NodeID, matched.NodeName, matched.SessionKey)
 	if err != nil {
 		return op, err
 	}
@@ -529,40 +552,53 @@ func reconcileCrossCandidateNoteScopeTx(
 	}
 
 	curScope := strings.TrimSpace(p.Scope)
-	shouldRebind := false
+	newScope := curScope
+	canRepairDomain := false
 	switch {
 	case curScope == "" || curScope == "workspace:general":
-		if targetScope != "" && targetScope != curScope {
-			shouldRebind = true
+		canRepairDomain = true
+		if targetScope != "" {
+			newScope = targetScope
+		} else if curScope == "" {
+			newScope = "workspace:general"
 		}
 	case !isPlaceholder:
-		origScope, oerr := lookupBoundSessionScopeTx(ctx, tx, origNodeID, origNodeName, origSessionKey)
+		origScope, _, oerr := lookupBoundSessionScopeDomainTx(ctx, tx, origNodeID, origNodeName, origSessionKey)
 		if oerr != nil {
 			return op, oerr
 		}
 		if origScope != "" && origScope != "workspace:general" && curScope == origScope {
+			canRepairDomain = true
 			if targetScope == "" {
-				targetScope = "workspace:general"
-			}
-			if targetScope != curScope {
-				shouldRebind = true
+				newScope = "workspace:general"
+			} else {
+				newScope = targetScope
 			}
 		}
 	}
-	if !shouldRebind {
+
+	newDomain := p.Domain
+	if cfg != nil && (newScope != curScope || canRepairDomain) {
+		keepExplicitDomain := p.ExplicitDomain && cfg.HasDomain(p.Domain) && cfg.IsDomainVisible(newScope, p.Domain)
+		if !keepExplicitDomain {
+			if targetDomain != "" && cfg.HasDomain(targetDomain) && cfg.IsDomainVisible(newScope, targetDomain) {
+				newDomain = targetDomain
+			} else if newScope != curScope {
+				oldDefaultDom, oldErr := cfg.ResolveDomain(curScope, "")
+				if p.Domain == "" || !cfg.IsDomainVisible(newScope, p.Domain) || (oldErr == nil && p.Domain == oldDefaultDom) {
+					if dom, derr := cfg.ResolveDomain(newScope, ""); derr == nil && dom != "" {
+						newDomain = dom
+					}
+				}
+			}
+		}
+	}
+	if newScope == p.Scope && newDomain == p.Domain {
 		return op, nil
 	}
 
-	oldScope := curScope
-	p.Scope = targetScope
-	if cfg != nil {
-		oldDefaultDom, oldErr := cfg.ResolveDomain(oldScope, "")
-		if p.Domain == "" || !cfg.IsDomainVisible(p.Scope, p.Domain) || (oldErr == nil && p.Domain == oldDefaultDom) {
-			if dom, derr := cfg.ResolveDomain(p.Scope, ""); derr == nil && dom != "" {
-				p.Domain = dom
-			}
-		}
-	}
+	p.Scope = newScope
+	p.Domain = newDomain
 	b, err := outbox.MarshalPayload(p)
 	if err != nil {
 		return op, err
@@ -966,12 +1002,19 @@ func tryBackbindMCPOpWindow(
 		if cleanRunes >= 12 {
 			// For >= 12 runes, rule|retract|proposal|note(decided) strictly require non-empty
 			// human_quote matching normalized clean_human_text (doc 02 §IV.3).
-			// In cross-candidate search, non-decided notes also require an explicit quote match
-			// so unquoted notes can never attach to an unrelated active session.
+			// In cross-candidate search, short quotes (< 6 normalized runes, e.g. "OK" or "同意")
+			// also require preceding assistant target corroboration so accidental substrings
+			// (such as "ok" inside "Please look into...") cannot hijack unrelated sessions.
 			if quote != "" {
 				normText := guard.NormalizeQuote(cleanText)
 				normQuote := guard.NormalizeQuote(quote)
-				authorized = normQuote != "" && strings.Contains(normText, normQuote)
+				if normQuote != "" && strings.Contains(normText, normQuote) {
+					if crossCandidate && utf8.RuneCountInString(normQuote) < mcpCrossSubstrMinQuoteRunes {
+						authorized = prevAsst != nil && (textMentionsAnyTarget(prevAsst.CleanText, targets) || assistantCallsMentionAnyTarget(prevAsst.Raw.Calls, targets))
+					} else {
+						authorized = true
+					}
+				}
 			} else if isNonDecidedNote && !crossCandidate {
 				authorized = true
 			}

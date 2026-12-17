@@ -119,7 +119,194 @@ func TestStage0FastRescueQuotedWriteFromStalePrimarySession(t *testing.T) {
 	}
 }
 
-func TestStage0CrossCandidateReconcilesPoisonedNoteScope(t *testing.T) {
+func TestStage0ShortQuoteDoesNotHijackUnrelatedSubstringAndProvisionalStaleDecidedAtStaysDeferred(t *testing.T) {
+	ctx := context.Background()
+	paths, cfg := setupTestEnv(t)
+	nowMs := int64(1797405000000)
+
+	w0, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w0.Init(ctx, cfg, "", nowMs-48*3600*1000); err != nil {
+		t.Fatal(err)
+	}
+	tx0, err := w0.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range []store.SessionBindingInput{
+		{
+			NodeID: "n23", NodeName: "desk", SessionKey: "antigravity:pending-primary",
+			Host: "antigravity", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
+			BoundAt: nowMs - 10*60*1000,
+		},
+		{
+			NodeID: "n23", NodeName: "desk", SessionKey: "codex:unrelated-english",
+			Host: "codex", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
+			BoundAt: nowMs - 8*60*1000,
+		},
+		{
+			NodeID: "n23", NodeName: "desk", SessionKey: "codex:older-discussion",
+			Host: "codex", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
+			BoundAt: nowMs - 30*60*1000,
+		},
+	} {
+		if err := store.UpsertSessionBinding(ctx, tx0, cfg, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed an existing slot_rule at nowMs - 60s so an older candidate at nowMs - 180s triggers stale_decided_at.
+	seedPayload, err := outbox.MarshalPayload(outbox.RulePayload{
+		SlotKey:         "pref:cache-validation-mode",
+		Domain:          "work",
+		Category:        "preference",
+		ScopeFilter:     "*",
+		Statement:       "旧版构建缓存校验策略",
+		AuthorityAnchor: "cli://desk@t1797404940000",
+		DecidedAt:       nowMs - 60*1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ApplySingleOp(ctx, tx0, cfg, outbox.Op{
+		V: 1, OpID: "op_seed_slot", Kind: outbox.KindRule, Origin: outbox.OriginCLI,
+		NodeID: "n23", CreatedAt: nowMs - 60*1000, Payload: seedPayload,
+	}, nowMs-60*1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx0.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	_ = w0.Close()
+
+	fs := newFakeSource()
+	// Primary session antigravity:pending-primary has NOT yet synced its transcript to h8c (loadErr = unavailable).
+	fs.candidates = []source.SessionCandidate{
+		{
+			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "codex:unrelated-english"},
+			CreatedAtMs: nowMs - 8*60*1000, UpdatedAtMs: nowMs - 10*1000, MessageCount: 2,
+		},
+		{
+			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "codex:older-discussion"},
+			CreatedAtMs: nowMs - 30*60*1000, UpdatedAtMs: nowMs - 180*1000, MessageCount: 1,
+		},
+	}
+	// Contains "ok" as a substring of "look" without any preceding assistant mention of the target rule.
+	fs.messages["n23/codex:unrelated-english"] = []source.RawMessage{
+		{ID: 1, Seq: 0, Role: "assistant", Time: nowMs - 20*1000, Text: "Ready to inspect compiler output.", Anchor: "h8c://desk/codex:unrelated-english#id1"},
+		{ID: 2, Seq: 1, Role: "user", Time: nowMs - 10*1000, Text: "Please look into the build warnings for me.", Anchor: "h8c://desk/codex:unrelated-english#id2"},
+	}
+	// Older candidate has the exact long quote at nowMs - 180s (older than current slot decided_at nowMs - 60s).
+	fs.messages["n23/codex:older-discussion"] = []source.RawMessage{
+		{ID: 5, Seq: 0, Role: "user", Time: nowMs - 180*1000, Text: "统一启用新版双阶段构建缓存校验策略", Anchor: "h8c://desk/codex:older-discussion#id5"},
+	}
+
+	// Op 1: Unavailable primary + 3m inbox wait + short quote "OK" -> MUST NOT match "look" in unrelated session!
+	shortRulePayload, err := outbox.MarshalPayload(outbox.RulePayload{
+		SlotKey:         "pref:short-ok-guard",
+		Domain:          "work",
+		Category:        "preference",
+		ScopeFilter:     "*",
+		Statement:       "测试短口头确认不会误命中英文单词子串",
+		AuthorityAnchor: "h8c://desk/antigravity:pending-primary@t1797404820000",
+		DecidedAt:       nowMs - 180*1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+		V: 1, OpID: "op_short_ok_defer", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		NodeID: "n23", SessionKey: "antigravity:pending-primary", CreatedAt: nowMs - 180*1000,
+		HumanQuote: "OK", Payload: shortRulePayload,
+	}, nowMs-180*1000); err != nil {
+		t.Fatal(err)
+	}
+
+	// Op 2: Placeholder mcp:default + short quote "OK" -> also MUST NOT match "look" without assistant target mention!
+	placeholderShortPayload, err := outbox.MarshalPayload(outbox.RulePayload{
+		SlotKey:         "pref:placeholder-short-ok-guard",
+		Domain:          "work",
+		Category:        "preference",
+		ScopeFilter:     "*",
+		Statement:       "测试占位会话短确认同样要求前序助手提及目标",
+		AuthorityAnchor: "h8c://desk/mcp:default@t1797404995000",
+		DecidedAt:       nowMs - 5*1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+		V: 1, OpID: "op_placeholder_short_ok_defer", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		NodeID: "n23", SessionKey: "mcp:default", CreatedAt: nowMs - 5*1000,
+		HumanQuote: "OK", Payload: placeholderShortPayload,
+	}, nowMs-4*1000); err != nil {
+		t.Fatal(err)
+	}
+
+	// Op 3: Unavailable primary + 3m inbox wait + substantive quote matching codex:older-discussion (Time < existing DecidedAt).
+	// Provisional rescue hits stale_decided_at and MUST roll back to deferred instead of permanently rejecting!
+	staleRescuePayload, err := outbox.MarshalPayload(outbox.RulePayload{
+		SlotKey:         "pref:cache-validation-mode",
+		Domain:          "work",
+		Category:        "preference",
+		ScopeFilter:     "*",
+		Statement:       "统一启用新版双阶段构建缓存校验策略",
+		AuthorityAnchor: "h8c://desk/antigravity:pending-primary@t1797404990000",
+		DecidedAt:       nowMs - 10*1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+		V: 1, OpID: "op_provisional_stale_guard", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		NodeID: "n23", SessionKey: "antigravity:pending-primary", CreatedAt: nowMs - 10*1000,
+		HumanQuote: "统一启用新版双阶段构建缓存校验策略", Payload: staleRescuePayload,
+	}, nowMs-150*1000); err != nil {
+		t.Fatal(err)
+	}
+
+	res1, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+	if err != nil {
+		t.Fatalf("stage0 pass 1: %v", err)
+	}
+	if res1.Stage0Applied != 0 || res1.Stage0Rejected != 0 || res1.Stage0Deferred != 3 {
+		t.Fatalf("expected all 3 ops to remain safely deferred (0 applied, 0 rejected), got %+v", res1)
+	}
+
+	// Now antigravity:pending-primary transcript arrives at nowMs - 10s (> existing decided_at nowMs - 60s):
+	// Op 3 must now apply cleanly from its real primary transcript!
+	fs.candidates = append(fs.candidates, source.SessionCandidate{
+		Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "antigravity:pending-primary"},
+		CreatedAtMs: nowMs - 10*60*1000, UpdatedAtMs: nowMs - 8*1000, MessageCount: 1,
+	})
+	fs.messages["n23/antigravity:pending-primary"] = []source.RawMessage{
+		{ID: 99, Seq: 0, Role: "user", Time: nowMs - 10*1000, Text: "现在正式敲定：统一启用新版双阶段构建缓存校验策略。", Anchor: "h8c://desk/antigravity:pending-primary#id99"},
+	}
+
+	res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 5000, Reader: fs})
+	if err != nil {
+		t.Fatalf("stage0 pass 2 after primary arrives: %v", err)
+	}
+	if res2.Stage0Applied != 1 {
+		t.Fatalf("expected op_provisional_stale_guard to apply once primary transcript arrived, got %+v", res2)
+	}
+
+	w, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	var stmt, anchor string
+	if err := w.DB().QueryRowContext(ctx, `SELECT statement, authority_anchor FROM slot_rules WHERE slot_key = 'pref:cache-validation-mode'`).Scan(&stmt, &anchor); err != nil {
+		t.Fatal(err)
+	}
+	if stmt != "统一启用新版双阶段构建缓存校验策略" || anchor != "h8c://desk/antigravity:pending-primary#id99" {
+		t.Fatalf("unexpected final slot_rule state: stmt=%q anchor=%q", stmt, anchor)
+	}
+}
+
+func TestStage0CrossCandidateReconcilesPoisonedNoteScopeAndDomain(t *testing.T) {
 	ctx := context.Background()
 	paths, cfg := setupTestEnv(t)
 	nowMs := int64(1797410000000)
@@ -180,18 +367,21 @@ func TestStage0CrossCandidateReconcilesPoisonedNoteScope(t *testing.T) {
 		{ID: 1, Seq: 0, Role: "user", Time: nowMs - 18*3600*1000, Text: "旧仓库昨日会话内容。", Anchor: "h8c://desk/antigravity:wrong-repo-a#id1"},
 	}
 	fs.messages["n22/antigravity:real-general"] = []source.RawMessage{
-		{ID: 21, Seq: 0, Role: "user", Time: nowMs - 12000, Text: "把通用发版结论记一条便签，另外那条指定三号仓的便签也一并记下。", Anchor: "h8c://desk/antigravity:real-general#id21"},
+		{ID: 21, Seq: 0, Role: "user", Time: nowMs - 12000, Text: "把通用发版结论记一条便签，占位通用工程便签也记上，另外那条指定三号仓的便签也一并记下。", Anchor: "h8c://desk/antigravity:real-general#id21"},
 	}
 	fs.messages["n22/codex:real-repo-b"] = []source.RawMessage{
-		{ID: 31, Seq: 0, Role: "user", Time: nowMs - 10000, Text: "二号仓已经切换只读快照句柄并验收通过，记入本仓定论。", Anchor: "h8c://desk/codex:real-repo-b#id31"},
+		{ID: 31, Seq: 0, Role: "user", Time: nowMs - 10000, Text: "二号仓已经切换只读快照句柄并验收通过，顺便把那条显式归入个人生活域的通用便签也记一下。", Anchor: "h8c://desk/codex:real-repo-b#id31"},
 	}
 
-	writeNote := func(opID, title, scope, quote string, createdAt int64) {
+	writeNote := func(opID, sessionKey, title, scope, domain string, explicitScope, explicitDomain bool, quote string, createdAt int64) {
+		anchor := "h8c://desk/" + sessionKey + "@t1797409995000"
 		p, err := outbox.MarshalPayload(outbox.NotePayload{
 			OccurredAt:      createdAt,
 			DayLocal:        "2026-12-16",
 			Scope:           scope,
-			Domain:          "work",
+			Domain:          domain,
+			ExplicitScope:   explicitScope,
+			ExplicitDomain:  explicitDomain,
 			Kind:            "milestone",
 			StatusTag:       "decided",
 			ActorKind:       "main_agent",
@@ -199,8 +389,8 @@ func TestStage0CrossCandidateReconcilesPoisonedNoteScope(t *testing.T) {
 			Title:           title,
 			Decision:        title + "已完成确认",
 			HumanQuote:      quote,
-			Anchors:         []string{"h8c://desk/antigravity:wrong-repo-a@t1797409995000"},
-			AuthorityAnchor: "h8c://desk/antigravity:wrong-repo-a@t1797409995000",
+			Anchors:         []string{anchor},
+			AuthorityAnchor: anchor,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -211,7 +401,7 @@ func TestStage0CrossCandidateReconcilesPoisonedNoteScope(t *testing.T) {
 			Kind:       outbox.KindNote,
 			Origin:     outbox.OriginMCP,
 			NodeID:     "n22",
-			SessionKey: "antigravity:wrong-repo-a",
+			SessionKey: sessionKey,
 			CreatedAt:  createdAt,
 			HumanQuote: quote,
 			Payload:    p,
@@ -220,19 +410,23 @@ func TestStage0CrossCandidateReconcilesPoisonedNoteScope(t *testing.T) {
 		}
 	}
 
-	// Case 1: Poisoned repo:acme/repo-a -> rescued to antigravity:real-general -> Scope corrected to workspace:general.
-	writeNote("op_rebind_to_general", "通用发版定论", "repo:acme/repo-a", "把通用发版结论记一条便签", nowMs-6000)
-	// Case 2: Poisoned repo:acme/repo-a -> rescued to codex:real-repo-b -> Scope corrected to repo:acme/repo-b.
-	writeNote("op_rebind_to_repob", "二号仓快照定论", "repo:acme/repo-a", "二号仓已经切换只读快照句柄并验收通过", nowMs-5000)
-	// Case 3: Explicit third scope repo:acme/explicit-third (!= origBoundScope) -> preserved untouched!
-	writeNote("op_keep_explicit_third", "三号仓显式指定定论", "repo:acme/explicit-third", "另外那条指定三号仓的便签也一并记下", nowMs-4000)
+	// Case 1: Poisoned repo:acme/repo-a -> rescued to antigravity:real-general (bound to workspace:general + work) -> Scope=workspace:general AND Domain=work!
+	writeNote("op_rebind_to_general", "antigravity:wrong-repo-a", "通用发版定论", "repo:acme/repo-a", "work", false, false, "把通用发版结论记一条便签", nowMs-7000)
+	// Case 2: Placeholder mcp:default (inferred workspace:general + life) -> rescued to antigravity:real-general (bound to work) -> Scope=workspace:general AND Domain=work!
+	writeNote("op_placeholder_to_general_work", "mcp:default", "占位通用工程定论", "workspace:general", "life", false, false, "占位通用工程便签也记上", nowMs-6000)
+	// Case 3: Poisoned repo:acme/repo-a -> rescued to codex:real-repo-b -> Scope=repo:acme/repo-b AND Domain=work!
+	writeNote("op_rebind_to_repob", "antigravity:wrong-repo-a", "二号仓快照定论", "repo:acme/repo-a", "work", false, false, "二号仓已经切换只读快照句柄并验收通过", nowMs-5000)
+	// Case 4: Explicit third scope repo:acme/explicit-third (!= origBoundScope) -> preserved untouched!
+	writeNote("op_keep_explicit_third", "antigravity:wrong-repo-a", "三号仓显式指定定论", "repo:acme/explicit-third", "work", true, false, "另外那条指定三号仓的便签也一并记下", nowMs-4000)
+	// Case 5: Explicit workspace:general + life from inside codex:real-repo-b -> MUST NOT be rewritten to repo:acme/repo-b or work!
+	writeNote("op_keep_explicit_general_life", "mcp:default", "显式通用生活便签", "workspace:general", "life", true, true, "顺便把那条显式归入个人生活域的通用便签也记一下", nowMs-3000)
 
 	res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
 	if err != nil {
 		t.Fatalf("stage0 scope reconciliation run: %v", err)
 	}
-	if res.Stage0Applied != 3 || res.Stage0Backbound != 3 || res.Stage0Rejected != 0 {
-		t.Fatalf("expected all 3 notes rescued and applied, got %+v", res)
+	if res.Stage0Applied != 5 || res.Stage0Backbound != 5 || res.Stage0Rejected != 0 {
+		t.Fatalf("expected all 5 notes rescued and applied, got %+v", res)
 	}
 
 	w, err := store.OpenWriter(ctx, paths)
@@ -244,18 +438,21 @@ func TestStage0CrossCandidateReconcilesPoisonedNoteScope(t *testing.T) {
 	for _, want := range []struct {
 		title  string
 		scope  string
+		domain string
 		anchor string
 	}{
-		{"通用发版定论", "workspace:general", "h8c://desk/antigravity:real-general#id21"},
-		{"二号仓快照定论", "repo:acme/repo-b", "h8c://desk/codex:real-repo-b#id31"},
-		{"三号仓显式指定定论", "repo:acme/explicit-third", "h8c://desk/antigravity:real-general#id21"},
+		{"通用发版定论", "workspace:general", "work", "h8c://desk/antigravity:real-general#id21"},
+		{"占位通用工程定论", "workspace:general", "work", "h8c://desk/antigravity:real-general#id21"},
+		{"二号仓快照定论", "repo:acme/repo-b", "work", "h8c://desk/codex:real-repo-b#id31"},
+		{"三号仓显式指定定论", "repo:acme/explicit-third", "work", "h8c://desk/antigravity:real-general#id21"},
+		{"显式通用生活便签", "workspace:general", "life", "h8c://desk/codex:real-repo-b#id31"},
 	} {
-		var gotScope, gotAuth string
-		if err := w.DB().QueryRowContext(ctx, `SELECT scope, authority_anchor FROM event_notes WHERE title = ?`, want.title).Scan(&gotScope, &gotAuth); err != nil {
+		var gotScope, gotDomain, gotAuth string
+		if err := w.DB().QueryRowContext(ctx, `SELECT scope, domain, authority_anchor FROM event_notes WHERE title = ?`, want.title).Scan(&gotScope, &gotDomain, &gotAuth); err != nil {
 			t.Fatalf("query %s: %v", want.title, err)
 		}
-		if gotScope != want.scope || gotAuth != want.anchor {
-			t.Fatalf("%s: expected (scope=%q, anchor=%q), got (scope=%q, anchor=%q)", want.title, want.scope, want.anchor, gotScope, gotAuth)
+		if gotScope != want.scope || gotDomain != want.domain || gotAuth != want.anchor {
+			t.Fatalf("%s: expected (scope=%q, domain=%q, anchor=%q), got (scope=%q, domain=%q, anchor=%q)", want.title, want.scope, want.domain, want.anchor, gotScope, gotDomain, gotAuth)
 		}
 	}
 }

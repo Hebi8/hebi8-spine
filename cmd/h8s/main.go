@@ -120,7 +120,7 @@ Usage:
   h8s core     <export|edit> [--target self.md|counterpart.md] [--file PATH] [--out DIR] [--apply]
   h8s import     <jsonl_file> [--dry-run]
   h8s compile    [--stage0-only] [--dry-run] [--ignore-quiet-window] [--json]
-  h8s sync       [--quiet]
+  h8s sync       [--quiet] [--remote-only]
   h8s serve-sync [--listen ADDR] [--token-file PATH]
   h8s serve-mcp  [--listen 127.0.0.1:17881] --db PATH --public-url URL --state-dir DIR [--h8c-sock PATH]
   h8s web        [--listen 127.0.0.1:PORT] [--token-file PATH] [--print-token]
@@ -605,6 +605,8 @@ func runRecord(ctx context.Context, paths config.Paths, args []string, stdout io
 		NodeName:          node.NodeName,
 		Scope:             scope,
 		Domain:            *domainFlag,
+		ExplicitScope:     strings.TrimSpace(*scopeFlag) != "" || strings.TrimSpace(os.Getenv("H8S_SCOPE")) != "",
+		ExplicitDomain:    strings.TrimSpace(*domainFlag) != "",
 		HumanQuote:        *humanQuote,
 		SlotKey:           *slotKey,
 		Category:          *category,
@@ -907,6 +909,7 @@ func runSync(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	fs := flag.NewFlagSet("sync", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	quiet := fs.Bool("quiet", false, "suppress stdout summary and enforce 2m failure backoff")
+	remoteOnly := fs.Bool("remote-only", false, "skip sync when effective transport is not remote (http|ssh)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -919,6 +922,7 @@ func runSync(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	res, err := syncer.RunWithOptions(syncCtx, paths, cfg, syncer.RunOptions{
 		EnvSyncURL: os.Getenv("H8S_SYNC_URL"),
 		Quiet:      *quiet,
+		RemoteOnly: *remoteOnly,
 	})
 	if err != nil {
 		return err

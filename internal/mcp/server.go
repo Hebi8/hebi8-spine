@@ -368,6 +368,8 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		}
 		nowMs := s.nowFn().UnixMilli()
 		req := callArgs.Request
+		req.ExplicitScope = strings.TrimSpace(req.Scope) != "" || strings.TrimSpace(s.opts.Scope) != "" || strings.TrimSpace(s.getenv("H8S_SCOPE")) != ""
+		req.ExplicitDomain = strings.TrimSpace(req.Domain) != "" || strings.TrimSpace(s.opts.Domain) != ""
 		sessionKey, defaultScope, err := s.resolveRecordSessionAndScope(callArgs.SessionKey, req.Scope, nowMs)
 		if err != nil {
 			return map[string]string{"error": err.Error()}, true
@@ -389,7 +391,7 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 			return map[string]string{"error": err.Error()}, true
 		}
 		if !s.opts.DisableSpawnSync && syncer.ShouldSpawnBackgroundSync(s.paths, s.cfg, s.getenv("H8S_SYNC_URL"), true, req.NowMs) {
-			_ = syncer.SpawnBackgroundSync()
+			_ = syncer.SpawnBackgroundSyncReaped()
 		}
 		return res, false
 

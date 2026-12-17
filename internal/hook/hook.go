@@ -266,9 +266,10 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 }
 
 // detectAmbientNativeKey inspects the 3 official native CLI session env vars when a
-// top-level (!isSubagent) session hooks with a known stdin sessionKey. If a single
-// valid native session env var is present in the environment and differs from sessionKey,
-// it is a leaked parent/daemon env var and is recorded locally so h8s mcp rejects it.
+// top-level (!isSubagent) session hooks with a known stdin sessionKey. Ignoring any
+// env var that matches sessionKey itself, if a single foreign native session env var
+// is present in the environment, it is a leaked parent/daemon env var and is recorded
+// locally so h8s mcp rejects it.
 func detectAmbientNativeKey(sessionKey string, isSubagent bool, getenv func(string) string) string {
 	if isSubagent || sessionKey == "" {
 		return ""
@@ -281,24 +282,24 @@ func detectAmbientNativeKey(sessionKey string, isSubagent bool, getenv func(stri
 		{"CODEX_THREAD_ID", "codex:"},
 		{"ANTIGRAVITY_CONVERSATION_ID", "antigravity:"},
 	}
-	var matched string
-	nonEmptyCount := 0
+	var foreign string
+	foreignCount := 0
 	for _, item := range nativeEnvs {
 		if id := strings.TrimSpace(getenv(item.env)); id != "" {
-			nonEmptyCount++
-			if nonEmptyCount > 1 {
+			cand := item.prefix + id
+			if cand == sessionKey {
+				continue
+			}
+			foreignCount++
+			if foreignCount > 1 {
 				return ""
 			}
-			cand := item.prefix + id
 			if guard.ValidateSessionKey(cand) == nil {
-				matched = cand
+				foreign = cand
 			}
 		}
 	}
-	if matched != "" && matched != sessionKey {
-		return matched
-	}
-	return ""
+	return foreign
 }
 
 func resolveHookCwd(cwdFlag string, env StdinEnvelope, getenv func(string) string) string {

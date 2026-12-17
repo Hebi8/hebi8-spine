@@ -122,7 +122,7 @@ func newServer(paths config.Paths, cfg *config.Config, host, token string) *serv
 		paths: paths, cfg: cfg, node: config.ResolveNodeIdentity(cfg),
 		reader: spine.NewReader(paths, cfg), host: host, token: token,
 		api: http.NewServeMux(), static: http.FileServerFS(files),
-		getenv: os.Getenv, spawnSyncFn: syncer.SpawnBackgroundSync,
+		getenv: os.Getenv, spawnSyncFn: syncer.SpawnRemoteBackgroundSyncReaped,
 	}
 	s.api.HandleFunc("GET /api/v1/state", s.state)
 	s.api.HandleFunc("GET /api/v1/open", s.open)
