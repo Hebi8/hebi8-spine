@@ -17,13 +17,14 @@ type Request struct {
 	Action string `json:"action"` // "rule" | "note" | "handoff" | "retract" | "proposal"
 
 	// Context metadata
-	Origin         string `json:"-"` // "cli" | "mcp"
-	NodeID         string `json:"-"`
-	NodeName       string `json:"-"`
-	SessionKey     string `json:"-"`
-	NowMs          int64  `json:"-"`
-	ScopeInferred  bool   `json:"-"`
-	DomainInferred bool   `json:"-"`
+	Caller         *outbox.Caller `json:"-"`
+	Origin         string         `json:"-"` // "cli" | "mcp"
+	NodeID         string         `json:"-"`
+	NodeName       string         `json:"-"`
+	SessionKey     string         `json:"-"`
+	NowMs          int64          `json:"-"`
+	ScopeInferred  bool           `json:"-"`
+	DomainInferred bool           `json:"-"`
 
 	// Shared optional overrides
 	Scope      string `json:"scope,omitempty"`
@@ -68,6 +69,8 @@ type Result struct {
 	Scope         string `json:"scope"`
 	Domain        string `json:"domain"`
 	PendingVerify bool   `json:"pending_verify"`
+	PendingSource bool   `json:"pending_source,omitempty"`
+	Status        string `json:"status"`
 }
 
 // Execute validates req via internal/guard and current snapshot+outbox state (including the
@@ -80,7 +83,7 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 	if req.Origin == "" {
 		req.Origin = outbox.OriginCLI
 	}
-	if req.Scope == "" {
+	if req.Scope == "" && req.Origin != outbox.OriginMCP {
 		req.Scope = "workspace:general"
 	}
 
@@ -110,13 +113,13 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 
 	// Resolve domain if not explicitly provided.
 	domain := strings.TrimSpace(req.Domain)
-	if domain == "" {
+	if domain == "" && req.Origin != outbox.OriginMCP {
 		resolved, err := cfg.ResolveDomain(req.Scope, "")
 		if err != nil {
 			return Result{}, err
 		}
 		domain = resolved
-	} else if !cfg.HasDomain(domain) {
+	} else if domain != "" && !cfg.HasDomain(domain) {
 		return Result{}, fmt.Errorf("domain %q is not in configured domains %v", domain, cfg.Domains)
 	}
 
@@ -126,6 +129,7 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 
 	op := outbox.Op{
 		V:          outbox.EnvelopeVersion,
+		Caller:     req.Caller,
 		OpID:       outbox.NewOpID("op"),
 		Kind:       req.Action,
 		Origin:     req.Origin,
@@ -197,6 +201,7 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 		}
 
 		payload, err := outbox.MarshalPayload(outbox.RulePayload{
+			DomainInferred:  req.DomainInferred,
 			SlotKey:         req.SlotKey,
 			Domain:          domain,
 			Category:        req.Category,
@@ -343,6 +348,7 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 			}
 		}
 		payload, err := outbox.MarshalPayload(outbox.HandoffPayload{
+			ScopeInferred: req.ScopeInferred, DomainInferred: req.DomainInferred,
 			WorkKey:   req.WorkKey,
 			Scope:     req.Scope,
 			Domain:    domain,
@@ -432,6 +438,8 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 		Anchor:        anchor,
 		Scope:         req.Scope,
 		Domain:        domain,
-		PendingVerify: req.Origin == outbox.OriginMCP && req.Action != outbox.KindHandoff,
+		PendingVerify: req.Origin == outbox.OriginMCP,
+		PendingSource: req.Origin == outbox.OriginMCP && !op.BoundCaller(),
+		Status:        "queued",
 	}, nil
 }

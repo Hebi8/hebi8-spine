@@ -29,7 +29,7 @@ type Stage0Summary struct {
 
 // ApplyOutboxOps runs deterministic 0-LLM Stage 0 reconciliation of outbox ops onto spine.db.
 // - Skips ops already present in processed_ops.
-// - Defers MCP non-handoff ops (rule|note|retract|proposal) carrying pending @t anchors so M2 back-binding handles them.
+// - Defers all MCP operations for source verification by compile.
 // - Applies ready session_bind, handoff, CLI rule/note/retract/proposal/core_edit ops and records terminal processed_ops status.
 // - Runs ExpireDynamicTables and bumps meta['rev'] when state changed.
 func (w *Writer) ApplyOutboxOps(ctx context.Context, cfg *config.Config, ops []outbox.Op, nowMs int64) (Stage0Summary, error) {
@@ -60,8 +60,8 @@ func (w *Writer) ApplyOutboxOps(ctx context.Context, cfg *config.Config, ops []o
 			return sum, err
 		}
 
-		// MCP ops other than handoff wait for raw transcript back-binding (M2) when carrying @t anchor.
-		if op.Origin == outbox.OriginMCP && op.Kind != outbox.KindHandoff && op.Kind != outbox.KindSessionBind {
+		// Local sync has no transcript reader. Never publish an unverified handoff here.
+		if op.Origin == outbox.OriginMCP {
 			sum.Deferred++
 			continue
 		}

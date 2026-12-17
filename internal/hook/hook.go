@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
-	"github.com/Hebi8/hebi8-spine/internal/guard"
+	"github.com/Hebi8/hebi8-spine/internal/host"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/syncer"
 	"github.com/Hebi8/hebi8-spine/pkg/opening"
@@ -40,6 +40,7 @@ type StdinEnvelope struct {
 // Options configures a single `h8s hook <host>` invocation.
 type Options struct {
 	Host             string
+	LauncherID       string
 	Subagent         bool
 	CwdFlag          string
 	ScopeFlag        string
@@ -139,10 +140,11 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 		domain, _ = cfg.ResolveDomain(scopeInfo.Scope, "")
 	}
 
-	hostSessionID := firstNonEmptyEnv(cfg.HostSessionIDEnvs, getenv)
+	signals := host.Identify(cfg, getenv, opts.LauncherID)
+	hostSessionID := signals.SessionID
 	parentRef := strings.TrimSpace(env.ParentConversationID)
 	if parentRef == "" {
-		parentRef = firstNonEmptyEnv(cfg.ParentSessionIDEnvs, getenv)
+		parentRef = host.FirstEnv(cfg.ParentSessionIDEnvs, getenv)
 	}
 
 	out := Outcome{
@@ -200,7 +202,10 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 		// Always refresh local-only recent session hints (including persona_mode="off")
 		// so h8s mcp can resolve local cwd/session hints even after outbox pruning.
 		if paths.CacheDir != "" {
-			ambientNativeKey := detectAmbientNativeKey(sessionKey, isSubagent, getenv)
+			ambientNativeKey := signals.NativeKey
+			if isSubagent || ambientNativeKey == sessionKey {
+				ambientNativeKey = ""
+			}
 			_ = outbox.UpsertRecentSession(paths.RecentSessionsLock(), paths.RecentSessionsFile(), outbox.RecentSession{
 				NodeID:           node.NodeID,
 				NodeName:         node.NodeName,
@@ -208,6 +213,8 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 				Host:             opts.Host,
 				HostSessionID:    hostSessionID,
 				AmbientNativeKey: ambientNativeKey,
+				NativeConfirmed:  signals.NativeKey == sessionKey,
+				InstanceID:       signals.InstanceID,
 				Cwd:              cwd,
 				Scope:            scopeInfo.Scope,
 				Domain:           domain,
@@ -263,44 +270,6 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 		out.OutputBytes = n
 	}
 	return out, nil
-}
-
-// detectAmbientNativeKey inspects the 3 official native CLI session env vars when a
-// top-level (!isSubagent) session hooks with a known stdin sessionKey. Only when a
-// single native session env var is present in the environment and differs from sessionKey
-// (meaning the host did not export its own competing native env var) is it recorded as
-// a leaked daemon/parent env var; nested multi-env CLIs already trigger multi-env ambiguity
-// in resolveNativeSessionKey without invalidating the still-running parent session.
-func detectAmbientNativeKey(sessionKey string, isSubagent bool, getenv func(string) string) string {
-	if isSubagent || sessionKey == "" {
-		return ""
-	}
-	nativeEnvs := []struct {
-		env    string
-		prefix string
-	}{
-		{"CLAUDE_CODE_SESSION_ID", "claude-code:"},
-		{"CODEX_THREAD_ID", "codex:"},
-		{"ANTIGRAVITY_CONVERSATION_ID", "antigravity:"},
-	}
-	var matched string
-	nonEmptyCount := 0
-	for _, item := range nativeEnvs {
-		if id := strings.TrimSpace(getenv(item.env)); id != "" {
-			nonEmptyCount++
-			if nonEmptyCount > 1 {
-				return ""
-			}
-			cand := item.prefix + id
-			if guard.ValidateSessionKey(cand) == nil {
-				matched = cand
-			}
-		}
-	}
-	if matched != "" && matched != sessionKey {
-		return matched
-	}
-	return ""
 }
 
 func resolveHookCwd(cwdFlag string, env StdinEnvelope, getenv func(string) string) string {
@@ -384,15 +353,6 @@ func resolvePersonaMode(eventName string, subagentFlag bool, env StdinEnvelope, 
 		return "worker"
 	}
 	return "interactive"
-}
-
-func firstNonEmptyEnv(names []string, getenv func(string) string) string {
-	for _, name := range names {
-		if v := strings.TrimSpace(getenv(name)); v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func marshalHostEnvelope(host, eventName, contextText string) ([]byte, error) {

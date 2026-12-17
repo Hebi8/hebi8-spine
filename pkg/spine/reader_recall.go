@@ -15,13 +15,14 @@ import (
 
 // RecallRequest specifies parameters for zero-FTS5 read-only recall (doc 03 §IV.1 / §IV.3).
 type RecallRequest struct {
-	Query             string `json:"query,omitempty"`
-	WorkspaceScope    string `json:"workspace_scope,omitempty"` // Current workspace scope for scope_visibility isolation
-	Scope             string `json:"scope,omitempty"`           // Explicit scope filter (--scope / MCP scope param)
-	Domain            string `json:"domain,omitempty"`          // Explicit domain slug or "all"
-	IncludeSuperseded bool   `json:"include_superseded,omitempty"`
-	IncludeRetracted  bool   `json:"include_retracted,omitempty"`
-	NowMs             int64  `json:"-"`
+	AllowedDomains    []string `json:"-"` // optional caller ceiling, nil keeps manual CLI semantics
+	Query             string   `json:"query,omitempty"`
+	WorkspaceScope    string   `json:"workspace_scope,omitempty"` // Current workspace scope for scope_visibility isolation
+	Scope             string   `json:"scope,omitempty"`           // Explicit scope filter (--scope / MCP scope param)
+	Domain            string   `json:"domain,omitempty"`          // Explicit domain slug or "all"
+	IncludeSuperseded bool     `json:"include_superseded,omitempty"`
+	IncludeRetracted  bool     `json:"include_retracted,omitempty"`
+	NowMs             int64    `json:"-"`
 }
 
 // RecallResult contains matched active rules, open works, marks, and event notes.
@@ -57,6 +58,15 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 	}
 
 	visibleDomains := r.resolveRecallDomains(req)
+	if req.AllowedDomains != nil {
+		visibleDomains = slices.DeleteFunc(visibleDomains, func(d string) bool {
+			return !slices.Contains(req.AllowedDomains, d) || req.Scope != "" && !r.cfg.IsDomainVisible(req.Scope, d)
+		})
+		// domainMatches treats an absent filter as unrestricted.
+		if len(visibleDomains) == 0 {
+			return RecallResult{}, fmt.Errorf("domain not visible to this caller")
+		}
+	}
 
 	// Step 3: Query snapshot.db (lexicon + processed_ops + supersedes + parameterized LIKE/instr search).
 	st := &State{
@@ -170,6 +180,10 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 		}
 	}
 
+	// Marks have no domain tags.
+	if req.AllowedDomains != nil && len(req.AllowedDomains) < len(r.cfg.Domains) {
+		st.Marks = nil
+	}
 	var matchedMarks []Mark
 	for _, m := range st.Marks {
 		if len(termGroups) == 0 || matchTermGroups(markHaystack(m), termGroups) {

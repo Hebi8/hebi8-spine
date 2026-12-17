@@ -42,7 +42,21 @@ type Op struct {
 	SessionKey string          `json:"session_key"`
 	CreatedAt  int64           `json:"created_at"`
 	HumanQuote string          `json:"human_quote,omitempty"`
+	Caller     *Caller         `json:"caller,omitempty"`
 	Payload    json.RawMessage `json:"payload"`
+}
+
+// Caller captures the launch context at enqueue time. Only the stdio
+// adapter supplies it. Older queues have no proof of caller identity.
+type Caller struct {
+	Scope          string   `json:"scope,omitempty"`
+	Domain         string   `json:"domain,omitempty"`
+	PersonaMode    string   `json:"persona_mode,omitempty"`
+	VisibleDomains []string `json:"visible_domains,omitempty"`
+}
+
+func (op Op) BoundCaller() bool {
+	return op.Caller != nil && op.SessionKey != "" && op.SessionKey != "mcp:default" && op.Caller.Scope != "" && op.Caller.Domain != ""
 }
 
 // SessionBindPayload records session binding metadata emitted by h8s hook.
@@ -61,6 +75,7 @@ type SessionBindPayload struct {
 
 // RulePayload creates or updates a slot_rule.
 type RulePayload struct {
+	DomainInferred  bool   `json:"domain_inferred,omitempty"`
 	SlotKey         string `json:"slot_key"`
 	Domain          string `json:"domain"`
 	Category        string `json:"category"`
@@ -100,16 +115,18 @@ type NotePayload struct {
 
 // HandoffPayload creates or updates an open_works handoff entry.
 type HandoffPayload struct {
-	WorkKey   string `json:"work_key"`
-	Scope     string `json:"scope"`
-	Domain    string `json:"domain"`
-	NodeID    string `json:"node_id"`
-	Actor     string `json:"actor"`
-	Summary   string `json:"summary"`
-	NextStep  string `json:"next_step,omitempty"`
-	Anchor    string `json:"anchor"`
-	UpdatedAt int64  `json:"updated_at"`
-	Status    string `json:"status"`
+	ScopeInferred  bool   `json:"scope_inferred,omitempty"`
+	DomainInferred bool   `json:"domain_inferred,omitempty"`
+	WorkKey        string `json:"work_key"`
+	Scope          string `json:"scope"`
+	Domain         string `json:"domain"`
+	NodeID         string `json:"node_id"`
+	Actor          string `json:"actor"`
+	Summary        string `json:"summary"`
+	NextStep       string `json:"next_step,omitempty"`
+	Anchor         string `json:"anchor"`
+	UpdatedAt      int64  `json:"updated_at"`
+	Status         string `json:"status"`
 }
 
 // RetractPayload retracts a note (n_...) or retires a rule slot (slot:<slot_key>).

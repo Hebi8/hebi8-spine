@@ -312,15 +312,21 @@ func TestMCPSessionKeyPriorityAndValidation(t *testing.T) {
 			NowFn:       func() time.Time { return now },
 		})
 
-		// Valid arguments.session_key overrides CLI flag and env var.
+		// A key supplied by the tool can confirm the operator binding, never replace it.
+		mismatch := invokeMCPTool(t, srv, "h8s_record", map[string]any{
+			"action": "note", "session_key": "antigravity:arg-explicit", "title": "different", "decision": "must fail",
+		})
+		if !mismatch.IsError {
+			t.Fatalf("tool changed caller: %+v", mismatch)
+		}
 		okRes := invokeMCPTool(t, srv, "h8s_record", map[string]any{
 			"action":      "note",
-			"session_key": "antigravity:arg-explicit",
+			"session_key": "claude-code:flag-fallback",
 			"title":       "显式会话参数",
 			"decision":    "采用入参 session_key",
 			"human_quote": "就用这个会话键记录下来",
 		})
-		if okRes.IsError || !strings.Contains(okRes.Text, "h8c://laptop-pro/antigravity:arg-explicit@t") || !strings.Contains(okRes.Text, `"pending_verify":true`) {
+		if okRes.IsError || !strings.Contains(okRes.Text, "h8c://laptop-pro/claude-code:flag-fallback@t") || !strings.Contains(okRes.Text, `"pending_verify":true`) {
 			t.Fatalf("unexpected valid arguments.session_key result: %+v", okRes)
 		}
 
@@ -341,7 +347,7 @@ func TestMCPSessionKeyPriorityAndValidation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(ops) != 1 || ops[0].SessionKey != "antigravity:arg-explicit" {
+		if len(ops) != 1 || ops[0].SessionKey != "claude-code:flag-fallback" {
 			t.Fatalf("expected exactly 1 valid op in outbox, got %+v", ops)
 		}
 	})
@@ -352,6 +358,11 @@ func TestMCPSessionKeyPriorityAndValidation(t *testing.T) {
 		defer reader.Close()
 
 		envVal := "codex:env-007"
+		if err := outbox.UpsertRecentSession(paths.RecentSessionsLock(), paths.RecentSessionsFile(), outbox.RecentSession{
+			NodeID: cfg.NodeID, SessionKey: envVal, Scope: "repo:acme/sync-bus", Domain: "work", PersonaMode: "interactive", NativeConfirmed: true, BoundAt: now.UnixMilli(),
+		}); err != nil {
+			t.Fatal(err)
+		}
 		srv := mcp.NewServer(paths, cfg, reader, mcp.Options{
 			Scope:            "repo:acme/sync-bus",
 			Cwd:              base,
@@ -428,6 +439,17 @@ func TestMCPSessionKeyPriorityAndValidation(t *testing.T) {
 					"decision":    "按优先级自动解析会话键",
 					"human_quote": "定下来按三端环境变量解析",
 				})
+				if res.IsError || !strings.Contains(res.Text, "mcp:default@t") || !strings.Contains(res.Text, `"pending_source":true`) {
+					t.Fatalf("unbound native variable treated as proof: %+v", res)
+				}
+				if tc.envKey != "" {
+					if err := outbox.UpsertRecentSession(paths.RecentSessionsLock(), paths.RecentSessionsFile(), outbox.RecentSession{
+						NodeID: cfg.NodeID, SessionKey: tc.wantKey, Scope: "workspace:general", Domain: "work", PersonaMode: "interactive", NativeConfirmed: true, BoundAt: now.UnixMilli(),
+					}); err != nil {
+						t.Fatal(err)
+					}
+					res = invokeMCPTool(t, srv, "h8s_record", map[string]any{"action": "note", "title": "bound", "decision": "use stdin"})
+				}
 				wantAnchor := fmt.Sprintf("h8c://laptop-pro/%s@t", tc.wantKey)
 				if res.IsError || !strings.Contains(res.Text, wantAnchor) {
 					t.Fatalf("case %s expected anchor %q, got: %+v", tc.name, wantAnchor, res)
@@ -582,7 +604,7 @@ func TestMCPRecentSessionsAfterPruneParentCwdAndOffExclusion(t *testing.T) {
 
 	// 1. Run interactive hook + newer worker subagent hook in repoDir.
 	var hookOut bytes.Buffer
-	if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+	if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{LauncherID: "process:main",
 		Host:             hook.HostClaude,
 		Stdin:            strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"main-01","cwd":"` + repoDir + `"}`),
 		Stdout:           &hookOut,
@@ -592,7 +614,7 @@ func TestMCPRecentSessionsAfterPruneParentCwdAndOffExclusion(t *testing.T) {
 		t.Fatal(err)
 	}
 	hookOut.Reset()
-	if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+	if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{LauncherID: "process:main",
 		Host:             hook.HostClaude,
 		Subagent:         true,
 		Stdin:            strings.NewReader(`{"hook_event_name":"SubagentStart","session_id":"main-01","agent_id":"sub01","cwd":"` + repoDir + `"}`),
@@ -634,7 +656,7 @@ func TestMCPRecentSessionsAfterPruneParentCwdAndOffExclusion(t *testing.T) {
 
 	// 3. Start MCP server from pluginDir with ParentCwdFn returning repoDir.
 	//    Must recover repoDir + scope="repo:acme/sync-bus" AND prefer interactive main-01 over newer worker sub01!
-	srv := mcp.NewServer(paths, cfg, reader, mcp.Options{
+	srv := mcp.NewServer(paths, cfg, reader, mcp.Options{LauncherID: "process:main",
 		DisableSpawnSync: true,
 		Getenv: func(k string) string {
 			if k == "CLAUDE_PROJECT_DIR" {
@@ -655,13 +677,13 @@ func TestMCPRecentSessionsAfterPruneParentCwdAndOffExclusion(t *testing.T) {
 		!strings.Contains(res1.Text, "h8c://laptop-pro/claude-code:main-01@t") ||
 		!strings.Contains(res1.Text, `"scope":"repo:acme/sync-bus"`) ||
 		!strings.Contains(res1.Text, `"domain":"work"`) {
-		t.Fatalf("expected interactive main-01 via recent_sessions+ParentCwdFn, got: %+v", res1)
+		t.Fatalf("expected interactive main-01 via recent_sessions + launcher, got: %+v", res1)
 	}
 
 	// 4. Late persona_mode="off" for main-01 alone (while sub01 worker is still active in same cwd)
-	//    MUST immediately prevent guessing any session in that cwd and fall back to mcp:default!
+	//    MUST immediately prevent guessing any session in that cwd and refuse writes!
 	hookOut.Reset()
-	if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+	if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{LauncherID: "process:main",
 		Host:   hook.HostClaude,
 		Stdin:  strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"main-01","cwd":"` + repoDir + `"}`),
 		Stdout: &hookOut,
@@ -680,18 +702,18 @@ func TestMCPRecentSessionsAfterPruneParentCwdAndOffExclusion(t *testing.T) {
 	resAfterOff := invokeMCPTool(t, srv, "h8s_record", map[string]any{
 		"action":   "handoff",
 		"work_key": "wk:after-off",
-		"summary":  "同目录存在活跃 off 会话后不得猜任何会话",
+		"summary":  "已绑定实例切换为 off 后拒绝写入",
 	})
-	if resAfterOff.IsError || !strings.Contains(resAfterOff.Text, "h8c://laptop-pro/mcp:default@t") {
-		t.Fatalf("expected fallback to mcp:default when an active off session shares cwd, got: %+v", resAfterOff)
+	if !resAfterOff.IsError || !strings.Contains(resAfterOff.Text, "off") {
+		t.Fatalf("expected explicit refusal after the instance switched off, got: %+v", resAfterOff)
 	}
 
-	// 5. Non-git ParentCwdFn matching recent_sessions.json when hook arrives AFTER NewServer started.
+	// 5. Launcher matching recent_sessions.json when hook arrives AFTER NewServer started.
 	plainWorkDir := filepath.Join(base, "plain-notes")
 	if err := os.MkdirAll(plainWorkDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	srvLate := mcp.NewServer(paths, cfg, reader, mcp.Options{
+	srvLate := mcp.NewServer(paths, cfg, reader, mcp.Options{LauncherID: "process:late",
 		DisableSpawnSync: true,
 		Getenv: func(k string) string {
 			if k == "CLAUDE_PROJECT_DIR" {
@@ -703,7 +725,7 @@ func TestMCPRecentSessionsAfterPruneParentCwdAndOffExclusion(t *testing.T) {
 		NowFn:       func() time.Time { return time.UnixMilli(nowMs + 5000) },
 	})
 	hookOut.Reset()
-	if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+	if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{LauncherID: "process:late",
 		Host:             hook.HostCodex,
 		Stdin:            strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"plain-late-1","cwd":"` + plainWorkDir + `"}`),
 		Stdout:           &hookOut,
@@ -769,7 +791,12 @@ func TestMCPNativeEnvRecoversScopeFromRecentSessionsWithoutSpineDB(t *testing.T)
 
 	// Run hook to populate outbox.jsonl + recent_sessions.json, then apply, prune outbox, AND remove spine.db!
 	var hookOut bytes.Buffer
-	if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+	if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{Getenv: func(k string) string {
+		if k == "CLAUDE_CODE_SESSION_ID" {
+			return "recent-only-1"
+		}
+		return ""
+	},
 		Host:             hook.HostClaude,
 		Stdin:            strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"recent-only-1","cwd":"` + repoDir + `"}`),
 		Stdout:           &hookOut,
@@ -883,8 +910,8 @@ func TestMCPAmbiguityAndOffGuards(t *testing.T) {
 		})
 		if res.IsError ||
 			!strings.Contains(res.Text, "h8c://laptop-pro/mcp:default@t") ||
-			!strings.Contains(res.Text, `"scope":"workspace:general"`) {
-			t.Fatalf("expected ambiguous native envs to fall back to mcp:default & workspace:general, got: %+v", res)
+			!strings.Contains(res.Text, `"pending_source":true`) {
+			t.Fatalf("expected ambiguous native envs to stay pending, got: %+v", res)
 		}
 	})
 
@@ -935,23 +962,23 @@ func TestMCPAmbiguityAndOffGuards(t *testing.T) {
 			"work_key":    "wk:explicit-unbound",
 			"summary":     "显式未绑定会话不得串用 host_session_id 的 scope",
 		})
-		if resUnbound.IsError ||
-			!strings.Contains(resUnbound.Text, "h8c://laptop-pro/claude-code:explicit-unbound@t") ||
-			!strings.Contains(resUnbound.Text, `"scope":"workspace:general"`) {
-			t.Fatalf("explicit unbound session_key borrowed wrong scope: %+v", resUnbound)
+		if !resUnbound.IsError {
+			t.Fatalf("unbound argument key swapped the caller: %+v", resUnbound)
 		}
 
-		// Explicit session_key WITH its own local binding recovers its own scope (repo:acme/own-repo).
+		// Even a key with a real binding cannot replace the caller.
 		resOwn := invokeMCPTool(t, srv, "h8s_record", map[string]any{
 			"action":      "handoff",
 			"session_key": "claude-code:explicit-own",
 			"work_key":    "wk:explicit-own",
 			"summary":     "显式已绑定会话仅恢复自身 scope",
 		})
-		if resOwn.IsError ||
-			!strings.Contains(resOwn.Text, "h8c://laptop-pro/claude-code:explicit-own@t") ||
-			!strings.Contains(resOwn.Text, `"scope":"repo:acme/own-repo"`) {
-			t.Fatalf("explicit bound session_key failed to recover own scope: %+v", resOwn)
+		if !resOwn.IsError {
+			t.Fatalf("argument borrowed another binding: %+v", resOwn)
+		}
+		ok := invokeMCPTool(t, srv, "h8s_record", map[string]any{"action": "handoff", "work_key": "wk:other", "summary": "bound"})
+		if ok.IsError || !strings.Contains(ok.Text, "codex:host-other@") || !strings.Contains(ok.Text, "repo:acme/other-repo") {
+			t.Fatalf("lost original caller: %+v", ok)
 		}
 	})
 
@@ -1083,12 +1110,10 @@ func TestMCPAmbiguityAndOffGuards(t *testing.T) {
 		res := invokeMCPTool(t, srv, "h8s_record", map[string]any{
 			"action":   "handoff",
 			"work_key": "wk:host-off",
-			"summary":  "宿主会话切 off 后必须直接回退占位符不滑落步骤5b",
+			"summary":  "宿主会话切 off 后拒绝写入",
 		})
-		if res.IsError ||
-			!strings.Contains(res.Text, "h8c://laptop-pro/mcp:default@t") ||
-			!strings.Contains(res.Text, `"scope":"workspace:general"`) {
-			t.Fatalf("expected off host_session_id to fall directly to mcp:default without recovering scope or step5b guessing, got: %+v", res)
+		if !res.IsError || !strings.Contains(res.Text, "off") {
+			t.Fatalf("off host must not enqueue: %+v", res)
 		}
 	})
 
@@ -1213,10 +1238,8 @@ func TestMCPAmbiguityAndOffGuards(t *testing.T) {
 			"work_key": "wk:sub-then-off",
 			"summary":  "最新 off 绑定仍必须阻断宿主会话匹配",
 		})
-		if resOff.IsError ||
-			!strings.Contains(resOff.Text, "h8c://laptop-pro/mcp:default@t") ||
-			!strings.Contains(resOff.Text, `"scope":"workspace:general"`) {
-			t.Fatalf("expected latest off binding to block and fall back to mcp:default/workspace:general, got: %+v", resOff)
+		if !resOff.IsError || !strings.Contains(resOff.Text, "off") {
+			t.Fatalf("off generation must block: %+v", resOff)
 		}
 	})
 
@@ -1272,7 +1295,7 @@ func TestMCPAmbiguityAndOffGuards(t *testing.T) {
 		}
 		if err := outbox.UpsertRecentSession(paths.RecentSessionsLock(), paths.RecentSessionsFile(), outbox.RecentSession{
 			NodeID: cfg.NodeID, NodeName: cfg.NodeName, SessionKey: "claude-code:explicit-own",
-			Host: "claude", Cwd: ownDir, Scope: "repo:acme/own-repo",
+			Host: "claude", InstanceID: "process:own", Cwd: ownDir, Scope: "repo:acme/own-repo",
 			Domain: "work", PersonaMode: "interactive", BoundAt: nowMs - 5000, UpdatedAt: nowMs - 5000,
 		}); err != nil {
 			t.Fatal(err)
@@ -1280,7 +1303,7 @@ func TestMCPAmbiguityAndOffGuards(t *testing.T) {
 
 		reader := spine.NewReader(paths, cfg)
 		defer reader.Close()
-		srv := mcp.NewServer(paths, cfg, reader, mcp.Options{
+		srv := mcp.NewServer(paths, cfg, reader, mcp.Options{LauncherID: "process:own",
 			DisableSpawnSync: true,
 			Getenv: func(k string) string {
 				if k == "CLAUDE_PROJECT_DIR" {
@@ -1292,7 +1315,7 @@ func TestMCPAmbiguityAndOffGuards(t *testing.T) {
 			NowFn:       func() time.Time { return time.UnixMilli(nowMs) },
 		})
 
-		// 1. Explicit arguments.session_key="claude-code:explicit-own" recovers own-repo, NOT other-repo!
+		// 1. An argument that agrees with the launcher is accepted.
 		resOwn := invokeMCPTool(t, srv, "h8s_record", map[string]any{
 			"action":      "handoff",
 			"session_key": "claude-code:explicit-own",
@@ -1305,37 +1328,35 @@ func TestMCPAmbiguityAndOffGuards(t *testing.T) {
 			t.Fatalf("explicit session_key failed to recover own-repo (or leaked other-repo): %+v", resOwn)
 		}
 
-		// 2. Explicit unbound session_key stays workspace:general (never borrows other-repo).
+		// 2. An argument that conflicts with the launcher must fail.
 		resUnbound := invokeMCPTool(t, srv, "h8s_record", map[string]any{
 			"action":      "handoff",
 			"session_key": "claude-code:explicit-unbound",
 			"work_key":    "wk:b4-explicit-unbound",
 			"summary":     "显式未绑定会话不得串用父目录缓存 scope",
 		})
-		if resUnbound.IsError ||
-			!strings.Contains(resUnbound.Text, "h8c://laptop-pro/claude-code:explicit-unbound@t") ||
-			!strings.Contains(resUnbound.Text, `"scope":"workspace:general"`) {
-			t.Fatalf("explicit unbound session_key borrowed wrong scope: %+v", resUnbound)
+		if !resUnbound.IsError {
+			t.Fatalf("argument changed caller: %+v", resUnbound)
 		}
 
-		// 3. Call without explicit session_key resolves unique parent-cwd session AND recovers its other-repo scope!
+		// 3. Parent cwd does not displace the launcher after a rejected request.
 		resImplicit := invokeMCPTool(t, srv, "h8s_record", map[string]any{
 			"action":   "handoff",
 			"work_key": "wk:b4-implicit-parent",
-			"summary":  "未传 session_key 时按唯一父目录会话延迟恢复 other-repo",
+			"summary":  "未传 session_key 时使用已确认实例",
 		})
 		if resImplicit.IsError ||
-			!strings.Contains(resImplicit.Text, "h8c://laptop-pro/codex:other-in-parent@t") ||
-			!strings.Contains(resImplicit.Text, `"scope":"repo:acme/other-repo"`) {
-			t.Fatalf("implicit parent-cwd call failed to resolve session or defer-recover other-repo: %+v", resImplicit)
+			!strings.Contains(resImplicit.Text, "h8c://laptop-pro/claude-code:explicit-own@t") ||
+			!strings.Contains(resImplicit.Text, `"scope":"repo:acme/own-repo"`) {
+			t.Fatalf("implicit call lost own binding: %+v", resImplicit)
 		}
 
-		// 4. h8s_recall without explicit scope ALSO defer-recovers other-repo from unique parent-cwd binding!
+		// 4. h8s_recall without explicit scope ALSO recovers own-repo from unique parent-cwd binding!
 		recRes := invokeMCPTool(t, srv, "h8s_recall", map[string]any{"query": "延迟作用域"})
 		if recRes.IsError ||
 			!strings.Contains(recRes.Text, "延迟作用域工程卡") ||
 			strings.Contains(recRes.Text, "延迟作用域生活卡") {
-			t.Fatalf("h8s_recall failed to defer-recover other-repo visibility isolation: %+v", recRes)
+			t.Fatalf("h8s_recall failed to recover own-repo visibility isolation: %+v", recRes)
 		}
 	})
 }

@@ -213,24 +213,11 @@ func TestLeakedDaemonNativeEnvRejectedViaHookAmbientDetection(t *testing.T) {
 	if !strings.Contains(recRes.Anchor, "mcp:default") {
 		t.Fatalf("expected mcp:default when sole CWD binding was rejected as leaked, got %+v", recRes)
 	}
-	if recRes.Scope != "workspace:general" {
-		t.Fatalf("expected scope workspace:general (not poisoned repo:acme/repo-a), got %q", recRes.Scope)
+	if recRes.Scope != "" || recRes.Domain != "" || !recRes.PendingSource {
+		t.Fatalf("unbound source acquired defaults: %+v", recRes)
 	}
-
-	recallTxt, isErr := callMCPToolJSONL(t, srv, "h8s_recall", map[string]any{
-		"query": "发版",
-	})
-	if isErr {
-		t.Fatalf("h8s_recall failed: %s", recallTxt)
-	}
-	var recallRes spine.RecallResult
-	if err := json.Unmarshal([]byte(recallTxt), &recallRes); err != nil {
-		t.Fatal(err)
-	}
-	// In companion profile, workspace:general exposes ["work", "life"], whereas repo:acme/repo-a exposes only ["work"].
-	wantDomains := []string{"work", "life"}
-	if !reflect.DeepEqual(recallRes.VisibleDomains, wantDomains) {
-		t.Fatalf("expected recall workspace scope to remain workspace:general (domains=%v), got %v", wantDomains, recallRes.VisibleDomains)
+	if txt, denied := callMCPToolJSONL(t, srv, "h8s_recall", map[string]any{"query": "发版"}); !denied {
+		t.Fatalf("unbound caller got unrestricted recall: %s", txt)
 	}
 }
 
@@ -294,7 +281,7 @@ func TestNestedCLISpawningInsideActiveParentPreservesParentIdentityAndDomainIsol
 	// 1. Parent Codex sessionA hooks in boundDir with H8S_SCOPE=repo:acme/app.
 	const parentThread = "session-parent-codex"
 	var outA bytes.Buffer
-	if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+	if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{LauncherID: "process:parent",
 		Host:   hook.HostCodex,
 		Stdin:  strings.NewReader(`{"session_id":"` + parentThread + `","cwd":` + mustJSONString(t, boundDir) + `}`),
 		Stdout: &outA,
@@ -317,7 +304,7 @@ func TestNestedCLISpawningInsideActiveParentPreservesParentIdentityAndDomainIsol
 	// 2. Parent MCP server starts in mcpDir (bound.Cwd != s.cwd!) and completes ONLY initialize + tools/list
 	// (ZERO prior tools/call before nested cross-host children start!).
 	nowCur := t0.Add(2 * time.Second)
-	parentSrv := mcp.NewServer(paths, cfg, reader, mcp.Options{
+	parentSrv := mcp.NewServer(paths, cfg, reader, mcp.Options{LauncherID: "process:parent",
 		Cwd: mcpDir,
 		Getenv: func(k string) string {
 			if k == "CODEX_THREAD_ID" {
@@ -409,15 +396,13 @@ func TestNestedCLISpawningInsideActiveParentPreservesParentIdentityAndDomainIsol
 	txtOff, isErr := callMCPToolJSONL(t, parentSrv, "h8s_record", map[string]any{
 		"action":   "handoff",
 		"work_key": "wk:parent-turned-off",
-		"summary":  "验证已建立父会话切为隐私关闭态后立即降级为占位锚点",
+		"summary":  "验证已建立父会话切为隐私关闭态后拒绝记录",
 	})
-	if isErr {
-		t.Fatalf("parent off handoff failed: %s", txtOff)
+	if !isErr || !strings.Contains(txtOff, "off") {
+		t.Fatalf("expected off to reject writes: %s", txtOff)
 	}
-	var resParentOff record.Result
-	_ = json.Unmarshal([]byte(txtOff), &resParentOff)
-	if !strings.Contains(resParentOff.Anchor, "mcp:default") || resParentOff.Scope != "workspace:general" {
-		t.Fatalf("expected established parent switched to off to hard-block to mcp:default + workspace:general, got %+v", resParentOff)
+	if txt, denied := callMCPToolJSONL(t, parentSrv, "h8s_recall", map[string]any{"domain": "all"}); !denied {
+		t.Fatalf("off session could read: %s", txt)
 	}
 }
 
@@ -484,7 +469,7 @@ func TestFreshUnboundNativeSessionWinsOverOlderSameDirBinding(t *testing.T) {
 
 	// A brand-new legitimate Codex session starts in repoADir with CODEX_THREAD_ID=freshThread
 	// before any hook binding exists for freshThread. It has zero leakage/expiry evidence and
-	// MUST be honored instead of being displaced by olderConv!
+	// MUST NOT be displaced by olderConv. Wait for its own Hook.
 	const freshThread = "019a0000-bbbb-7ccc-8ddd-eeeeeeeeeeee"
 	srv := mcp.NewServer(paths, cfg, reader, mcp.Options{
 		Cwd: repoADir,
@@ -510,11 +495,23 @@ func TestFreshUnboundNativeSessionWinsOverOlderSameDirBinding(t *testing.T) {
 	if err := json.Unmarshal([]byte(txt), &res); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(res.Anchor, "codex:"+freshThread) {
-		t.Fatalf("expected fresh unbound native session codex:%s to win, got %+v", freshThread, res)
+	if !strings.Contains(res.Anchor, "mcp:default") || res.Domain != "" || !res.PendingSource {
+		t.Fatalf("unbound session misattributed: %+v", res)
 	}
-	if res.Scope != "repo:acme/repo-a" {
-		t.Fatalf("expected scope repo:acme/repo-a, got %q", res.Scope)
+	if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+		Host: hook.HostCodex, Stdin: strings.NewReader(`{"session_id":"` + freshThread + `","cwd":` + mustJSONString(t, repoADir) + `}`), Now: now, DisableSpawnSync: true,
+		Getenv: func(k string) string {
+			if k == "CODEX_THREAD_ID" {
+				return freshThread
+			}
+			return ""
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	txt, isErr = callMCPToolJSONL(t, srv, "h8s_record", map[string]any{"action": "handoff", "work_key": "wk:fresh", "summary": "ready"})
+	if isErr || json.Unmarshal([]byte(txt), &res) != nil || !strings.Contains(res.Anchor, "codex:"+freshThread) || res.Scope != "repo:acme/repo-a" || res.Domain != "work" {
+		t.Fatalf("fresh hook not adopted: %s", txt)
 	}
 }
 
@@ -608,8 +605,8 @@ func TestNativeEnvExpiredOver24HoursScopeConflictAndOffBlocking(t *testing.T) {
 	}
 	var resExpired record.Result
 	_ = json.Unmarshal([]byte(txt), &resExpired)
-	if !strings.Contains(resExpired.Anchor, "mcp:default") || resExpired.Scope != "workspace:general" {
-		t.Fatalf("expected >24h expired CODEX_THREAD_ID to fall back to mcp:default + workspace:general, got %+v", resExpired)
+	if !strings.Contains(resExpired.Anchor, "mcp:default") || resExpired.Scope != "" || resExpired.Domain != "" || !resExpired.PendingSource {
+		t.Fatalf("expected >24h expired CODEX_THREAD_ID to stay unbound, got %+v", resExpired)
 	}
 
 	// 2a. Scope-conflicting native key whose CWD happens to equal repoCDir (e.g. previously bound with
@@ -644,12 +641,12 @@ func TestNativeEnvExpiredOver24HoursScopeConflictAndOffBlocking(t *testing.T) {
 	}
 	var resConflictSameDir record.Result
 	_ = json.Unmarshal([]byte(txt), &resConflictSameDir)
-	if !strings.Contains(resConflictSameDir.Anchor, "mcp:default") || resConflictSameDir.Scope != "repo:acme/repo-c" {
-		t.Fatalf("expected scope-conflicted key in repoCDir to fall back to mcp:default + repo:acme/repo-c, got %+v", resConflictSameDir)
+	if !strings.Contains(resConflictSameDir.Anchor, "mcp:default") || resConflictSameDir.Scope != "" || !resConflictSameDir.PendingSource {
+		t.Fatalf("expected scope-conflicted key in repoCDir to stay unbound, got %+v", resConflictSameDir)
 	}
 
 	// 2b. Active (<24h) session bound to repo:acme/repo-a while MCP server runs in repo:acme/repo-b
-	// with a valid repo-b active session -> rejects repoAConv and resolves to codex:repoBConv!
+	// with a valid repo-b active session -> neither directory nor environment is proof.
 	const repoAConv = "22222222-3333-4444-5555-666666666666"
 	const repoBConv = "77777777-8888-9999-aaaa-bbbbbbbbbbbb"
 	for _, entry := range []outbox.RecentSession{
@@ -684,18 +681,18 @@ func TestNativeEnvExpiredOver24HoursScopeConflictAndOffBlocking(t *testing.T) {
 	txt, isErr = callMCPToolJSONL(t, srvConflict, "h8s_record", map[string]any{
 		"action":   "handoff",
 		"work_key": "wk:repo-b-handoff",
-		"summary":  "验证跨仓库环境变量冲突时自动回退到当前工作区真实活跃会话",
+		"summary":  "验证跨仓库环境变量冲突时不自动认领任何会话",
 	})
 	if isErr {
 		t.Fatalf("conflict handoff failed: %s", txt)
 	}
 	var resConflict record.Result
 	_ = json.Unmarshal([]byte(txt), &resConflict)
-	if !strings.Contains(resConflict.Anchor, "codex:"+repoBConv) || resConflict.Scope != "repo:acme/repo-b" {
-		t.Fatalf("expected repo-b active binding codex:%s with scope repo:acme/repo-b, got %+v", repoBConv, resConflict)
+	if !strings.Contains(resConflict.Anchor, "mcp:default") || resConflict.Scope != "" || !resConflict.PendingSource {
+		t.Fatalf("expected neither ambient session, got %+v", resConflict)
 	}
 
-	// 3. Active PersonaMode == "off" session MUST immediately hard-block to mcp:default
+	// 3. Active PersonaMode == "off" session MUST immediately block
 	// BOTH via native env var AND via explicit arguments.session_key / --session-key!
 	const offSid = "off-session-9999"
 	if err := outbox.UpsertRecentSession(paths.RecentSessionsLock(), paths.RecentSessionsFile(), outbox.RecentSession{
@@ -722,28 +719,17 @@ func TestNativeEnvExpiredOver24HoursScopeConflictAndOffBlocking(t *testing.T) {
 		"work_key": "wk:off-check",
 		"summary":  "验证隐私关闭态原生会话禁止回退猜其他会话或借用场域",
 	})
-	if isErr {
-		t.Fatalf("off handoff failed: %s", txt)
+	if !isErr || !strings.Contains(txt, "off") {
+		t.Fatalf("off handoff was not blocked: %s", txt)
 	}
-	var resOff record.Result
-	_ = json.Unmarshal([]byte(txt), &resOff)
-	if !strings.Contains(resOff.Anchor, "mcp:default") || resOff.Scope != "workspace:general" {
-		t.Fatalf("expected off native session to block to mcp:default + workspace:general, got %+v", resOff)
-	}
-
 	txtExplicitOff, isErr := callMCPToolJSONL(t, srvOff, "h8s_record", map[string]any{
 		"action":      "handoff",
 		"session_key": "claude-code:" + offSid,
 		"work_key":    "wk:off-explicit-check",
-		"summary":     "验证显式传入已处于隐私关闭态的会话键同样强制降级为占位锚点",
+		"summary":     "验证显式传入已处于隐私关闭态的会话键同样阻止写入",
 	})
-	if isErr {
-		t.Fatalf("explicit off handoff failed: %s", txtExplicitOff)
-	}
-	var resExplicitOff record.Result
-	_ = json.Unmarshal([]byte(txtExplicitOff), &resExplicitOff)
-	if !strings.Contains(resExplicitOff.Anchor, "mcp:default") || resExplicitOff.Scope != "workspace:general" {
-		t.Fatalf("expected explicit off session_key to hard-block to mcp:default + workspace:general, got %+v", resExplicitOff)
+	if !isErr || !strings.Contains(txtExplicitOff, "off") {
+		t.Fatalf("explicit off handoff was not blocked: %s", txtExplicitOff)
 	}
 }
 

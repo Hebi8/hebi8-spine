@@ -9,7 +9,7 @@
 ## 一、主体优先的确定性开场拼装协议（`h8s open`）
 
 遵循四条核心准则：
-1. **输入相同则逐字相同（0 LLM、0 网络机械拼装）**：完全由本地不可变 `snapshot.db`（`mode=ro&immutable=1`）+ 本地尚未对账清理的 `outbox.jsonl` 两层确定性算出（无任何中间叠加缓存文件），热路径 `< 20ms` 返回；尚未经 Hub 原片回绑的本地 `mcp` 权威操作叠加展示时标注 `[待核]`。
+1. **输入相同则逐字相同（0 LLM、0 网络机械拼装）**：完全由本地不可变 `snapshot.db`（`mode=ro&immutable=1`）+ 本地尚未对账清理的 `outbox.jsonl` 两层确定性算出（无任何中间叠加缓存文件），热路径 `< 20ms` 返回；有确定调用者和域的本地 MCP 权威操作可标注 `[待核]`。归属待核的操作和 MCP 交接只计入队列数量，核验前不参与开场、召回、词典、取代关系或交接状态。
 2. **主体自身在前，系统规则与场域 Lens 在后**：先立住“我是谁、我们怎么协作、近期共同经历了什么、还挂念着什么”，再加载不可退让红线、当前场域直觉警惕、进行中交接与封口便签，最后附待确认自迭代提案与当下坐标。
 3. **开放式 `domain` 划分与场域可见集硬隔离**：六张业务表（`slot_rules`、`trunk_nodes`、`threads`、`open_works`、`event_notes`、`proposals`）及本地 `outbox.jsonl` 叠加项全部携带显式 `domain`（由 `config.json` 的 `domains` 定义，初始默认 `["work", "life"]`，后续无需改表即可平滑扩充私人工程、生活、兴趣等细分域）；进入受限场域（如 `repo:*` 默认 `visible_domains = ["work"]`）时，**段 ① / 段 ②（含全局 `*` 槽位规则）/ 段 ③ 全表**统一硬过滤可见 `domains`，彻底杜绝非本域经历、偏好、挂念与提案串味进代码仓与第三方模型。
 4. **诚实的 Prompt Cache 收益边界**：Prompt Cache 的真实收益来自**同一会话第 2 ~ N 轮的稳定不变前缀**。将动态的 `scope` 与 `rev` 移出首行根标签（首行恒为 `<spine_context profile="..." mode="...">`），统一落入段 ③ `[当下坐标]`，使会话启动注入块整段在前文保持静态干净。
@@ -356,13 +356,20 @@
    - 行为：默认按当前 `scope` 的 `scope_visibility` 过滤可见 `domains`（`repo:*` 默认仅 `"work"`，其余默认 `"all"`）；经可见域 `slot_rules(lexicon)` 展开简称，过滤已被有效 `decided` 新卡 `supersedes_id` 取代的旧卡，返回匹配的有效规则（含 `previous_statement`）、活跃 `open_works`、匹配 `marks` 及带锚点的有效 `event_notes`（参数化多词 `LIKE / instr` 精准子串匹配）。需深查对话原话时凭返回锚点直调 `h8c show` / `h8c search`。
 2. **`h8s_record`**（统一 5 动作显式写入：已删除悬空 `remark`，保留 `rule | note | handoff | retract | proposal`）：
    - 参数契约：
-     - 通用必填：`action: "rule" | "note" | "handoff" | "retract" | "proposal"`（可选 `session_key`，须符合 `<agent>:<id>` 格式）；
+     - 通用必填：`action: "rule" | "note" | "handoff" | "retract" | "proposal"`（可选 `session_key` 仅校验与已解析身份一致，须符合 `<agent>:<id>` 格式）；
      - `rule`：`slot_key`, `domain?`（缺省取当前会话绑定 `domain`）, `category ("redline"|"intentional"|"lexicon"|"preference")`, `scope_filter?`, `statement`, `premise?`, `human_quote?`；
      - `note`：`scope?`, `domain?`（缺省取当前会话绑定 `domain`）, `kind?`, `status_tag?`, `title`, `decision`, `tech_why?`, `human_quote?`, `premise?`, `supersedes_id?`；
      - `handoff`：`work_key`, `scope?`, `domain?`（缺省取当前会话绑定 `domain`）, `summary`, `next_step?`, `status? ("open"|"done")`；
      - `retract`：`target_id`（支持便签 `n_...` 与规则槽位 **`slot:<slot_key>`**，后者置 `slot_rules.active = 0` 并刷新 `decided_at` 与 `authority_anchor`），`reason?`, `human_quote?`；
      - `proposal`：强制必填 **`target_id`**、**`verdict: "approve" | "reject"`**、**`expected_created_at`**（预期提案创建时间戳，防对已变动/过期提案盲批），可选 `reason?`, `human_quote?`。
-   - **自动锚点与权威回绑**：`h8s mcp` 每次调用按 `arguments.session_key` → `--session-key` → `H8S_SESSION_KEY` → 三端原生 CLI 会话环境变量（单值无歧义）→ 本机 `outbox.jsonl` + `$H8S_CACHE_DIR/recent_sessions.json` 近期绑定（`host_session_id` 精确匹配或同目录/同 `scope` 唯一无歧义匹配，遇 `off` 或多并发交互会话不瞎猜，且严禁直读 `spine.db`）→ `"mcp:default"` 占位符动态解析候选 `session_key`，自动生成 `h8c://<node>/<session_key>@t<unix_ms>`；通过 Go 配额、凭据正则、分层反腐化正则与红线 250 tokens 生效集预算校验后，先拿 `outbox.lock` 幂等追加至 `outbox.jsonl`（本地叠加即刻可见，需回绑项标注 `[待核]`），当 `sync.transport != "none"` 时后台 `Setsid` 立即触发一次 `h8s sync --quiet`；仅 `handoff` 在 Stage 0 直接落库，其余 MCP 动作在 Hub 入箱 `received_at` 起 6 小时内自动回绑人类 `#id<msg_id>`——对占位符或主会话已覆盖且无授权的 op，Stage 0 在同节点非 `off`/非 `worker`/未遗忘候选会话中按人类原话（2 小时窗）执行跨候选唯一性回绑：恰 1 命中即重写锚点落库，`> 1` 不同会话同时命中落入 `processed_ops(status='rejected', reason='ambiguous_session_authority')`，无合规人类授权则落入 `processed_ops(status='rejected', reason='missing_human_authority')`。
+#### 本地调用者与授权范围
+
+Hook 的 stdin 标识原生会话。启动、初始化握手和工具列表都不锁定身份。每次调用先从同节点的 `session_bind` 和本机 `recent_sessions.json` 取一份调用者上下文。读取与写入共用会话键、模式、场域、默认域和可见域上限。目录只可缩小范围，工具参数无权指定调用者。
+
+- 有启动器时，配置 `host_session_id_envs` 指向稳定的逻辑会话 ID，`host_instance_id_envs` 指向同一实例的独立随机标识。各列表按顺序取首个非空值。把同一对值同时交给 Hook 和 stdio，嵌套或独立并行启动时换新实例标识，并清理继承的原生变量。实例标识仅以摘要进入本机瞬态缓存。仅同一逻辑会话、同一实例的新主 Hook 可推进代次，重复 Hook 和 worker 不推进。跨进程保持长连接的启动器须提供共享实例标识。
+- 没有配置实例标识时，Linux 和 macOS 命令行适配器使用父进程 PID 与内核启动标识，跳过一层命令 shell。若宿主用不同进程启动 Hook 与 MCP、复用同一进程承载无标识的并发会话或隔离了环境，应使用上面的显式通道。无进程信号的适配器可用经 Hook stdin 同时核对的原生键。冲突的继承变量、最近时间、同目录或同项目都不足以认领。缓存失效时已绑定连接停止借用该上下文。
+- 手工启动可显式给 `h8s mcp --session-key <agent>:<id> --scope S [--domain D]`。只有启动配置允许在 Hook 之前限定读取。没有安全上限时返回未绑定。连接的可见域只能收窄，查询 `scope` 与 `domain` 继续取交集，`all` 仅代表已获准域，空交集报错。受限调用者不读取无域标签的印记。终端人工 `h8s recall --domain all` 仍独立。明确 `off` 时读写都拒绝。
+- 记录回执的 `status=queued` 表示本机已入队。所有 MCP 操作 `pending_verify=true`。无法证明来源时返回 `pending_source=true` 和 `mcp:default` 临时锚点，省略的域保持空值。仅显式合法目标不随回绑改变。已经绑定的调用者把 `caller` 及可见域上限写入操作信封，工具参数不能提供这些字段。
 
 ### 4. 各宿主客户端零侵入挂点与 Go 只读嵌入式包
 

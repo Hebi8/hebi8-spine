@@ -278,7 +278,7 @@ func TestDomainIsolationSupersedesGateLexiconAndOpening(t *testing.T) {
 		Statement: "LIFE_ONLY_OUTBOX_LEAK_CHECK", AuthorityAnchor: "h8c://desk/claude-code:x1@t1796382000000", DecidedAt: nowMs,
 	})
 	if err := outbox.Append(paths.OutboxLock(), paths.OutboxFile(), outbox.Op{
-		V: 1, OpID: "op_life_overlay", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		V: 1, OpID: "op_life_overlay", Caller: &outbox.Caller{Scope: "workspace:general", Domain: "life", PersonaMode: "interactive", VisibleDomains: cfg.Domains}, Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 		NodeID: "desk", SessionKey: "claude-code:x1", CreatedAt: nowMs, Payload: lifeOutboxPayload,
 	}, true); err != nil {
 		t.Fatal(err)
@@ -574,7 +574,7 @@ func TestUnverifiedMCPOverlayCannotHideOrOverwriteAuthority(t *testing.T) {
 		}
 		if err := outbox.Append(paths.OutboxLock(), paths.OutboxFile(), outbox.Op{
 			V: 1, OpID: opID, Kind: kind, Origin: outbox.OriginMCP,
-			NodeID: "desk", SessionKey: "claude-code:mcp99", CreatedAt: nowMs, Payload: raw,
+			Caller: &outbox.Caller{Scope: "repo:acme/sync-bus", Domain: "work", PersonaMode: "interactive", VisibleDomains: []string{"work"}}, NodeID: "desk", SessionKey: "claude-code:mcp99", CreatedAt: nowMs, Payload: raw,
 		}, true); err != nil {
 			t.Fatal(err)
 		}

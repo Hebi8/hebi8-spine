@@ -787,6 +787,11 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 		}
 		st.PendingOutboxCount++
 		pendingVerify := op.Origin == outbox.OriginMCP
+		// Unknown callers have no safe projection. A handoff is a replacement
+		// (including status=done), so also wait for its source receipt.
+		if pendingVerify && (!op.BoundCaller() || op.Kind == outbox.KindHandoff) {
+			continue
+		}
 
 		switch op.Kind {
 		case outbox.KindRule:
@@ -805,7 +810,7 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 				if pendingVerify && !existing.PendingVerify && existing.Active {
 					// Never overwrite an authoritative active rule with an unverified MCP proposal;
 					// preserve original authoritative text and attach pending edit hint.
-					if p.DecidedAt >= existing.DecidedAt {
+					if p.Domain == existing.Domain && p.DecidedAt >= existing.DecidedAt {
 						st.SlotRules[idx].PendingStatement = p.Statement
 					}
 				} else if p.DecidedAt > existing.DecidedAt || (p.DecidedAt == existing.DecidedAt && existing.Active) {

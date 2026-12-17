@@ -20,6 +20,7 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/guard"
 	"github.com/Hebi8/hebi8-spine/internal/hook"
+	launch "github.com/Hebi8/hebi8-spine/internal/host"
 	"github.com/Hebi8/hebi8-spine/internal/importer"
 	"github.com/Hebi8/hebi8-spine/internal/mcp"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
@@ -434,12 +435,13 @@ func runHook(ctx context.Context, paths config.Paths, args []string, stdin io.Re
 	defer reader.Close()
 
 	_, err = hook.Run(ctx, paths, cfg, reader, hook.Options{
-		Host:      host,
-		Subagent:  *subagent,
-		CwdFlag:   *cwdFlag,
-		ScopeFlag: *scopeFlag,
-		Stdin:     stdin,
-		Stdout:    stdout,
+		LauncherID: launch.Launcher(),
+		Host:       host,
+		Subagent:   *subagent,
+		CwdFlag:    *cwdFlag,
+		ScopeFlag:  *scopeFlag,
+		Stdin:      stdin,
+		Stdout:     stdout,
 	})
 	return err
 }
@@ -987,6 +989,7 @@ func runMCP(ctx context.Context, paths config.Paths, args []string, stdin io.Rea
 	defer reader.Close()
 
 	srv := mcp.NewServer(paths, cfg, reader, mcp.Options{
+		LauncherID: launch.Launcher(),
 		Version:    buildinfo.Read(version, commit).Version,
 		Scope:      *scopeFlag,
 		Domain:     *domainFlag,

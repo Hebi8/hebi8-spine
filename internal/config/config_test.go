@@ -255,3 +255,15 @@ func TestParseRejectsMalformedRegexes(t *testing.T) {
 		})
 	}
 }
+
+func TestDomainRouteCannotEscapeConfiguredVisibility(t *testing.T) {
+	cfg := DefaultConfig(ProfileCompanion)
+	cfg.Domains = append(cfg.Domains, "design")
+	cfg.ScopeVisibility["repo:example/art"] = []string{"design"}
+	for _, routes := range []DomainRoutes{nil, {{Pattern: "repo:*", Domain: "life"}}} {
+		cfg.DomainRoutes = routes
+		if got, err := cfg.ResolveDomain("repo:example/art", ""); err != nil || got != "design" {
+			t.Fatalf("unexpected route %q: %v", got, err)
+		}
+	}
+}

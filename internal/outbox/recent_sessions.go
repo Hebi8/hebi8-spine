@@ -23,6 +23,9 @@ type RecentSession struct {
 	SessionKey       string `json:"session_key"`
 	Host             string `json:"host,omitempty"`
 	HostSessionID    string `json:"host_session_id,omitempty"`
+	InstanceID       string `json:"instance_id,omitempty"`
+	ReplacedBy       string `json:"replaced_by,omitempty"`
+	NativeConfirmed  bool   `json:"native_confirmed,omitempty"`
 	AmbientNativeKey string `json:"ambient_native_key,omitempty"`
 	Cwd              string `json:"cwd,omitempty"`
 	Scope            string `json:"scope,omitempty"`
@@ -100,16 +103,35 @@ func UpsertRecentSession(lockPath, filePath string, entry RecentSession) error {
 	for i := range entries {
 		if entries[i].NodeID == entry.NodeID && entries[i].SessionKey == entry.SessionKey {
 			found = true
-			if entry.UpdatedAt >= entries[i].UpdatedAt {
+			if entry.UpdatedAt > entries[i].UpdatedAt || entry.UpdatedAt == entries[i].UpdatedAt && entries[i].PersonaMode != "off" {
 				if entries[i].BoundAt > 0 && entries[i].BoundAt < entry.BoundAt {
 					entry.BoundAt = entries[i].BoundAt
 				}
+				if entry.PersonaMode == "off" {
+					// A closing Hook can run with a stripped environment.
+					if entry.HostSessionID == "" {
+						entry.HostSessionID = entries[i].HostSessionID
+					}
+					if entry.InstanceID == "" {
+						entry.InstanceID = entries[i].InstanceID
+					}
+				}
+				entry.ReplacedBy = entries[i].ReplacedBy
 				entries[i] = entry
 			}
 			break
 		}
 	}
 	if !found {
+		// Only a new main Hook for the same logical host session and launcher
+		// advances a generation. Re-entry and workers cannot promote themselves.
+		if entry.HostSessionID != "" && entry.PersonaMode != "worker" {
+			for i, old := range entries {
+				if old.NodeID == entry.NodeID && old.HostSessionID == entry.HostSessionID && old.InstanceID == entry.InstanceID && old.PersonaMode == "interactive" && old.ReplacedBy == "" {
+					entries[i].ReplacedBy = entry.SessionKey
+				}
+			}
+		}
 		entries = append(entries, entry)
 	}
 

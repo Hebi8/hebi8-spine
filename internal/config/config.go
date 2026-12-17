@@ -236,6 +236,7 @@ type Config struct {
 	PathRules           []PathRule          `json:"path_rules,omitempty"`
 	ScopeEnvVars        []string            `json:"scope_env_vars,omitempty"`
 	ScopeExtractRegexes []ScopeExtractRegex `json:"scope_extract_regexes,omitempty"`
+	HostInstanceIDEnvs  []string            `json:"host_instance_id_envs,omitempty"`
 	HostSessionIDEnvs   []string            `json:"host_session_id_envs,omitempty"`
 	ParentSessionIDEnvs []string            `json:"parent_session_id_envs,omitempty"`
 
@@ -655,11 +656,11 @@ func (c *Config) ResolveDomain(scope, explicitDomain string) (string, error) {
 		return explicitDomain, nil
 	}
 	for _, r := range c.DomainRoutes {
-		if MatchScopePattern(r.Pattern, scope) {
+		if MatchScopePattern(r.Pattern, scope) && slices.Contains(visible, r.Domain) {
 			return r.Domain, nil
 		}
 	}
-	if strings.HasPrefix(scope, "repo:") && c.HasDomain("work") {
+	if strings.HasPrefix(scope, "repo:") && slices.Contains(visible, "work") {
 		return "work", nil
 	}
 	if slices.Contains(visible, c.DefaultDomain) {
