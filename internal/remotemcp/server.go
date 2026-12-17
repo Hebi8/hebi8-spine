@@ -1,5 +1,5 @@
-// Package remotemcp serves two read-only MCP tools from a standalone snapshot.
-// It has no local profile, outbox, source reader or sync transport.
+// Package remotemcp serves read-only tools from a standalone snapshot and,
+// when explicitly configured, the h8c control socket.
 package remotemcp
 
 import (
@@ -23,6 +23,7 @@ import (
 
 type Options struct {
 	Listen, DB, PublicURL, StateDir, Version string
+	H8CSock                                  string
 }
 
 type server struct {
@@ -30,6 +31,7 @@ type server struct {
 	snapshotPath    string
 	cfg             *config.Config
 	reader          *spine.Reader
+	h8c             *http.Client
 	auth            *authorization
 	sessions        sessions
 	mux             *http.ServeMux
@@ -92,13 +94,16 @@ func newServer(opts Options) (*server, error) {
 		snapshotPath: path, reader: spine.NewSnapshotReader(path, cfg), auth: auth,
 		mux: http.NewServeMux(), sessions: sessions{items: make(map[string]*session)},
 	}
+	if opts.H8CSock != "" {
+		s.h8c = newH8CClient(opts.H8CSock)
+	}
 	s.mux.HandleFunc("GET /healthz", s.health)
 	s.mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.resourceMetadata)
 	s.mux.HandleFunc("GET /.well-known/oauth-protected-resource/mcp", s.resourceMetadata)
 	s.mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.authorizationMetadata)
 	s.mux.HandleFunc("GET /.well-known/oauth-authorization-server/mcp", s.authorizationMetadata)
 	s.mux.HandleFunc("POST /oauth/register", auth.register)
-	s.mux.HandleFunc("GET /oauth/authorize", auth.start)
+	s.mux.HandleFunc("GET /oauth/authorize", s.start)
 	s.mux.HandleFunc("POST /oauth/authorize", auth.approve)
 	s.mux.HandleFunc("POST /oauth/token", auth.token)
 	s.mux.HandleFunc("/mcp", s.mcp)

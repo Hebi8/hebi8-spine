@@ -39,9 +39,36 @@ type arguments struct {
 	IncludeSuperseded bool   `json:"include_superseded"`
 }
 
-var unavailable = errors.New("snapshot unavailable")
+var (
+	unavailable        = errors.New("snapshot unavailable")
+	invalidTool        = errors.New("unknown tool or invalid arguments")
+	unauthorizedDomain = errors.New("domain not authorized")
+)
 
-func (s *server) call(ctx context.Context, bound, name string, args arguments) (any, error) {
+func (s *server) call(ctx context.Context, bound, name string, raw json.RawMessage) (any, error) {
+	switch name {
+	case "h8s_open", "h8s_recall":
+		var args arguments
+		if len(raw) > 0 && json.Unmarshal(raw, &args) != nil {
+			return nil, invalidTool
+		}
+		return s.callSnapshot(ctx, bound, name, args)
+	case "h8c_sessions", "h8c_search", "h8c_show":
+		if s.h8c == nil {
+			return nil, invalidTool
+		}
+		// Raw sessions have no domain tags. Check the grant before parsing
+		// any arguments or contacting h8c, even for a cached tool list.
+		if bound != "all" {
+			return nil, unauthorizedDomain
+		}
+		return s.callH8C(ctx, name, raw)
+	default:
+		return nil, invalidTool
+	}
+}
+
+func (s *server) callSnapshot(ctx context.Context, bound, name string, args arguments) (any, error) {
 	// "all" means all domains permitted by this grant and scope. Never pass
 	// the literal "all" through to Recall, where it overrides visibility.
 	domain := args.Domain
@@ -50,7 +77,7 @@ func (s *server) call(ctx context.Context, bound, name string, args arguments) (
 	}
 	if bound != "all" {
 		if domain != "" && domain != bound {
-			return nil, errors.New("domain not authorized")
+			return nil, unauthorizedDomain
 		}
 		domain = bound
 	}

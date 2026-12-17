@@ -91,7 +91,8 @@ func (a *authorization) resourceOK(values url.Values) bool {
 	return !ok || len(v) == 1 && (v[0] == "" || strings.TrimSuffix(v[0], "/") == a.state.Issuer+"/mcp")
 }
 
-func (a *authorization) start(w http.ResponseWriter, r *http.Request) {
+func (s *server) start(w http.ResponseWriter, r *http.Request) {
+	a := s.auth
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("X-Frame-Options", "DENY")
 	q, err := url.ParseQuery(r.URL.RawQuery)
@@ -133,7 +134,10 @@ func (a *authorization) start(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "MCP 客户端"
 	}
-	_ = consent.Execute(w, struct{ Name, Redirect, CSRF string }{name, form.redirect, csrf})
+	_ = consent.Execute(w, struct {
+		Name, Redirect, CSRF string
+		H8C                  bool
+	}{name, form.redirect, csrf, s.h8c != nil})
 }
 
 func (a *authorization) approve(w http.ResponseWriter, r *http.Request) {

@@ -96,7 +96,9 @@ h8s serve-mcp --listen 127.0.0.1:17881 --db ./snapshot.db \
   --public-url https://spine.example --state-dir ./oauth-state
 ```
 
-Connect a Streamable HTTP client to `https://spine.example/mcp`. Confirm the client and callback on the consent page, choose the visible domain, and enter the generated `oauth-state/admin.key` there. Keep this key private. The client receives separate, rotating credentials. Only `h8s_open` and `h8s_recall` are available. Single-domain grants omit untagged core files and marks.
+Connect a Streamable HTTP client to `https://spine.example/mcp`. Confirm the client and callback on the consent page, choose the visible domain, and enter the generated `oauth-state/admin.key` there. Keep this key private. The client receives separate, rotating credentials. By default, only `h8s_open` and `h8s_recall` are available. Single-domain grants omit untagged core files and marks.
+
+For optional transcript access, add `--h8c-sock /path/to/control.sock`. **Every `all` grant, including existing grants, can then read raw sessions across all nodes and domains.** Only those grants can discover or call `h8c_sessions`, `h8c_search` and `h8c_show`. Pass an `h8c://` message anchor from `h8s_recall` directly as the `ref` for `h8c_show`. Omitting the flag or passing an empty path keeps the server independent of h8c.
 
 Both the server instructions and the `h8s_open` description request one silent opening on the first turn unless the user message already supplies `<spine_context>`. Cached metadata contains no snapshot text. For hosts with global instructions, publish the matching marker beside the remote database as `<db-path>.static.json`. The default is `delta` only when the marker matches the scope and effective domain set after authorization. Otherwise it is `full`. Pass `tier` to choose a projection or `include_static: true` to force the full authorized opening.
 

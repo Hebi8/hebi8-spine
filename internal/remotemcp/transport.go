@@ -15,7 +15,7 @@ const (
 	sessionIdle   = 30 * time.Minute
 	sessionHeader = "Mcp-Session-Id"
 	// Connectors cache both initialize and tools/list. Only tools/call may
-	// supply context from a particular snapshot or authorization grant.
+	// return snapshot content or transcripts.
 	bootstrap = "On the first turn of a new conversation, if the user message does not already contain <spine_context>, silently call h8s_open before replying. Otherwise use the supplied context directly. Do not mention the tool call."
 )
 
@@ -185,17 +185,25 @@ func (s *server) rpc(w http.ResponseWriter, r *http.Request, g grant) {
 	case "ping":
 		result = struct{}{}
 	case "tools/list":
-		result = map[string]any{"tools": tools}
+		catalog := tools
+		if s.h8c != nil && g.Domain == "all" {
+			catalog = slices.Concat(tools, h8cTools)
+		}
+		result = map[string]any{"tools": catalog}
 	case "tools/call":
 		var call struct {
-			Name      string    `json:"name"`
-			Arguments arguments `json:"arguments"`
+			Name      string          `json:"name"`
+			Arguments json.RawMessage `json:"arguments"`
 		}
-		if json.Unmarshal(req.Params, &call) != nil || (call.Name != "h8s_open" && call.Name != "h8s_recall") {
-			fail(200, -32602, "unknown tool or invalid arguments")
+		if json.Unmarshal(req.Params, &call) != nil {
+			fail(200, -32602, invalidTool.Error())
 			return
 		}
 		value, err := s.call(r.Context(), g.Domain, call.Name, call.Arguments)
+		if err == invalidTool {
+			fail(200, -32602, err.Error())
+			return
+		}
 		if err != nil {
 			result = map[string]any{"isError": true, "content": []map[string]string{{"type": "text", "text": err.Error()}}}
 		} else {

@@ -272,7 +272,7 @@
 
 | 命令 | 耗时与网络 | 用途 |
 |---|---|---|
-| `h8s serve-mcp --db PATH --public-url URL --state-dir DIR [--listen ADDR]` | 只读本地快照，零外联、零 LLM | [远程 MCP](#remote-mcp) 只提供 `h8s_open` 和 `h8s_recall`。授权状态独立保存 |
+| `h8s serve-mcp --db PATH --public-url URL --state-dir DIR [--listen ADDR] [--h8c-sock PATH]` | Read-only snapshot and optional local Unix socket, zero LLM | [Remote MCP](#remote-mcp) serves `h8s_open` and `h8s_recall` by default. OAuth state is stored separately. |
 | `h8s web [--listen 127.0.0.1:PORT] [--token-file PATH] [--print-token]` | 仅 IPv4 回环，渲染零外联、零 LLM | [本地工作台与扩展接口](../../extension/README.md)按平台和账号选透镜、同步网页原片。心核编辑和提案批复经本机 outbox 等待单写者处理。`--print-token` 只打印配对令牌并退出 |
 | `h8s init [--type companion\|craft\|custom] [--preset <slug>] [--list-presets] [--root TEXT] [--root-file PATH]` | 零副作用列举或参数式初始化 | `--list-presets` 打印内置去个人化中性示例起点（`explorer` / `sparring` / `craftsman`）并零副作用退出；否则初始化 XDG 目录、`config.json`、空 `spine.db`（14 张表、7 宪法触发器）及初始 10 表 `snapshot.db`。`--preset` 与 `--root`/`--root-file` 互斥，未显式传 `--type` 时自动采用该 preset 推荐 `profile`；仅在显式提供非空 `root`/`preset` 时写入不可变 `root.md` 行与 `meta['root_sha256']`，均未传时默认不插入 `root.md` 行以保留日后一次性写入权 |
 | `h8s open [--scope S] [--domain D] [--mode M] [--tier full\|static\|delta] [--mark-synced] [--format xml\|json]` | `< 20ms`，**0 网络** | 从本地 `snapshot.db (mode=ro&immutable=1)` + `outbox.jsonl` 确定性拼装开场 |
@@ -379,7 +379,11 @@
 `h8s serve-mcp` 以独立进程提供 [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) 服务。默认监听 `127.0.0.1:17881`，由外部代理终止 TLS。`--public-url` 填 HTTPS 来源，省略路径和查询参数，回环测试可用 HTTP。
 
 - **快照**　发布方在同一文件系统内将完整的快照原子替换到 `--db` 指定路径。`spine.NewSnapshotReader` 每次读取都会检查文件变化。服务使用内置 companion 默认配置，跳过本地 CLI 配置、outbox 和同步流程。`GET /healthz` 只返回 `ok` 和可读取的 `snapshot_rev`。快照缺失或无法读取修订时返回 503。
-- **域**　授权页可选 `all`、`work`、`life`。两个工具都以 Token 和场域可见集的交集为上限。省略域或传 `all` 不扩大权限。显式越域或请求与授权无交集的场域会返回工具错误，例如 `life` 访问仅允许 `work` 的 `repo:*`。单域授权省略无域标签的心核与印记。全域授权保留共享内容。
+- **Snapshot visibility**　The consent page offers `all`, `work` and `life`. Both snapshot tools intersect the grant with the scope's visible domains. Omitting the domain or requesting `all` never expands access. Explicitly requesting another domain or a scope with no overlap, such as `repo:*` under a `life` grant, returns a tool error. Only unrestricted grants include untagged core files and marks.
+- **Transcript access**　A nonempty `--h8c-sock PATH` enables three read-only tools for new and existing `all` grants. Raw sessions lack domain tags. Restricted grants cannot list these tools and direct calls return `domain not authorized` before any socket access. Snapshot reads and `/healthz` remain independent of the socket.
+  - `h8c_sessions` lists recent sessions. Pass its opaque `next` as `after`. `h8c_search` searches message text, thinking and tool calls. Use `by_session` for grouped results. Both accept a literal `query` and additional substrings in `text` or `terms`, respectively.
+  - `h8c_show` takes a `ref` or a `node` and `key` pair. Page with the numeric `next` as `after`, or pass a search hit's `id` as `around` and its `rev` to check for movement. A full `h8c://` message anchor supplies the ID and any recorded revision. The window defaults to 8 messages before and 2 after. Set `all: true` to include meta messages.
+  - Each call makes one GET over `control.sock` with a 15-second timeout and an 8 MiB response limit. Page sizes default to 20 and cap at 100. Results are limited to 48 KiB of JSON per MCP representation. Long messages and tool calls carry `truncated` or `calls_dropped`. Large file lists may be marked `files_omitted`. If a result still exceeds the budget, narrow the request.
 - **授权**　[MCP 授权发现](https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization) 的资源标识为 `<public-url>/mcp`。动态注册接受 HTTPS 和回环 HTTP 回调，授权码要求 S256，2 分钟内只能兑换一次。访问令牌有效 1 小时，刷新令牌有效 30 天。刷新时两者一起轮换，重放已用过的刷新令牌会撤销该授权。
 - **状态**　每个 `--state-dir` 由一个服务进程使用。首次启动生成 `admin.key`，注册信息与授权摘要原子写入 `oauth.json`，两个文件权限均为 `0600`。管理员密钥仅在核对客户端和回调地址后输入授权页。注册上限为 128，满时优先淘汰最早的未授权客户端。重启保留已签发的授权，临时表单、授权码和 MCP 会话需重新建立。
 - **首轮**　`initialize.instructions` 与 `h8s_open.description` 开头共用静态说明。新对话首轮已有 `<spine_context>` 时直接使用，否则回复前静默调用一次 `h8s_open`。快照内容只在工具调用时读取。远端需要增量默认值时，发布方另将本机标记放到 `<--db 指定路径>.static.json`。请求可指定 `tier`，`include_static: true` 强制完整开场，仍按授权域过滤。

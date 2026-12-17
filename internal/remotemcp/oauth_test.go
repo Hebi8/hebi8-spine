@@ -31,12 +31,17 @@ type fixture struct {
 
 func setup(t *testing.T) *fixture {
 	t.Helper()
+	return setupWithH8C(t, "")
+}
+
+func setupWithH8C(t *testing.T, sock string) *fixture {
+	t.Helper()
 	root := t.TempDir()
 	t.Setenv("HOME", root)
 	t.Setenv("H8S_DATA_DIR", root)
 	t.Setenv("H8S_CACHE_DIR", root)
 	t.Setenv("H8S_CONFIG_DIR", root)
-	opts := Options{DB: filepath.Join(root, "published snapshot.db"), StateDir: filepath.Join(root, "private"), PublicURL: issuer}
+	opts := Options{DB: filepath.Join(root, "published snapshot.db"), StateDir: filepath.Join(root, "private"), PublicURL: issuer, H8CSock: sock}
 	s, err := newServer(opts)
 	if err != nil {
 		t.Fatal(err)

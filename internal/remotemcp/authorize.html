@@ -21,7 +21,8 @@ button:hover { background:white }
 <header>Spine <small>只读 MCP</small></header>
 <h1>允许 <bdi>{{.Name}}</bdi> 读取快照？</h1>
 <p>客户端可获取开局上下文、检索记录并续期。请核对回调地址后再授权。</p>
-<code>{{.Redirect}}</code>
+{{if .H8C}}<p lang="en">All-domain access also lets this client list, search and read raw h8c transcripts across all nodes.</p>
+{{end}}<code>{{.Redirect}}</code>
 <form method="post" action="/oauth/authorize">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
   <label>可见域
