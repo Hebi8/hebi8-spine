@@ -17,11 +17,13 @@ type Request struct {
 	Action string `json:"action"` // "rule" | "note" | "handoff" | "retract" | "proposal"
 
 	// Context metadata
-	Origin     string `json:"-"` // "cli" | "mcp"
-	NodeID     string `json:"-"`
-	NodeName   string `json:"-"`
-	SessionKey string `json:"-"`
-	NowMs      int64  `json:"-"`
+	Origin         string `json:"-"` // "cli" | "mcp"
+	NodeID         string `json:"-"`
+	NodeName       string `json:"-"`
+	SessionKey     string `json:"-"`
+	NowMs          int64  `json:"-"`
+	ExplicitScope  bool   `json:"-"`
+	ExplicitDomain bool   `json:"-"`
 
 	// Shared optional overrides
 	Scope      string `json:"scope,omitempty"`
@@ -281,6 +283,8 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 			DayLocal:        dayLocal,
 			Scope:           req.Scope,
 			Domain:          domain,
+			ExplicitScope:   req.ExplicitScope,
+			ExplicitDomain:  req.ExplicitDomain,
 			Kind:            kind,
 			StatusTag:       statusTag,
 			ActorKind:       actorKind,

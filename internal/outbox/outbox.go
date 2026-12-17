@@ -78,6 +78,8 @@ type NotePayload struct {
 	DayLocal        string   `json:"day_local,omitempty"`
 	Scope           string   `json:"scope"`
 	Domain          string   `json:"domain"`
+	ExplicitScope   bool     `json:"explicit_scope,omitempty"`
+	ExplicitDomain  bool     `json:"explicit_domain,omitempty"`
 	Kind            string   `json:"kind"`
 	StatusTag       string   `json:"status_tag"`
 	ActorKind       string   `json:"actor_kind"`
@@ -253,7 +255,7 @@ func Append(lockPath, outboxPath string, op Op, doFsync bool) error {
 	if err := os.MkdirAll(filepath.Dir(outboxPath), 0o700); err != nil {
 		return fmt.Errorf("mkdir outbox dir: %w", err)
 	}
-	f, err := os.OpenFile(outboxPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(outboxPath, os.O_APPEND|os.O_CREATE|O_WRONLY_COMPAT, 0o600)
 	if err != nil {
 		return fmt.Errorf("open outbox for append: %w", err)
 	}
@@ -272,6 +274,8 @@ func Append(lockPath, outboxPath string, op Op, doFsync bool) error {
 	}
 	return nil
 }
+
+const O_WRONLY_COMPAT = os.O_WRONLY
 
 // Prune removes operations that have reached a terminal status (applied or rejected) in processed_ops.
 // Runs under outbox.lock and atomically replaces outbox.jsonl using temp file + fsync + os.Rename.

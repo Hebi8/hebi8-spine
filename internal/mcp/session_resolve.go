@@ -108,12 +108,12 @@ func (s *Server) firstNonEmptyHostSessionID() string {
 
 // evaluateNativeSessionKey cross-checks a Priority 4 native CLI session env var against
 // local session bindings so inherited parent/daemon env vars cannot mis-attribute writes
-// or poison workspace scope recovery:
+// or poison workspace scope recovery, while genuinely fresh unbound native sessions remain valid:
 //   - If nativeKey's active binding has PersonaMode == "off", forceOffBlock=true blocks writes/recovery immediately.
 //   - If another active top-level session recorded AmbientNativeKey == nativeKey (at or after nativeKey's activity), reject nativeKey.
 //   - If nativeKey has no active 24h binding and is recorded as expired (>24h old) in local hints, reject nativeKey.
 //   - If nativeKey's non-general bound Scope conflicts with s.scope (when non-general), reject nativeKey.
-//   - If nativeKey's CWD differs from s.cwd/parentCwd while an active newer binding matches s.cwd/parentCwd, reject nativeKey.
+//   - If nativeKey has an active binding in a different CWD while an active newer binding matches s.cwd/parentCwd, reject nativeKey.
 func (s *Server) evaluateNativeSessionKey(
 	nativeKey string,
 	active []localBinding,
@@ -138,23 +138,41 @@ func (s *Server) evaluateNativeSessionKey(
 		s.scope != "" && s.scope != "workspace:general" && s.scope != bound.Scope {
 		return false, false, localBinding{}, false
 	}
-	for _, dir := range []string{s.cwd, parentCwd} {
-		if dir == "" {
-			continue
-		}
-		if hasBound && bound.Cwd == dir {
-			break
-		}
-		for _, other := range filterBindingsByCwd(active, dir) {
-			if other.SessionKey == nativeKey || other.PersonaMode == "off" {
+	if hasBound && bound.Cwd != "" {
+		for _, dir := range []string{s.cwd, parentCwd} {
+			if dir == "" {
 				continue
 			}
-			if !hasBound || (bound.Cwd != "" && other.activityTime() > bound.activityTime()) {
-				return false, false, localBinding{}, false
+			if bound.Cwd == dir {
+				break
+			}
+			for _, other := range filterBindingsByCwd(active, dir) {
+				if other.SessionKey == nativeKey || other.PersonaMode == "off" {
+					continue
+				}
+				if other.activityTime() > bound.activityTime() {
+					return false, false, localBinding{}, false
+				}
 			}
 		}
 	}
 	return true, false, bound, hasBound
+}
+
+// excludeNonOffBindingKey removes a rejected non-off nativeKey from downstream fallback
+// candidates (Priority 5a / 5b) so a session rejected in Priority 4 cannot be reselected via CWD/scope.
+func excludeNonOffBindingKey(bindings []localBinding, rejectedKey string) []localBinding {
+	if rejectedKey == "" {
+		return bindings
+	}
+	out := make([]localBinding, 0, len(bindings))
+	for _, b := range bindings {
+		if b.SessionKey == rejectedKey && b.PersonaMode != "off" {
+			continue
+		}
+		out = append(out, b)
+	}
+	return out
 }
 
 func (s *Server) resolveEffectiveWorkspaceScope(nowMs int64) string {
@@ -174,12 +192,13 @@ func (s *Server) resolveEffectiveWorkspaceScope(nowMs int64) string {
 		if forceOffBlock {
 			return s.scope
 		}
-		if accept && hasBound {
-			if b.PersonaMode != "off" && b.Scope != "" && b.Scope != "workspace:general" {
+		if accept {
+			if hasBound && b.PersonaMode != "off" && b.Scope != "" && b.Scope != "workspace:general" {
 				return b.Scope
 			}
 			return s.scope
 		}
+		bindings = excludeNonOffBindingKey(bindings, nativeKey)
 	}
 	if hostSID := s.firstNonEmptyHostSessionID(); hostSID != "" {
 		if b, found := matchBindingByHostSessionID(bindings, hostSID); found {
@@ -264,6 +283,7 @@ func (s *Server) resolveRecordSessionAndScope(argSessionKey, reqScope string, no
 		parentCwd = cleanDir(s.parentCwdFn())
 	}
 
+	rejectedNativeKey := ""
 	// Priority 4: official native CLI session environment variables (validated against leaked/off/stale state).
 	if nativeKey := s.resolveNativeSessionKey(); nativeKey != "" {
 		active, expired := getBindings()
@@ -278,11 +298,16 @@ func (s *Server) resolveRecordSessionAndScope(argSessionKey, reqScope string, no
 			}
 			return nativeKey, defaultScope, nil
 		}
+		rejectedNativeKey = nativeKey
+	}
+
+	active, _ := getBindings()
+	if rejectedNativeKey != "" {
+		active = excludeNonOffBindingKey(active, rejectedNativeKey)
 	}
 
 	// Priority 5a: exact match via cfg.HostSessionIDEnvs.
 	if hostSID := s.firstNonEmptyHostSessionID(); hostSID != "" {
-		active, _ := getBindings()
 		if b, found := matchBindingByHostSessionID(active, hostSID); found {
 			if b.PersonaMode == "off" {
 				// Current host session was explicitly switched to off: never adopt it,
@@ -301,7 +326,6 @@ func (s *Server) resolveRecordSessionAndScope(argSessionKey, reqScope string, no
 	if effectiveScope == "" {
 		effectiveScope = defaultScope
 	}
-	active, _ := getBindings()
 	if b, ok := matchBindingByCwdOrScope(active, s.cwd, parentCwd, effectiveScope); ok {
 		if wantRecoverScope && b.PersonaMode != "off" && b.Scope != "" && b.Scope != "workspace:general" {
 			defaultScope = b.Scope

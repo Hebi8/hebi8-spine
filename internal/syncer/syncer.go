@@ -42,6 +42,7 @@ type SyncState struct {
 type RunOptions struct {
 	EnvSyncURL string
 	Quiet      bool
+	RemoteOnly bool
 	NowMs      int64        // Optional test clock override
 	HTTPClient *http.Client // Optional custom HTTP client for tests
 	SSHRunner  SSHRunner    // Optional SSH runner override for tests
@@ -140,6 +141,7 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, envSyncURL
 
 // RunWithOptions executes unidirectional Client -> Hub sync with:
 // - H8S_SYNC_URL override (forces http even when cfg.Sync.Transport == "none")
+// - Optional RemoteOnly guard (enforced after reloading disk config so h8s web never touches local spine.db)
 // - Non-blocking sync.lock (returns Locked=true, nil if another sync is running)
 // - 20s hard timeout
 // - 2-minute failure backoff in --quiet mode (bypassed on manual non-quiet runs)
@@ -148,6 +150,9 @@ func RunWithOptions(ctx context.Context, paths config.Paths, cfg *config.Config,
 	transport := cfg.EffectiveSyncTransport(opts.EnvSyncURL)
 	if transport == config.SyncTransportNone {
 		return Result{Transport: transport, Message: "sync transport is none; skipping"}, nil
+	}
+	if opts.RemoteOnly && transport != config.SyncTransportHTTP && transport != config.SyncTransportSSH {
+		return Result{Transport: transport, Message: "sync transport is non-remote; skipping remote-only sync"}, nil
 	}
 
 	nowMs := opts.NowMs
@@ -311,8 +316,24 @@ func ShouldSpawnBackgroundSync(paths config.Paths, cfg *config.Config, envSyncUR
 	return nowMs-st.LastSyncedAt > SyncStaleIntervalMs
 }
 
-// SpawnBackgroundSync detaches a background `h8s sync --quiet` process.
+// SpawnBackgroundSync detaches a background `h8s sync --quiet` process for short-lived CLI commands.
 func SpawnBackgroundSync() error {
+	return startBackgroundSync(false, "sync", "--quiet")
+}
+
+// SpawnBackgroundSyncReaped detaches a background `h8s sync --quiet` process and reaps it asynchronously
+// so long-lived servers (like `h8s mcp`) never accumulate zombie child entries.
+func SpawnBackgroundSyncReaped() error {
+	return startBackgroundSync(true, "sync", "--quiet")
+}
+
+// SpawnRemoteBackgroundSyncReaped detaches `h8s sync --quiet --remote-only` and reaps it asynchronously
+// so `h8s web` never leaves zombie children and never touches local spine.db even if disk config reloads as local.
+func SpawnRemoteBackgroundSyncReaped() error {
+	return startBackgroundSync(true, "sync", "--quiet", "--remote-only")
+}
+
+func startBackgroundSync(reap bool, args ...string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -323,13 +344,19 @@ func SpawnBackgroundSync() error {
 	}
 	defer devNull.Close()
 
-	cmd := exec.Command(exe, "sync", "--quiet")
+	cmd := exec.Command(exe, args...)
 	cmd.Stdin = devNull
 	cmd.Stdout = devNull
 	cmd.Stderr = devNull
 	cmd.SysProcAttr = detachedProcess()
 	if err := cmd.Start(); err != nil {
 		return err
+	}
+	if reap {
+		go func() {
+			_ = cmd.Wait()
+		}()
+		return nil
 	}
 	return cmd.Process.Release()
 }
