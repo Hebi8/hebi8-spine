@@ -598,6 +598,8 @@ func runRecord(ctx context.Context, paths config.Paths, args []string, stdout io
 	defer reader.Close()
 
 	nowMs := time.Now().UnixMilli()
+	explicitScope := strings.TrimSpace(*scopeFlag) != "" || strings.TrimSpace(os.Getenv("H8S_SCOPE")) != ""
+	explicitDomain := strings.TrimSpace(*domainFlag) != ""
 	res, err := record.Execute(ctx, paths, cfg, reader, record.Request{
 		Action:            action,
 		Origin:            outbox.OriginCLI,
@@ -605,8 +607,8 @@ func runRecord(ctx context.Context, paths config.Paths, args []string, stdout io
 		NodeName:          node.NodeName,
 		Scope:             scope,
 		Domain:            *domainFlag,
-		ExplicitScope:     strings.TrimSpace(*scopeFlag) != "" || strings.TrimSpace(os.Getenv("H8S_SCOPE")) != "",
-		ExplicitDomain:    strings.TrimSpace(*domainFlag) != "",
+		ScopeInferred:     !explicitScope,
+		DomainInferred:    !explicitDomain,
 		HumanQuote:        *humanQuote,
 		SlotKey:           *slotKey,
 		Category:          *category,

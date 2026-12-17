@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Hebi8/hebi8-spine/internal/buildinfo"
@@ -86,9 +87,14 @@ type Server struct {
 	node        config.NodeIdentity
 	cwd         string
 	scope       string
+	startedAtMs int64
 	getenv      func(string) string
 	parentCwdFn func() string
 	nowFn       func() time.Time
+
+	mu                sync.Mutex
+	establishedNative string
+	establishedAtMs   int64
 }
 
 // NewServer constructs a local stdio MCP server.
@@ -124,13 +130,14 @@ func NewServer(paths config.Paths, cfg *config.Config, reader *spine.Reader, opt
 	scopeInfo := spine.ResolveScopeWithEnv(cfg, cwd, explicitScope, envScope, "", getenv)
 	scope := scopeInfo.Scope
 
+	startedAtMs := nowFn().UnixMilli()
 	if strings.TrimSpace(opts.Cwd) == "" && explicitScope == "" && envScope == "" && scope == "workspace:general" {
 		if ppidCwd := cleanDir(parentCwdFn()); ppidCwd != "" {
 			ppidScope := spine.ResolveScopeWithEnv(cfg, ppidCwd, "", "", "", getenv).Scope
 			if ppidScope != "workspace:general" {
 				cwd = ppidCwd
 				scope = ppidScope
-			} else if hasActiveWorkspaceCwd(paths, node.NodeID, ppidCwd, nowFn().UnixMilli()) {
+			} else if hasActiveWorkspaceCwd(paths, node.NodeID, ppidCwd, startedAtMs) {
 				cwd = ppidCwd
 			}
 		}
@@ -144,6 +151,7 @@ func NewServer(paths config.Paths, cfg *config.Config, reader *spine.Reader, opt
 		node:        node,
 		cwd:         cwd,
 		scope:       scope,
+		startedAtMs: startedAtMs,
 		getenv:      getenv,
 		parentCwdFn: parentCwdFn,
 		nowFn:       nowFn,
@@ -368,8 +376,10 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		}
 		nowMs := s.nowFn().UnixMilli()
 		req := callArgs.Request
-		req.ExplicitScope = strings.TrimSpace(req.Scope) != "" || strings.TrimSpace(s.opts.Scope) != "" || strings.TrimSpace(s.getenv("H8S_SCOPE")) != ""
-		req.ExplicitDomain = strings.TrimSpace(req.Domain) != "" || strings.TrimSpace(s.opts.Domain) != ""
+		explicitScope := strings.TrimSpace(req.Scope) != "" || strings.TrimSpace(s.opts.Scope) != "" || strings.TrimSpace(s.getenv("H8S_SCOPE")) != ""
+		explicitDomain := strings.TrimSpace(req.Domain) != "" || strings.TrimSpace(s.opts.Domain) != ""
+		req.ScopeInferred = !explicitScope
+		req.DomainInferred = !explicitDomain
 		sessionKey, defaultScope, err := s.resolveRecordSessionAndScope(callArgs.SessionKey, req.Scope, nowMs)
 		if err != nil {
 			return map[string]string{"error": err.Error()}, true

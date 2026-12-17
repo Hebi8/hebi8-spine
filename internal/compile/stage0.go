@@ -21,15 +21,14 @@ import (
 )
 
 const (
-	mcpBackbindTimeoutMs        = 6 * 3600 * 1000      // 6 hours from Hub inbox received_at (doc 02 §IV.3)
-	mcpTurnSkewToleranceMs      = 2 * 60 * 1000        // 2 minutes write-skew tolerance
-	mcpStalePrimaryRescueLagMs  = 2 * 60 * 1000        // 2 minutes stale primary / inbox lag before quoted rescue scan
-	mcpRescueMinQuoteRunes      = 8                    // minimum normalized quote runes for unavailable-primary inbox rescue
-	mcpCrossSubstrMinQuoteRunes = 6                    // short quotes (<6 runes) on >=12-rune turns in cross-search require target corroboration
-	mcpCandidateLookbackMs      = 6 * 3600 * 1000      // 6 hours candidate scan window
-	mcpCandidateHumanMaxAgeMs   = 2 * 3600 * 1000      // 2 hours max age of human turn in cross-candidate search
-	mcpBindingLookbackMs        = 7 * 24 * 3600 * 1000 // 7 days session_bindings candidate lookback
-	mcpBindingQueryLimit        = 64
+	mcpBackbindTimeoutMs       = 6 * 3600 * 1000      // 6 hours from Hub inbox received_at (doc 02 §IV.3)
+	mcpTurnSkewToleranceMs     = 2 * 60 * 1000        // 2 minutes write-skew tolerance
+	mcpStalePrimaryRescueLagMs = 2 * 60 * 1000        // 2 minutes stale primary / inbox lag before quoted rescue scan
+	mcpRescueMinQuoteRunes     = 8                    // minimum normalized quote runes for cross-candidate substring rescue on >=12-rune turns
+	mcpCandidateLookbackMs     = 6 * 3600 * 1000      // 6 hours candidate scan window
+	mcpCandidateHumanMaxAgeMs  = 2 * 3600 * 1000      // 2 hours max age of human turn in cross-candidate search
+	mcpBindingLookbackMs       = 7 * 24 * 3600 * 1000 // 7 days session_bindings candidate lookback
+	mcpBindingQueryLimit       = 64
 )
 
 type stage0Stats struct {
@@ -504,10 +503,13 @@ func lookupBoundSessionScopeDomainTx(ctx context.Context, tx *sql.Tx, nodeID, no
 	return strings.TrimSpace(scope), strings.TrimSpace(domain), nil
 }
 
-// reconcileCrossCandidateNoteScopeTx repairs inferred NotePayload.Scope (and Domain when needed)
-// when cross-candidate back-binding switches an op away from a misattributed primary session whose
-// bound scope had poisoned defaultScope recovery, or upgrades an unrecovered placeholder scope/domain.
-// Explicitly supplied scope/domain values from the caller are strictly preserved.
+// reconcileCrossCandidateNoteScopeTx independently reconciles inferred NotePayload.Scope and
+// NotePayload.Domain when cross-candidate back-binding attaches an MCP note to matched:
+//   - Legacy or fully explicit notes (!ScopeInferred && !DomainInferred) are preserved untouched.
+//   - An explicit domain (!DomainInferred, e.g. domain="life") is never overwritten, and an
+//     inferred scope will not move into a repository scope where that explicit domain is hidden.
+//   - An inferred domain (DomainInferred) adopts matched's bound domain whenever newScope agrees
+//     with matched's effective scope (even when Scope itself was explicitly provided or non-general).
 func reconcileCrossCandidateNoteScopeTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -530,7 +532,7 @@ func reconcileCrossCandidateNoteScopeTx(
 	if err := json.Unmarshal(op.Payload, &p); err != nil {
 		return op, nil
 	}
-	if p.ExplicitScope {
+	if !p.ScopeInferred && !p.DomainInferred {
 		return op, nil
 	}
 
@@ -553,46 +555,61 @@ func reconcileCrossCandidateNoteScopeTx(
 
 	curScope := strings.TrimSpace(p.Scope)
 	newScope := curScope
-	canRepairDomain := false
-	switch {
-	case curScope == "" || curScope == "workspace:general":
-		canRepairDomain = true
-		if targetScope != "" {
-			newScope = targetScope
-		} else if curScope == "" {
-			newScope = "workspace:general"
-		}
-	case !isPlaceholder:
-		origScope, _, oerr := lookupBoundSessionScopeDomainTx(ctx, tx, origNodeID, origNodeName, origSessionKey)
-		if oerr != nil {
-			return op, oerr
-		}
-		if origScope != "" && origScope != "workspace:general" && curScope == origScope {
-			canRepairDomain = true
-			if targetScope == "" {
-				newScope = "workspace:general"
+	if newScope == "" {
+		newScope = "workspace:general"
+	}
+
+	if p.ScopeInferred {
+		candScope := ""
+		switch {
+		case isPlaceholder || curScope == "" || curScope == "workspace:general":
+			if targetScope != "" {
+				candScope = targetScope
 			} else {
-				newScope = targetScope
+				candScope = newScope
+			}
+		default:
+			origScope, _, oerr := lookupBoundSessionScopeDomainTx(ctx, tx, origNodeID, origNodeName, origSessionKey)
+			if oerr != nil {
+				return op, oerr
+			}
+			if origScope != "" && curScope == origScope {
+				if targetScope == "" {
+					candScope = "workspace:general"
+				} else {
+					candScope = targetScope
+				}
+			}
+		}
+		if candScope != "" {
+			// If the caller explicitly chose a domain (e.g. domain="life"), never move an inferred
+			// scope into a repository scope where that explicit domain is hidden/incompatible.
+			if !p.DomainInferred && cfg != nil && p.Domain != "" && !cfg.IsDomainVisible(candScope, p.Domain) {
+				// Retain current compatible scope.
+			} else {
+				newScope = candScope
 			}
 		}
 	}
 
 	newDomain := p.Domain
-	if cfg != nil && (newScope != curScope || canRepairDomain) {
-		keepExplicitDomain := p.ExplicitDomain && cfg.HasDomain(p.Domain) && cfg.IsDomainVisible(newScope, p.Domain)
-		if !keepExplicitDomain {
-			if targetDomain != "" && cfg.HasDomain(targetDomain) && cfg.IsDomainVisible(newScope, targetDomain) {
-				newDomain = targetDomain
-			} else if newScope != curScope {
-				oldDefaultDom, oldErr := cfg.ResolveDomain(curScope, "")
-				if p.Domain == "" || !cfg.IsDomainVisible(newScope, p.Domain) || (oldErr == nil && p.Domain == oldDefaultDom) {
-					if dom, derr := cfg.ResolveDomain(newScope, ""); derr == nil && dom != "" {
-						newDomain = dom
-					}
+	if p.DomainInferred && cfg != nil {
+		effectiveTargetScope := targetScope
+		if effectiveTargetScope == "" {
+			effectiveTargetScope = "workspace:general"
+		}
+		if targetDomain != "" && newScope == effectiveTargetScope && cfg.HasDomain(targetDomain) && cfg.IsDomainVisible(newScope, targetDomain) {
+			newDomain = targetDomain
+		} else if newScope != curScope {
+			oldDefaultDom, oldErr := cfg.ResolveDomain(curScope, "")
+			if p.Domain == "" || !cfg.IsDomainVisible(newScope, p.Domain) || (oldErr == nil && p.Domain == oldDefaultDom) {
+				if dom, derr := cfg.ResolveDomain(newScope, ""); derr == nil && dom != "" {
+					newDomain = dom
 				}
 			}
 		}
 	}
+
 	if newScope == p.Scope && newDomain == p.Domain {
 		return op, nil
 	}
@@ -895,6 +912,40 @@ func tryBackbindMCPOp(
 	return tryBackbindMCPOpWindow(op, receivedAtMs, nowMs, cfg, batch, cleaned, loadErr, 0, "", false)
 }
 
+func isASCIIAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+// containsQuoteBoundaryAware checks whether normQuote occurs inside normText without
+// splitting ASCII alphanumeric words at either boundary (preventing false matches such
+// as "ok" inside "look" or "approve" inside "disapprove"), while preserving CJK matching.
+func containsQuoteBoundaryAware(normText, normQuote string) bool {
+	if normQuote == "" || len(normQuote) > len(normText) {
+		return false
+	}
+	checkStart := isASCIIAlnum(normQuote[0])
+	checkEnd := isASCIIAlnum(normQuote[len(normQuote)-1])
+	if !checkStart && !checkEnd {
+		return strings.Contains(normText, normQuote)
+	}
+	offset := 0
+	for offset <= len(normText)-len(normQuote) {
+		idx := strings.Index(normText[offset:], normQuote)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		end := pos + len(normQuote)
+		startOK := !checkStart || pos == 0 || !isASCIIAlnum(normText[pos-1])
+		endOK := !checkEnd || end == len(normText) || !isASCIIAlnum(normText[end])
+		if startOK && endOK {
+			return true
+		}
+		offset = pos + 1
+	}
+	return false
+}
+
 func tryBackbindMCPOpWindow(
 	op outbox.Op,
 	receivedAtMs int64,
@@ -1001,17 +1052,15 @@ func tryBackbindMCPOpWindow(
 		authorized := false
 		if cleanRunes >= 12 {
 			// For >= 12 runes, rule|retract|proposal|note(decided) strictly require non-empty
-			// human_quote matching normalized clean_human_text (doc 02 §IV.3).
-			// In cross-candidate search, short quotes (< 6 normalized runes, e.g. "OK" or "同意")
-			// also require preceding assistant target corroboration so accidental substrings
-			// (such as "ok" inside "Please look into...") cannot hijack unrelated sessions.
+			// boundary-aware human_quote matching normalized clean_human_text (doc 02 §IV.3).
+			// In cross-candidate search, substring matches on >=12-rune turns require a substantive
+			// quote (>= 8 normalized runes) so generic short words ("OK", "approve", "同意") can
+			// never hijack a long unrelated or dissenting turn.
 			if quote != "" {
 				normText := guard.NormalizeQuote(cleanText)
 				normQuote := guard.NormalizeQuote(quote)
-				if normQuote != "" && strings.Contains(normText, normQuote) {
-					if crossCandidate && utf8.RuneCountInString(normQuote) < mcpCrossSubstrMinQuoteRunes {
-						authorized = prevAsst != nil && (textMentionsAnyTarget(prevAsst.CleanText, targets) || assistantCallsMentionAnyTarget(prevAsst.Raw.Calls, targets))
-					} else {
+				if containsQuoteBoundaryAware(normText, normQuote) {
+					if !crossCandidate || utf8.RuneCountInString(normQuote) >= mcpRescueMinQuoteRunes {
 						authorized = true
 					}
 				}
