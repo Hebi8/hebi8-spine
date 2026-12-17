@@ -57,6 +57,7 @@ func runRemoteSync(
 	transport string,
 	opts RunOptions,
 	nowMs int64,
+	ops []outbox.Op,
 ) (Result, error) {
 	prevState, hasPrevState, _ := ReadState(paths.SyncStateFile())
 	localEpoch := prevState.Epoch
@@ -72,7 +73,7 @@ func runRemoteSync(
 
 	recordAttemptFailure := func(syncErr error) (Result, error) {
 		st := prevState
-		st.LastAttemptedAt = nowMs
+		st.LastAttemptedAt = max(nowMs, st.LastSyncedAt+1)
 		_ = WriteState(paths.SyncStateFile(), st)
 		return Result{
 			Transport: transport,
@@ -81,17 +82,13 @@ func runRemoteSync(
 		}, syncErr
 	}
 
-	ops, err := outbox.ReadAll(paths.OutboxFile())
-	if err != nil {
-		return recordAttemptFailure(err)
-	}
-
 	req := SyncRequest{
 		ClientEpoch: localEpoch,
 		ClientRev:   localRev,
 		Ops:         ops,
 	}
 
+	var err error
 	var resp SyncResponse
 	switch transport {
 	case config.SyncTransportHTTP:

@@ -71,6 +71,7 @@ type Result struct {
 	PendingVerify bool   `json:"pending_verify"`
 	PendingSource bool   `json:"pending_source,omitempty"`
 	Status        string `json:"status"`
+	Reason        string `json:"reason,omitempty"`
 }
 
 // Execute validates req via internal/guard and current snapshot+outbox state (including the

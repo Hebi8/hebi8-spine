@@ -318,7 +318,8 @@
 1. **单向传输与拓扑解耦（`sync.transport: "local" | "http" | "ssh" | "none"` + `H8S_SYNC_URL`）**：
    - `spine` 只维护纯粹单向的 **Client → Hub** 同步协议，不感知底层防火墙或单向隧道策略：当 `sync.transport == "none"` 且未显式传入 `H8S_SYNC_URL` 时，所有本地命令绝不派生后台同步进程；当设为 `"local"` 时在同机直投 `inbox/` 并刷快照；当设为 `"http"`（或传入 `H8S_SYNC_URL=http(s)://...` 临时覆盖，适用于外部单次反向隧道触发）时通过标准库 HTTP 客户端携带 Bearer `sync.token` 请求 `h8s serve-sync`；当设为 `"ssh"` 时通过 `ssh -o BatchMode=yes -o ConnectTimeout=5 -o ControlMaster=no` 执行配置的远端 Hub `stdio-sync` 命令。
 2. **非阻塞排他入口锁与断网退避**：
-   - `h8s sync` 启动时先对 `$H8S_CACHE_DIR/sync.lock` 执行非阻塞 `flock(LOCK_EX | LOCK_NB)`；拿不到锁说明已有同步进程在跑，**立即 `exit 0`**；
+   - `h8s sync` 启动时先对 `$H8S_CACHE_DIR/sync.lock` 执行非阻塞 `flock(LOCK_EX | LOCK_NB)`；拿不到锁说明已有同步进程在跑，**立即 `exit 0`**。
+   - 追加方在写入后照常异步触发。发送端在锁内读取本批操作，成功后先释放 `sync.lock`，再重读队列。对本轮实际发送集合之外的新 `op_id` 重新竞争锁，合并尚未发送的操作补送。首批为空仍可取快照。已发送但尚未确认的条目不会触发循环。失败时保留队列，后续调用按原策略退避。每轮沿用同一个截止时间和 `--remote-only` 限制。
    - 全流程总超时硬卡 **`20s`**（热路径 `h8s open / hook / recall` 保持 `< 20ms` 0 网络）；`sync.state.json` 严格区分 **`last_synced_at`** 与 **`last_attempted_at`**，连接失败时仅刷新 `last_attempted_at` 并进入 **`2 分钟`退避期**。
 3. **Hub 零锁竞争入箱**：
    - Hub 端无论是 `serve-sync` 还是 `stdio-sync` 收到上传的 `op` 行后，仅按 `op_id`（附带 Hub 入箱时刻 `received_at`）原子写入 `$H8S_DATA_DIR/inbox/<op_id>.json`（绝不等待或抢占 `compile.lock`），并直接返回当前最新 `latest.meta.json` 与（当 `epoch != client_epoch || rev > client_rev` 时）`latest.db.zst`。
@@ -342,6 +343,8 @@
 6. **`processed_ops` 终态对账清理（无同步空洞、无永久毒 `op`）**：
    - 上传 `outbox.jsonl` 成功瞬间**绝不清空本地 `outbox.jsonl`**；
    - 仅当安装新版 `snapshot.db` 后，查询新快照 `processed_ops` 表；获取 `outbox.lock` 排他锁后，移除所有已在 `processed_ops` 出现终态（无论 `status = 'applied'` 还是 `status = 'rejected'`）的 `op_id` 行——对 `status = 'rejected'` 写一条本地告警日志记录 `reason`——其余未入终态的行写临时文件 `fsync + os.Rename` 原子替换 `outbox.jsonl`。
+
+**回执语义**。写入返回的 `queued` 仅表示本地队列追加成功。`sync.accepted_ops` 统计本轮 Hub 新接收的操作数，重复上传可能为零。只有本机已安装快照中的 `processed_ops` 才能确认 `applied` 或 `rejected`。CLI `record --apply` 同步后查询本次 ID，尚无终态时仍显示 `queued`。工作台通过 `GET /api/v1/state?op_id=…` 查询指定回执，展示与当前快照一致的结果。
 
 #### C. 常驻进程无锁线性一致读序（`h8s mcp` 与嵌入式 `pkg/spine` 强制遵循）
 因为后台 `h8s sync` 的操作顺序是「① `os.Rename` 换入含新 `op` 的 `snapshot.db` → ② 原子清理 `outbox.jsonl` 中对应的 `op`」，常驻进程每次读请求必须按**严格反序**执行三步读取，无需与后台 `sync` 争锁即可彻底消除切换瞬间的短暂失忆：

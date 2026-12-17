@@ -350,9 +350,14 @@ async function smoke(dir) {
     await proposal("skip").getByText("驳回").click();
     await ui.waitForSelector("#proposals .empty");
     assert.equal((await state()).pending_outbox,3);
+    await until(async () => (await ui.textContent("#queue")).includes("3 项已在本机排队"),"local queue");
+    assert.match(await ui.textContent("#toast"),/等待账本确认/);
     const result = JSON.parse(cli("compile","--stage0-only","--json"));
     assert.equal(result.stage0_applied,3);
     assert.equal((await state()).pending_outbox,0);
+    await ui.click("#refresh");
+    await until(async () => (await ui.textContent("#toast")).includes("已应用 3 项"), "ledger receipts");
+    assert.equal(await ui.textContent("#queue"),"");
     await ui.selectOption("#mode","interactive");
     await ui.waitForFunction(() => document.querySelector("#xml").textContent.includes("Use keep"));
     assert.ok(!(await ui.innerText("#xml")).includes("Use skip"));

@@ -344,17 +344,23 @@ func (r *Reader) HasOpIDLockFree(ctx context.Context, opID string) (bool, error)
 // LoadState executes the strict 3-step lock-free linearizable read order and returns
 // the merged view over the 10 snapshot contract tables + un-reconciled outbox overlay.
 func (r *Reader) LoadState(ctx context.Context, nowMs int64) (*State, error) {
-	return r.loadState(ctx, nowMs, "")
+	return r.loadState(ctx, nowMs, "", nil)
 }
 
 // LoadOpeningState reads candidates for rendering one scope at nowMs.
 // It includes decisions from other scopes that can supersede notes, but only
 // the processed receipts needed to reconcile the local outbox.
 func (r *Reader) LoadOpeningState(ctx context.Context, nowMs int64, scope string) (*State, error) {
-	return r.loadState(ctx, nowMs, scope)
+	return r.loadState(ctx, nowMs, scope, nil)
 }
 
-func (r *Reader) loadState(ctx context.Context, nowMs int64, openingScope string) (*State, error) {
+// LoadOpeningStateWithReceipts additionally checks operation IDs that may
+// already have left the local queue, using the same snapshot as the view.
+func (r *Reader) LoadOpeningStateWithReceipts(ctx context.Context, nowMs int64, scope string, receiptIDs ...string) (*State, error) {
+	return r.loadState(ctx, nowMs, scope, receiptIDs)
+}
+
+func (r *Reader) loadState(ctx context.Context, nowMs int64, openingScope string, receiptIDs []string) (*State, error) {
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
 	}
@@ -380,7 +386,7 @@ func (r *Reader) loadState(ctx context.Context, nowMs int64, openingScope string
 	db := r.db
 	if db != nil {
 		st.HasSnapshot = true
-		err = querySnapshotTables(ctx, db, st, nowMs, openingScope, ops)
+		err = querySnapshotTables(ctx, db, st, nowMs, openingScope, ops, receiptIDs)
 	}
 	r.mu.RUnlock()
 	if err != nil {
@@ -420,7 +426,7 @@ func parseStringArrayJSON(raw string) []string {
 // OpeningTrunkWindowMs is the age limit for unpinned daily entries in an opening.
 const OpeningTrunkWindowMs = 10 * 86400000
 
-func querySnapshotTables(ctx context.Context, db *sql.DB, st *State, nowMs int64, openingScope string, ops []outbox.Op) error {
+func querySnapshotTables(ctx context.Context, db *sql.DB, st *State, nowMs int64, openingScope string, ops []outbox.Op, receiptIDs []string) error {
 	// 0. meta
 	{
 		rows, err := db.QueryContext(ctx, `SELECT k, v FROM meta`)
@@ -707,15 +713,15 @@ ORDER BY created_at DESC, id ASC`)
 		query := `SELECT op_id, kind, status, reason, processed_at FROM processed_ops`
 		var args []any
 		if openingScope != "" {
-			// Opening only needs receipts for the outbox read before the snapshot.
-			if len(ops) == 0 {
+			// Keep Web receipts and the projected view on the same snapshot inode.
+			if len(ops)+len(receiptIDs) == 0 {
 				return nil
 			}
-			ids := make([]string, len(ops))
+			ids := make([]string, len(ops), len(ops)+len(receiptIDs))
 			for i := range ops {
 				ids[i] = ops[i].OpID
 			}
-			raw, err := json.Marshal(ids)
+			raw, err := json.Marshal(append(ids, receiptIDs...))
 			if err != nil {
 				return err
 			}

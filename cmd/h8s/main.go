@@ -546,7 +546,7 @@ func runRecord(ctx context.Context, paths config.Paths, args []string, stdout io
 	domainFlag := fs.String("domain", "", "target domain")
 	cwdFlag := fs.String("cwd", "", "workspace directory")
 	humanQuote := fs.String("human-quote", "", "verbatim human quote")
-	applyNow := fs.Bool("apply", false, "immediately apply local Stage 0 and export snapshot")
+	applyNow := fs.Bool("apply", false, "run sync now and report any installed terminal receipt")
 	jsonOut := fs.Bool("json", false, "output JSON")
 
 	// rule flags
@@ -643,6 +643,13 @@ func runRecord(ctx context.Context, paths config.Paths, args []string, stdout io
 		if _, err := syncer.Run(ctx, paths, cfg, os.Getenv("H8S_SYNC_URL")); err != nil {
 			return err
 		}
+		st, err := reader.LoadOpeningStateWithReceipts(ctx, nowMs, scope, res.OpID)
+		if err != nil {
+			return err
+		}
+		if e, ok := st.ProcessedOps[res.OpID]; ok {
+			res.Status, res.Reason = e.Status, e.Reason
+		}
 	} else if syncer.ShouldSpawnBackgroundSync(paths, cfg, os.Getenv("H8S_SYNC_URL"), true, nowMs) {
 		_ = syncer.SpawnBackgroundSync()
 	}
@@ -652,7 +659,11 @@ func runRecord(ctx context.Context, paths config.Paths, args []string, stdout io
 		enc.SetIndent("", "  ")
 		return enc.Encode(res)
 	}
-	fmt.Fprintf(stdout, "recorded %s op_id=%s anchor=%s domain=%s\n", res.Action, res.OpID, res.Anchor, res.Domain)
+	fmt.Fprintf(stdout, "%s %s op_id=%s anchor=%s domain=%s", res.Status, res.Action, res.OpID, res.Anchor, res.Domain)
+	if res.Reason != "" {
+		fmt.Fprintf(stdout, " reason=%q", res.Reason)
+	}
+	fmt.Fprintln(stdout)
 	return nil
 }
 

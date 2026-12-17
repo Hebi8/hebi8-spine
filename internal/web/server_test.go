@@ -281,12 +281,18 @@ func TestInspectorOnlyQueuesEdits(t *testing.T) {
 	f.request(t, "POST", "proposals/verdict", `{"target_id":"yes","verdict":"approve","expected_created_at":1}`, 409)
 	for _, target := range []string{"self.md", "counterpart.md"} {
 		body := fmt.Sprintf(`{"target_file":%q,"content":"Steady hands"}`, target)
-		f.request(t, "PUT", "core", body, 200)
-		f.request(t, "PUT", "core", body, 200)
+		if queued := string(f.request(t, "PUT", "core", body, 200)); !strings.Contains(queued, `"status":"queued"`) {
+			t.Fatal(queued)
+		}
+		if unchanged := string(f.request(t, "PUT", "core", body, 200)); !strings.Contains(unchanged, `"unchanged":true`) {
+			t.Fatal(unchanged)
+		}
 	}
 	for id, verdict := range map[string]string{"yes": "approve", "no": "reject"} {
 		body := fmt.Sprintf(`{"target_id":%q,"verdict":%q,"expected_created_at":%d}`, id, verdict, now)
-		f.request(t, "POST", "proposals/verdict", body, 200)
+		if queued := string(f.request(t, "POST", "proposals/verdict", body, 200)); !strings.Contains(queued, `"status":"queued"`) {
+			t.Fatal(queued)
+		}
 		f.request(t, "POST", "proposals/verdict", body, 409)
 	}
 	state := string(f.request(t, "GET", "state", "", 200))
@@ -312,6 +318,20 @@ func TestInspectorOnlyQueuesEdits(t *testing.T) {
 			t.Fatal(op, p)
 		}
 	}
+	checkReceipts := func(terminal bool) {
+		t.Helper()
+		var state struct {
+			Receipts map[string]string `json:"receipts"`
+		}
+		raw := f.request(t, "GET", "state?op_id="+ops[0].OpID+"&op_id="+ops[3].OpID+"&op_id=unrelated", "", 200)
+		if err := json.Unmarshal(raw, &state); err != nil {
+			t.Fatal(err)
+		}
+		if !terminal && len(state.Receipts) != 0 || terminal && (len(state.Receipts) != 2 || state.Receipts[ops[0].OpID] != "applied" || state.Receipts[ops[3].OpID] != "applied") {
+			t.Fatalf("terminal=%v receipts=%v", terminal, state.Receipts)
+		}
+	}
+	checkReceipts(false)
 	after, err := os.ReadFile(f.paths.SpineDB())
 	if err != nil || !bytes.Equal(before, after) {
 		t.Fatal("web modified the writer database", err)
@@ -326,6 +346,7 @@ func TestInspectorOnlyQueuesEdits(t *testing.T) {
 	if remaining, err := outbox.ReadAll(f.paths.OutboxFile()); err != nil || len(remaining) != 0 {
 		t.Fatal(remaining, err)
 	}
+	checkReceipts(true)
 	db, err := sql.Open("sqlite", "file:"+f.paths.SpineDB()+"?mode=ro")
 	if err != nil {
 		t.Fatal(err)
@@ -413,5 +434,44 @@ func TestOpeningTiersAndLiveMarker(t *testing.T) {
 		if got := get("?provider=claude&account_key=one&tier=" + tier); got != "" {
 			t.Fatal(got)
 		}
+	}
+}
+
+func TestWebReportsRejectionAfterSnapshotPrune(t *testing.T) {
+	f := bridge(t)
+	res := f.request(t, "PUT", "core", `{"target_file":"self.md","content":"Check the snapshot."}`, 200)
+	var op struct {
+		ID string `json:"op_id"`
+	}
+	if json.Unmarshal(res, &op) != nil || op.ID == "" {
+		t.Fatal("no queue id")
+	}
+	w, err := store.OpenWriter(t.Context(), f.paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.Init(t.Context(), f.cfg, "", 1); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := w.DB().BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.RecordProcessedOp(t.Context(), tx, op.ID, "core_edit", "rejected", "example", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ExportSnapshot(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := outbox.Prune(f.paths.OutboxLock(), f.paths.OutboxFile(), map[string]outbox.ProcessedEntry{op.ID: {Status: "rejected"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	got := string(f.request(t, "GET", "state?op_id="+op.ID, "", 200))
+	if !strings.Contains(got, `"`+op.ID+`":"rejected"`) || !strings.Contains(got, `"pending_outbox":0`) || strings.Contains(got, "Check the snapshot.") {
+		t.Fatal(got)
 	}
 }
