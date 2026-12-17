@@ -153,7 +153,8 @@ jobs:
           mkdir -p dist
           for arch in amd64 arm64; do
             archive="$PWD/dist/h8s_${TAG}_darwin_${arch}.tar.gz"
-            COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -C "darwin_$arch" -czf "$archive" h8s
+            COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs \
+              --uid 0 --gid 0 --uname root --gname wheel -C "darwin_$arch" -czf "$archive" h8s
             test "$(tar -tzf "$archive")" = h8s
           done
       - uses: actions/upload-artifact@v4
