@@ -119,7 +119,7 @@ func TestStage0FastRescueQuotedWriteFromStalePrimarySession(t *testing.T) {
 	}
 }
 
-func TestStage0ShortQuoteDoesNotHijackUnrelatedSubstringAndProvisionalStaleDecidedAtStaysDeferred(t *testing.T) {
+func TestStage0BoundaryAwareQuotesAndProvisionalStaleDecidedAtStaysDeferred(t *testing.T) {
 	ctx := context.Background()
 	paths, cfg := setupTestEnv(t)
 	nowMs := int64(1797405000000)
@@ -142,9 +142,19 @@ func TestStage0ShortQuoteDoesNotHijackUnrelatedSubstringAndProvisionalStaleDecid
 			BoundAt: nowMs - 10*60*1000,
 		},
 		{
+			NodeID: "n23", NodeName: "desk", SessionKey: "antigravity:stale-primary",
+			Host: "antigravity", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
+			BoundAt: nowMs - 20*3600*1000,
+		},
+		{
 			NodeID: "n23", NodeName: "desk", SessionKey: "codex:unrelated-english",
 			Host: "codex", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
 			BoundAt: nowMs - 8*60*1000,
+		},
+		{
+			NodeID: "n23", NodeName: "desk", SessionKey: "codex:dissent-english",
+			Host: "codex", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
+			BoundAt: nowMs - 7*60*1000,
 		},
 		{
 			NodeID: "n23", NodeName: "desk", SessionKey: "codex:older-discussion",
@@ -181,65 +191,80 @@ func TestStage0ShortQuoteDoesNotHijackUnrelatedSubstringAndProvisionalStaleDecid
 	_ = w0.Close()
 
 	fs := newFakeSource()
-	// Primary session antigravity:pending-primary has NOT yet synced its transcript to h8c (loadErr = unavailable).
 	fs.candidates = []source.SessionCandidate{
+		{
+			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "antigravity:stale-primary"},
+			CreatedAtMs: nowMs - 22*3600*1000, UpdatedAtMs: nowMs - 20*3600*1000, MessageCount: 1,
+		},
 		{
 			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "codex:unrelated-english"},
 			CreatedAtMs: nowMs - 8*60*1000, UpdatedAtMs: nowMs - 10*1000, MessageCount: 2,
+		},
+		{
+			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "codex:dissent-english"},
+			CreatedAtMs: nowMs - 7*60*1000, UpdatedAtMs: nowMs - 9*1000, MessageCount: 2,
 		},
 		{
 			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "codex:older-discussion"},
 			CreatedAtMs: nowMs - 30*60*1000, UpdatedAtMs: nowMs - 180*1000, MessageCount: 1,
 		},
 	}
-	// Contains "ok" as a substring of "look" without any preceding assistant mention of the target rule.
+	fs.messages["n23/antigravity:stale-primary"] = []source.RawMessage{
+		{ID: 1, Seq: 0, Role: "user", Time: nowMs - 20*3600*1000, Text: "昨日旧守护进程会话内容。", Anchor: "h8c://desk/antigravity:stale-primary#id1"},
+	}
+	// Preceding assistant EVEN mentions pref:short-ok-guard, yet user says "Please look into..." ("ok" inside "look")!
 	fs.messages["n23/codex:unrelated-english"] = []source.RawMessage{
-		{ID: 1, Seq: 0, Role: "assistant", Time: nowMs - 20*1000, Text: "Ready to inspect compiler output.", Anchor: "h8c://desk/codex:unrelated-english#id1"},
-		{ID: 2, Seq: 1, Role: "user", Time: nowMs - 10*1000, Text: "Please look into the build warnings for me.", Anchor: "h8c://desk/codex:unrelated-english#id2"},
+		{ID: 1, Seq: 0, Role: "assistant", Time: nowMs - 20*1000, Text: "Do you want me to set pref:short-ok-guard right now?", Anchor: "h8c://desk/codex:unrelated-english#id1"},
+		{ID: 2, Seq: 1, Role: "user", Time: nowMs - 10*1000, Text: "Please look into the build warnings first.", Anchor: "h8c://desk/codex:unrelated-english#id2"},
+	}
+	// User says "I disapprove of that change." ("approve" inside "disapprove")!
+	fs.messages["n23/codex:dissent-english"] = []source.RawMessage{
+		{ID: 3, Seq: 0, Role: "assistant", Time: nowMs - 19*1000, Text: "Should we enable pref:approve-word-boundary?", Anchor: "h8c://desk/codex:dissent-english#id3"},
+		{ID: 4, Seq: 1, Role: "user", Time: nowMs - 9*1000, Text: "I disapprove of that change.", Anchor: "h8c://desk/codex:dissent-english#id4"},
 	}
 	// Older candidate has the exact long quote at nowMs - 180s (older than current slot decided_at nowMs - 60s).
 	fs.messages["n23/codex:older-discussion"] = []source.RawMessage{
 		{ID: 5, Seq: 0, Role: "user", Time: nowMs - 180*1000, Text: "统一启用新版双阶段构建缓存校验策略", Anchor: "h8c://desk/codex:older-discussion#id5"},
 	}
 
-	// Op 1: Unavailable primary + 3m inbox wait + short quote "OK" -> MUST NOT match "look" in unrelated session!
+	// Op 1: Stale primary + HumanQuote="OK" + assistant mentioning pref:short-ok-guard -> MUST NOT match "look"!
 	shortRulePayload, err := outbox.MarshalPayload(outbox.RulePayload{
 		SlotKey:         "pref:short-ok-guard",
 		Domain:          "work",
 		Category:        "preference",
 		ScopeFilter:     "*",
 		Statement:       "测试短口头确认不会误命中英文单词子串",
-		AuthorityAnchor: "h8c://desk/antigravity:pending-primary@t1797404820000",
-		DecidedAt:       nowMs - 180*1000,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-		V: 1, OpID: "op_short_ok_defer", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
-		NodeID: "n23", SessionKey: "antigravity:pending-primary", CreatedAt: nowMs - 180*1000,
-		HumanQuote: "OK", Payload: shortRulePayload,
-	}, nowMs-180*1000); err != nil {
-		t.Fatal(err)
-	}
-
-	// Op 2: Placeholder mcp:default + short quote "OK" -> also MUST NOT match "look" without assistant target mention!
-	placeholderShortPayload, err := outbox.MarshalPayload(outbox.RulePayload{
-		SlotKey:         "pref:placeholder-short-ok-guard",
-		Domain:          "work",
-		Category:        "preference",
-		ScopeFilter:     "*",
-		Statement:       "测试占位会话短确认同样要求前序助手提及目标",
-		AuthorityAnchor: "h8c://desk/mcp:default@t1797404995000",
+		AuthorityAnchor: "h8c://desk/antigravity:stale-primary@t1797404995000",
 		DecidedAt:       nowMs - 5*1000,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-		V: 1, OpID: "op_placeholder_short_ok_defer", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
-		NodeID: "n23", SessionKey: "mcp:default", CreatedAt: nowMs - 5*1000,
-		HumanQuote: "OK", Payload: placeholderShortPayload,
+		V: 1, OpID: "op_short_ok_defer", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		NodeID: "n23", SessionKey: "antigravity:stale-primary", CreatedAt: nowMs - 5*1000,
+		HumanQuote: "OK", Payload: shortRulePayload,
+	}, nowMs-4*1000); err != nil {
+		t.Fatal(err)
+	}
+
+	// Op 2: Stale primary + HumanQuote="approve" -> MUST NOT match "disapprove"!
+	approvePayload, err := outbox.MarshalPayload(outbox.RulePayload{
+		SlotKey:         "pref:approve-word-boundary",
+		Domain:          "work",
+		Category:        "preference",
+		ScopeFilter:     "*",
+		Statement:       "测试英文词边界阻止反义词子串误授权",
+		AuthorityAnchor: "h8c://desk/antigravity:stale-primary@t1797404995000",
+		DecidedAt:       nowMs - 5*1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
+		V: 1, OpID: "op_disapprove_word_boundary_defer", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		NodeID: "n23", SessionKey: "antigravity:stale-primary", CreatedAt: nowMs - 5*1000,
+		HumanQuote: "approve", Payload: approvePayload,
 	}, nowMs-4*1000); err != nil {
 		t.Fatal(err)
 	}
@@ -334,6 +359,11 @@ func TestStage0CrossCandidateReconcilesPoisonedNoteScopeAndDomain(t *testing.T) 
 			BoundAt: nowMs - 20*60*1000,
 		},
 		{
+			NodeID: "n22", NodeName: "desk", SessionKey: "antigravity:real-team",
+			Host: "antigravity", Scope: "workspace:team", Domain: "work", PersonaMode: "interactive",
+			BoundAt: nowMs - 18*60*1000,
+		},
+		{
 			NodeID: "n22", NodeName: "desk", SessionKey: "codex:real-repo-b",
 			Host: "codex", Scope: "repo:acme/repo-b", Domain: "work", PersonaMode: "interactive",
 			BoundAt: nowMs - 15*60*1000,
@@ -359,6 +389,10 @@ func TestStage0CrossCandidateReconcilesPoisonedNoteScopeAndDomain(t *testing.T) 
 			CreatedAtMs: nowMs - 20*60*1000, UpdatedAtMs: nowMs - 3000, MessageCount: 1,
 		},
 		{
+			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n22", NodeName: "desk", SessionKey: "antigravity:real-team"},
+			CreatedAtMs: nowMs - 18*60*1000, UpdatedAtMs: nowMs - 2500, MessageCount: 1,
+		},
+		{
 			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n22", NodeName: "desk", SessionKey: "codex:real-repo-b"},
 			CreatedAtMs: nowMs - 15*60*1000, UpdatedAtMs: nowMs - 2000, MessageCount: 1,
 		},
@@ -367,21 +401,24 @@ func TestStage0CrossCandidateReconcilesPoisonedNoteScopeAndDomain(t *testing.T) 
 		{ID: 1, Seq: 0, Role: "user", Time: nowMs - 18*3600*1000, Text: "旧仓库昨日会话内容。", Anchor: "h8c://desk/antigravity:wrong-repo-a#id1"},
 	}
 	fs.messages["n22/antigravity:real-general"] = []source.RawMessage{
-		{ID: 21, Seq: 0, Role: "user", Time: nowMs - 12000, Text: "把通用发版结论记一条便签，占位通用工程便签也记上，另外那条指定三号仓的便签也一并记下。", Anchor: "h8c://desk/antigravity:real-general#id21"},
+		{ID: 21, Seq: 0, Role: "user", Time: nowMs - 12000, Text: "把通用发版结论记一条便签，显式通用场域但未指明域的工程便签也记上，另外那条指定三号仓的便签也一并记下。", Anchor: "h8c://desk/antigravity:real-general#id21"},
+	}
+	fs.messages["n22/antigravity:real-team"] = []source.RawMessage{
+		{ID: 25, Seq: 0, Role: "user", Time: nowMs - 11000, Text: "团队工作区占位会话下把这条工程协同定论记录归档。", Anchor: "h8c://desk/antigravity:real-team#id25"},
 	}
 	fs.messages["n22/codex:real-repo-b"] = []source.RawMessage{
-		{ID: 31, Seq: 0, Role: "user", Time: nowMs - 10000, Text: "二号仓已经切换只读快照句柄并验收通过，顺便把那条显式归入个人生活域的通用便签也记一下。", Anchor: "h8c://desk/codex:real-repo-b#id31"},
+		{ID: 31, Seq: 0, Role: "user", Time: nowMs - 10000, Text: "二号仓已经切换只读快照句柄并验收通过，顺便把那条显式归入个人生活域的便签和升级前旧队列生活便签都记一下。", Anchor: "h8c://desk/codex:real-repo-b#id31"},
 	}
 
-	writeNote := func(opID, sessionKey, title, scope, domain string, explicitScope, explicitDomain bool, quote string, createdAt int64) {
+	writeNote := func(opID, sessionKey, title, scope, domain string, scopeInferred, domainInferred bool, quote string, createdAt int64) {
 		anchor := "h8c://desk/" + sessionKey + "@t1797409995000"
 		p, err := outbox.MarshalPayload(outbox.NotePayload{
 			OccurredAt:      createdAt,
 			DayLocal:        "2026-12-16",
 			Scope:           scope,
 			Domain:          domain,
-			ExplicitScope:   explicitScope,
-			ExplicitDomain:  explicitDomain,
+			ScopeInferred:   scopeInferred,
+			DomainInferred:  domainInferred,
 			Kind:            "milestone",
 			StatusTag:       "decided",
 			ActorKind:       "main_agent",
@@ -410,23 +447,27 @@ func TestStage0CrossCandidateReconcilesPoisonedNoteScopeAndDomain(t *testing.T) 
 		}
 	}
 
-	// Case 1: Poisoned repo:acme/repo-a -> rescued to antigravity:real-general (bound to workspace:general + work) -> Scope=workspace:general AND Domain=work!
-	writeNote("op_rebind_to_general", "antigravity:wrong-repo-a", "通用发版定论", "repo:acme/repo-a", "work", false, false, "把通用发版结论记一条便签", nowMs-7000)
-	// Case 2: Placeholder mcp:default (inferred workspace:general + life) -> rescued to antigravity:real-general (bound to work) -> Scope=workspace:general AND Domain=work!
-	writeNote("op_placeholder_to_general_work", "mcp:default", "占位通用工程定论", "workspace:general", "life", false, false, "占位通用工程便签也记上", nowMs-6000)
-	// Case 3: Poisoned repo:acme/repo-a -> rescued to codex:real-repo-b -> Scope=repo:acme/repo-b AND Domain=work!
-	writeNote("op_rebind_to_repob", "antigravity:wrong-repo-a", "二号仓快照定论", "repo:acme/repo-a", "work", false, false, "二号仓已经切换只读快照句柄并验收通过", nowMs-5000)
-	// Case 4: Explicit third scope repo:acme/explicit-third (!= origBoundScope) -> preserved untouched!
-	writeNote("op_keep_explicit_third", "antigravity:wrong-repo-a", "三号仓显式指定定论", "repo:acme/explicit-third", "work", true, false, "另外那条指定三号仓的便签也一并记下", nowMs-4000)
-	// Case 5: Explicit workspace:general + life from inside codex:real-repo-b -> MUST NOT be rewritten to repo:acme/repo-b or work!
-	writeNote("op_keep_explicit_general_life", "mcp:default", "显式通用生活便签", "workspace:general", "life", true, true, "顺便把那条显式归入个人生活域的通用便签也记一下", nowMs-3000)
+	// Case 1: Poisoned repo:acme/repo-a (both inferred) -> rescued to real-general (bound to work) -> workspace:general + work!
+	writeNote("op_rebind_to_general", "antigravity:wrong-repo-a", "通用发版定论", "repo:acme/repo-a", "work", true, true, "把通用发版结论记一条便签", nowMs-8000)
+	// Case 2: Explicit scope="workspace:general" (!scopeInferred) + inferred domain="life" (domainInferred) -> rescued to real-general (work) -> workspace:general + work!
+	writeNote("op_explicit_general_inferred_domain", "mcp:default", "显式通用场域工程定论", "workspace:general", "life", false, true, "显式通用场域但未指明域的工程便签也记上", nowMs-7000)
+	// Case 3: Non-general placeholder scope="workspace:team" + inferred domain="life" -> rescued to real-team (work) -> workspace:team + work!
+	writeNote("op_team_placeholder_inferred_domain", "mcp:default", "团队场域工程定论", "workspace:team", "life", true, true, "团队工作区占位会话下把这条工程协同定论记录归档", nowMs-6500)
+	// Case 4: Poisoned repo:acme/repo-a -> rescued to codex:real-repo-b -> repo:acme/repo-b + work!
+	writeNote("op_rebind_to_repob", "antigravity:wrong-repo-a", "二号仓快照定论", "repo:acme/repo-a", "work", true, true, "二号仓已经切换只读快照句柄并验收通过", nowMs-6000)
+	// Case 5: Explicit third scope repo:acme/explicit-third (!scopeInferred, domainInferred) -> keeps repo:acme/explicit-third + work!
+	writeNote("op_keep_explicit_third", "antigravity:wrong-repo-a", "三号仓显式指定定论", "repo:acme/explicit-third", "work", false, true, "另外那条指定三号仓的便签也一并记下", nowMs-5000)
+	// Case 6: Inferred scope="workspace:general" (scopeInferred=true) + EXPLICIT domain="life" (!domainInferred) from inside codex:real-repo-b -> MUST retain workspace:general + life!
+	writeNote("op_keep_explicit_life_domain", "mcp:default", "仅显式指定生活域便签", "workspace:general", "life", true, false, "顺便把那条显式归入个人生活域的便签", nowMs-4000)
+	// Case 7: Pre-upgrade legacy queued note omitting both provenance flags (false, false) -> MUST retain workspace:general + life!
+	writeNote("op_keep_legacy_general_life", "mcp:default", "旧版本队列生活便签", "workspace:general", "life", false, false, "升级前旧队列生活便签都记一下", nowMs-3000)
 
 	res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
 	if err != nil {
 		t.Fatalf("stage0 scope reconciliation run: %v", err)
 	}
-	if res.Stage0Applied != 5 || res.Stage0Backbound != 5 || res.Stage0Rejected != 0 {
-		t.Fatalf("expected all 5 notes rescued and applied, got %+v", res)
+	if res.Stage0Applied != 7 || res.Stage0Backbound != 7 || res.Stage0Rejected != 0 {
+		t.Fatalf("expected all 7 notes rescued and applied, got %+v", res)
 	}
 
 	w, err := store.OpenWriter(ctx, paths)
@@ -442,10 +483,12 @@ func TestStage0CrossCandidateReconcilesPoisonedNoteScopeAndDomain(t *testing.T) 
 		anchor string
 	}{
 		{"通用发版定论", "workspace:general", "work", "h8c://desk/antigravity:real-general#id21"},
-		{"占位通用工程定论", "workspace:general", "work", "h8c://desk/antigravity:real-general#id21"},
+		{"显式通用场域工程定论", "workspace:general", "work", "h8c://desk/antigravity:real-general#id21"},
+		{"团队场域工程定论", "workspace:team", "work", "h8c://desk/antigravity:real-team#id25"},
 		{"二号仓快照定论", "repo:acme/repo-b", "work", "h8c://desk/codex:real-repo-b#id31"},
 		{"三号仓显式指定定论", "repo:acme/explicit-third", "work", "h8c://desk/antigravity:real-general#id21"},
-		{"显式通用生活便签", "workspace:general", "life", "h8c://desk/codex:real-repo-b#id31"},
+		{"仅显式指定生活域便签", "workspace:general", "life", "h8c://desk/codex:real-repo-b#id31"},
+		{"旧版本队列生活便签", "workspace:general", "life", "h8c://desk/codex:real-repo-b#id31"},
 	} {
 		var gotScope, gotDomain, gotAuth string
 		if err := w.DB().QueryRowContext(ctx, `SELECT scope, domain, authority_anchor FROM event_notes WHERE title = ?`, want.title).Scan(&gotScope, &gotDomain, &gotAuth); err != nil {

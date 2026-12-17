@@ -124,32 +124,28 @@ func TestLeakedDaemonNativeEnvRejectedViaHookAmbientDetection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Now a new top-level Codex conversation starts in otherDir while both its own CODEX_THREAD_ID
-	// and the daemon's leaked ANTIGRAVITY_CONVERSATION_ID=leakedID are present in the environment.
-	hookEnv := func(k string) string {
-		switch k {
-		case "ANTIGRAVITY_CONVERSATION_ID":
+	// A new top-level Antigravity conversation starts in otherDir while the daemon's leaked
+	// single native env var ANTIGRAVITY_CONVERSATION_ID=leakedID is still present in the environment.
+	inheritedEnv := func(k string) string {
+		if k == "ANTIGRAVITY_CONVERSATION_ID" {
 			return leakedID
-		case "CODEX_THREAD_ID":
-			return activeID
-		default:
-			return ""
 		}
+		return ""
 	}
-	stdinJSON := `{"session_id":"` + activeID + `","cwd":` + mustJSONString(t, otherDir) + `}`
+	stdinJSON := `{"conversationId":"` + activeID + `","isSubagent":false,"cwd":` + mustJSONString(t, otherDir) + `}`
 	var hookOut bytes.Buffer
 	outcome, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
-		Host:             hook.HostCodex,
+		Host:             hook.HostAntigravity,
 		Stdin:            strings.NewReader(stdinJSON),
 		Stdout:           &hookOut,
-		Getenv:           hookEnv,
+		Getenv:           inheritedEnv,
 		Now:              now,
 		DisableSpawnSync: true,
 	})
 	if err != nil {
 		t.Fatalf("hook.Run: %v", err)
 	}
-	if outcome.SessionKey != "codex:"+activeID || outcome.Scope != "workspace:general" {
+	if outcome.SessionKey != "antigravity:"+activeID || outcome.Scope != "workspace:general" {
 		t.Fatalf("unexpected hook outcome: %+v", outcome)
 	}
 
@@ -159,7 +155,7 @@ func TestLeakedDaemonNativeEnvRejectedViaHookAmbientDetection(t *testing.T) {
 	}
 	foundAmbient := false
 	for _, r := range recent {
-		if r.SessionKey == "codex:"+activeID && r.AmbientNativeKey == "antigravity:"+leakedID {
+		if r.SessionKey == "antigravity:"+activeID && r.AmbientNativeKey == "antigravity:"+leakedID {
 			foundAmbient = true
 		}
 	}
@@ -167,18 +163,12 @@ func TestLeakedDaemonNativeEnvRejectedViaHookAmbientDetection(t *testing.T) {
 		t.Fatalf("expected hook to record AmbientNativeKey=antigravity:%s, got %+v", leakedID, recent)
 	}
 
-	// Spawn h8s mcp in generalDir with ONLY the leaked ANTIGRAVITY_CONVERSATION_ID=leakedID.
+	// Spawn h8s mcp in generalDir with the same leaked ANTIGRAVITY_CONVERSATION_ID=leakedID.
 	// Even though leakedID is the sole binding in generalDir, neither h8s_record nor h8s_recall
 	// may re-select leakedID via Priority 5b CWD fallback or borrow repo:acme/repo-a!
-	leakedOnlyEnv := func(k string) string {
-		if k == "ANTIGRAVITY_CONVERSATION_ID" {
-			return leakedID
-		}
-		return ""
-	}
 	srv := mcp.NewServer(paths, cfg, reader, mcp.Options{
 		Cwd:              generalDir,
-		Getenv:           leakedOnlyEnv,
+		Getenv:           inheritedEnv,
 		ParentCwdFn:      func() string { return generalDir },
 		NowFn:            func() time.Time { return now.Add(10 * time.Second) },
 		DisableSpawnSync: true,
@@ -220,6 +210,177 @@ func TestLeakedDaemonNativeEnvRejectedViaHookAmbientDetection(t *testing.T) {
 	wantDomains := []string{"work", "life"}
 	if !reflect.DeepEqual(recallRes.VisibleDomains, wantDomains) {
 		t.Fatalf("expected recall workspace scope to remain workspace:general (domains=%v), got %v", wantDomains, recallRes.VisibleDomains)
+	}
+}
+
+func TestNestedCLISpawningInsideActiveParentPreservesParentIdentityAndDomainIsolation(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg-cfg"))
+	t.Setenv("HEBI8XC_DIR", filepath.Join(base, "no-h8c"))
+	t.Setenv("H8S_SYNC_URL", "")
+
+	paths := config.Paths{
+		ConfigDir: filepath.Join(base, "config"),
+		DataDir:   filepath.Join(base, "data"),
+		CacheDir:  filepath.Join(base, "cache"),
+	}
+	workDir := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.NodeID = "node-desk-nested"
+	cfg.NodeName = "desk"
+	cfg.Sync.Transport = config.SyncTransportNone
+
+	t0 := time.Date(2026, 12, 16, 11, 0, 0, 0, time.UTC)
+	w, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Init(ctx, cfg, "", t0.UnixMilli()-3600000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ExportSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+
+	reader := spine.NewReader(paths, cfg)
+	defer reader.Close()
+
+	// Seed a life-domain note in workspace:general that MUST stay hidden from work-only repo:acme/app!
+	if _, err := record.Execute(ctx, paths, cfg, reader, record.Request{
+		Action:   outbox.KindNote,
+		Origin:   outbox.OriginCLI,
+		NodeID:   cfg.NodeID,
+		NodeName: cfg.NodeName,
+		Scope:    "workspace:general",
+		Domain:   "life",
+		Title:    "个人隐私备忘",
+		Decision: "仅限个人生活域可见的记录",
+		NowMs:    t0.UnixMilli() - 10000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Parent Codex sessionA starts in workDir with H8S_SCOPE=repo:acme/app.
+	const parentThread = "session-parent-codex"
+	var outA bytes.Buffer
+	if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+		Host:  hook.HostCodex,
+		Stdin: strings.NewReader(`{"session_id":"` + parentThread + `","cwd":` + mustJSONString(t, workDir) + `}`),
+		Stdout: &outA,
+		Getenv: func(k string) string {
+			switch k {
+			case "CODEX_THREAD_ID":
+				return parentThread
+			case "H8S_SCOPE":
+				return "repo:acme/app"
+			default:
+				return ""
+			}
+		},
+		Now:              t0,
+		DisableSpawnSync: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	nowCur := t0.Add(2 * time.Second)
+	parentSrv := mcp.NewServer(paths, cfg, reader, mcp.Options{
+		Cwd: workDir,
+		Getenv: func(k string) string {
+			if k == "CODEX_THREAD_ID" {
+				return parentThread
+			}
+			return ""
+		},
+		ParentCwdFn:      func() string { return workDir },
+		NowFn:            func() time.Time { return nowCur },
+		DisableSpawnSync: true,
+	})
+
+	txt1, isErr := callMCPToolJSONL(t, parentSrv, "h8s_record", map[string]any{
+		"action":   "handoff",
+		"work_key": "wk:parent-before-nested",
+		"summary":  "父会话在启动嵌套工具前的正常写入",
+	})
+	if isErr {
+		t.Fatalf("parent initial handoff failed: %s", txt1)
+	}
+	var res1 record.Result
+	_ = json.Unmarshal([]byte(txt1), &res1)
+	if !strings.Contains(res1.Anchor, "codex:"+parentThread) || res1.Scope != "repo:acme/app" {
+		t.Fatalf("expected parent codex:%s in repo:acme/app, got %+v", parentThread, res1)
+	}
+
+	// 2. While parentSrv is STILL running, a nested Claude sessionB hooks in workDir (both with
+	// CLAUDE_CODE_SESSION_ID+CODEX_THREAD_ID and a second nested Claude sessionC with ONLY inherited CODEX_THREAD_ID).
+	for i, envFn := range []func(string) string{
+		func(k string) string {
+			switch k {
+			case "CLAUDE_CODE_SESSION_ID":
+				return "nested-claude-b"
+			case "CODEX_THREAD_ID":
+				return parentThread
+			default:
+				return ""
+			}
+		},
+		func(k string) string {
+			if k == "CODEX_THREAD_ID" {
+				return parentThread
+			}
+			return ""
+		},
+	} {
+		sid := "nested-claude-b"
+		if i == 1 {
+			sid = "nested-claude-c"
+		}
+		var outChild bytes.Buffer
+		if _, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+			Host:             hook.HostClaude,
+			Stdin:            strings.NewReader(`{"session_id":"` + sid + `","cwd":` + mustJSONString(t, workDir) + `}`),
+			Stdout:           &outChild,
+			Getenv:           envFn,
+			Now:              t0.Add(time.Duration(5+i) * time.Second),
+			DisableSpawnSync: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 3. Parent parentSrv MUST preserve its own codex:parentThread identity and work-only repo:acme/app scope!
+	nowCur = t0.Add(10 * time.Second)
+	txt2, isErr := callMCPToolJSONL(t, parentSrv, "h8s_record", map[string]any{
+		"action":   "handoff",
+		"work_key": "wk:parent-after-nested",
+		"summary":  "父会话在嵌套子会话启动后仍保持自身身份与工程域隔离",
+	})
+	if isErr {
+		t.Fatalf("parent post-nested handoff failed: %s", txt2)
+	}
+	var res2 record.Result
+	_ = json.Unmarshal([]byte(txt2), &res2)
+	if !strings.Contains(res2.Anchor, "codex:"+parentThread) || res2.Scope != "repo:acme/app" || res2.Domain != "work" {
+		t.Fatalf("running parent MCP session was hijacked by nested child CLI: %+v", res2)
+	}
+
+	recallTxt, isErr := callMCPToolJSONL(t, parentSrv, "h8s_recall", map[string]any{
+		"query": "个人隐私备忘",
+	})
+	if isErr {
+		t.Fatalf("parent h8s_recall failed: %s", recallTxt)
+	}
+	var recallRes spine.RecallResult
+	_ = json.Unmarshal([]byte(recallTxt), &recallRes)
+	if !reflect.DeepEqual(recallRes.VisibleDomains, []string{"work"}) || len(recallRes.Notes) != 0 {
+		t.Fatalf("parent work-only MCP session leaked life domain after nested CLI hook: %+v", recallRes)
 	}
 }
 
@@ -497,7 +658,8 @@ func TestNativeEnvExpiredOver24HoursScopeConflictAndOffBlocking(t *testing.T) {
 		t.Fatalf("expected repo-b active binding codex:%s with scope repo:acme/repo-b, got %+v", repoBConv, resConflict)
 	}
 
-	// 3. Active PersonaMode == "off" native session env var must immediately hard-block to mcp:default (no scope borrow, no CWD fallthrough).
+	// 3. Active PersonaMode == "off" session MUST immediately hard-block to mcp:default
+	// BOTH via native env var AND via explicit arguments.session_key / --session-key!
 	const offSid = "off-session-9999"
 	if err := outbox.UpsertRecentSession(paths.RecentSessionsLock(), paths.RecentSessionsFile(), outbox.RecentSession{
 		NodeID: cfg.NodeID, NodeName: cfg.NodeName, SessionKey: "claude-code:" + offSid,
@@ -530,6 +692,21 @@ func TestNativeEnvExpiredOver24HoursScopeConflictAndOffBlocking(t *testing.T) {
 	_ = json.Unmarshal([]byte(txt), &resOff)
 	if !strings.Contains(resOff.Anchor, "mcp:default") || resOff.Scope != "workspace:general" {
 		t.Fatalf("expected off native session to block to mcp:default + workspace:general, got %+v", resOff)
+	}
+
+	txtExplicitOff, isErr := callMCPToolJSONL(t, srvOff, "h8s_record", map[string]any{
+		"action":      "handoff",
+		"session_key": "claude-code:" + offSid,
+		"work_key":    "wk:off-explicit-check",
+		"summary":     "验证显式传入已处于隐私关闭态的会话键同样强制降级为占位锚点",
+	})
+	if isErr {
+		t.Fatalf("explicit off handoff failed: %s", txtExplicitOff)
+	}
+	var resExplicitOff record.Result
+	_ = json.Unmarshal([]byte(txtExplicitOff), &resExplicitOff)
+	if !strings.Contains(resExplicitOff.Anchor, "mcp:default") || resExplicitOff.Scope != "workspace:general" {
+		t.Fatalf("expected explicit off session_key to hard-block to mcp:default + workspace:general, got %+v", resExplicitOff)
 	}
 }
 

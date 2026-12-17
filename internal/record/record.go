@@ -22,8 +22,8 @@ type Request struct {
 	NodeName       string `json:"-"`
 	SessionKey     string `json:"-"`
 	NowMs          int64  `json:"-"`
-	ExplicitScope  bool   `json:"-"`
-	ExplicitDomain bool   `json:"-"`
+	ScopeInferred  bool   `json:"-"`
+	DomainInferred bool   `json:"-"`
 
 	// Shared optional overrides
 	Scope      string `json:"scope,omitempty"`
@@ -283,8 +283,8 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 			DayLocal:        dayLocal,
 			Scope:           req.Scope,
 			Domain:          domain,
-			ExplicitScope:   req.ExplicitScope,
-			ExplicitDomain:  req.ExplicitDomain,
+			ScopeInferred:   req.ScopeInferred,
+			DomainInferred:  req.DomainInferred,
 			Kind:            kind,
 			StatusTag:       statusTag,
 			ActorKind:       actorKind,

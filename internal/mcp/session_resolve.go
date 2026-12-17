@@ -65,6 +65,46 @@ func (s *Server) canRecoverDefaultScope() bool {
 		s.scope == "workspace:general"
 }
 
+func sessionKeyHostPrefix(key string) string {
+	prefix, _, ok := strings.Cut(key, ":")
+	if !ok {
+		return ""
+	}
+	return prefix
+}
+
+func (s *Server) markEstablishedNative(nativeKey string, nowMs int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.establishedNative == nativeKey {
+		return
+	}
+	s.establishedNative = nativeKey
+	if s.startedAtMs > 0 && (nowMs <= 0 || s.startedAtMs < nowMs) {
+		s.establishedAtMs = s.startedAtMs
+	} else {
+		s.establishedAtMs = nowMs
+	}
+}
+
+func (s *Server) clearEstablishedNative(nativeKey string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.establishedNative == nativeKey {
+		s.establishedNative = ""
+		s.establishedAtMs = 0
+	}
+}
+
+func (s *Server) isEstablishedBefore(nativeKey string, otherBoundAt int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.establishedNative != nativeKey {
+		return false
+	}
+	return otherBoundAt <= 0 || s.establishedAtMs <= otherBoundAt
+}
+
 // resolveNativeSessionKey reads the three official native CLI session environment variables.
 // If two or more are simultaneously non-empty (e.g., nested CLI shells inheriting parent env),
 // it treats the signal as ambiguous and returns "".
@@ -108,9 +148,11 @@ func (s *Server) firstNonEmptyHostSessionID() string {
 
 // evaluateNativeSessionKey cross-checks a Priority 4 native CLI session env var against
 // local session bindings so inherited parent/daemon env vars cannot mis-attribute writes
-// or poison workspace scope recovery, while genuinely fresh unbound native sessions remain valid:
+// or poison workspace scope recovery, while genuinely fresh unbound native sessions and
+// already-running parent MCP servers remain valid:
 //   - If nativeKey's active binding has PersonaMode == "off", forceOffBlock=true blocks writes/recovery immediately.
-//   - If another active top-level session recorded AmbientNativeKey == nativeKey (at or after nativeKey's activity), reject nativeKey.
+//   - If another active top-level session recorded AmbientNativeKey == nativeKey (at or after nativeKey's activity),
+//     reject nativeKey unless this Server instance had already established nativeKey before a cross-host child started.
 //   - If nativeKey has no active 24h binding and is recorded as expired (>24h old) in local hints, reject nativeKey.
 //   - If nativeKey's non-general bound Scope conflicts with s.scope (when non-general), reject nativeKey.
 //   - If nativeKey has an active binding in a different CWD while an active newer binding matches s.cwd/parentCwd, reject nativeKey.
@@ -119,14 +161,23 @@ func (s *Server) evaluateNativeSessionKey(
 	active []localBinding,
 	expiredKeys map[string]bool,
 	parentCwd string,
+	nowMs int64,
 ) (accept bool, forceOffBlock bool, bound localBinding, hasBound bool) {
 	bound, hasBound = findBindingByKey(active, nativeKey)
 	if hasBound && bound.PersonaMode == "off" {
+		s.clearEstablishedNative(nativeKey)
 		return false, true, bound, true
 	}
+	nativeHostPrefix := sessionKeyHostPrefix(nativeKey)
 	for _, other := range active {
 		if other.SessionKey != nativeKey && other.AmbientNativeKey == nativeKey {
+			sameHost := nativeHostPrefix != "" && sessionKeyHostPrefix(other.SessionKey) == nativeHostPrefix
+			if !sameHost && s.isEstablishedBefore(nativeKey, other.BoundAt) {
+				// Keep established parent MCP server identity when a nested cross-host CLI starts later.
+				continue
+			}
 			if !hasBound || other.activityTime() >= bound.activityTime() {
+				s.clearEstablishedNative(nativeKey)
 				return false, false, localBinding{}, false
 			}
 		}
@@ -156,6 +207,9 @@ func (s *Server) evaluateNativeSessionKey(
 			}
 		}
 	}
+	if hasBound {
+		s.markEstablishedNative(nativeKey, nowMs)
+	}
 	return true, false, bound, hasBound
 }
 
@@ -175,6 +229,16 @@ func excludeNonOffBindingKey(bindings []localBinding, rejectedKey string) []loca
 	return out
 }
 
+func (s *Server) resolveExplicitServerSessionKey() string {
+	if k := strings.TrimSpace(s.opts.SessionKey); k != "" && guard.ValidateSessionKey(k) == nil {
+		return k
+	}
+	if k := strings.TrimSpace(s.getenv("H8S_SESSION_KEY")); k != "" && guard.ValidateSessionKey(k) == nil {
+		return k
+	}
+	return ""
+}
+
 func (s *Server) resolveEffectiveWorkspaceScope(nowMs int64) string {
 	if !s.canRecoverDefaultScope() {
 		return s.scope
@@ -183,12 +247,19 @@ func (s *Server) resolveEffectiveWorkspaceScope(nowMs int64) string {
 	if len(bindings) == 0 {
 		return s.scope
 	}
+	if explicitKey := s.resolveExplicitServerSessionKey(); explicitKey != "" {
+		if b, found := findBindingByKey(bindings, explicitKey); found &&
+			b.PersonaMode != "off" && b.Scope != "" && b.Scope != "workspace:general" {
+			return b.Scope
+		}
+		return s.scope
+	}
 	parentCwd := ""
 	if strings.TrimSpace(s.opts.Cwd) == "" && s.parentCwdFn != nil {
 		parentCwd = cleanDir(s.parentCwdFn())
 	}
 	if nativeKey := s.resolveNativeSessionKey(); nativeKey != "" {
-		accept, forceOffBlock, b, hasBound := s.evaluateNativeSessionKey(nativeKey, bindings, expiredKeys, parentCwd)
+		accept, forceOffBlock, b, hasBound := s.evaluateNativeSessionKey(nativeKey, bindings, expiredKeys, parentCwd, nowMs)
 		if forceOffBlock {
 			return s.scope
 		}
@@ -265,13 +336,16 @@ func (s *Server) resolveRecordSessionAndScope(argSessionKey, reqScope string, no
 
 	wantRecoverScope := strings.TrimSpace(reqScope) == "" && s.canRecoverDefaultScope()
 
-	// When session_key was explicitly supplied (Priority 1/2/3), only recover scope from
-	// that exact session's non-off binding; never borrow scope from another host_session_id.
+	// When session_key was explicitly supplied (Priority 1/2/3), enforce privacy-off hard-blocking
+	// on that session's active binding and only recover scope from its own non-off binding;
+	// never borrow scope from another host_session_id.
 	if explicitKey {
-		if wantRecoverScope {
-			active, _ := getBindings()
-			if b, found := findBindingByKey(active, sessionKey); found &&
-				b.PersonaMode != "off" && b.Scope != "" && b.Scope != "workspace:general" {
+		active, _ := getBindings()
+		if b, found := findBindingByKey(active, sessionKey); found {
+			if b.PersonaMode == "off" {
+				return "mcp:default", defaultScope, nil
+			}
+			if wantRecoverScope && b.Scope != "" && b.Scope != "workspace:general" {
 				defaultScope = b.Scope
 			}
 		}
@@ -287,7 +361,7 @@ func (s *Server) resolveRecordSessionAndScope(argSessionKey, reqScope string, no
 	// Priority 4: official native CLI session environment variables (validated against leaked/off/stale state).
 	if nativeKey := s.resolveNativeSessionKey(); nativeKey != "" {
 		active, expired := getBindings()
-		accept, forceOffBlock, b, hasBound := s.evaluateNativeSessionKey(nativeKey, active, expired, parentCwd)
+		accept, forceOffBlock, b, hasBound := s.evaluateNativeSessionKey(nativeKey, active, expired, parentCwd, nowMs)
 		if forceOffBlock {
 			return "mcp:default", defaultScope, nil
 		}
