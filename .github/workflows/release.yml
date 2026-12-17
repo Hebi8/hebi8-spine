@@ -138,7 +138,7 @@ jobs:
           printf '%s' "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$tmp/key.p8"
           xcrun notarytool submit "$tmp/h8s.zip" --key "$tmp/key.p8" \
             --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" \
-            --wait --output-format json | tee "$tmp/result.json"
+            --wait --timeout 30m --output-format json | tee "$tmp/result.json"
           test "$(plutil -extract status raw -o - "$tmp/result.json")" = Accepted
 
       - name: Verify darwin/arm64 and package signed binaries
