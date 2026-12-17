@@ -31,7 +31,7 @@ func TestCallerFollowsOnlyItsHook(t *testing.T) {
 		return func(k string) string {
 			return map[string]string{
 				"EXAMPLE_SESSION": "shared", "EXAMPLE_INSTANCE": instance,
-				"ANTIGRAVITY_CONVERSATION_ID": "stale",
+				"ANTIGRAVITY_CONVERSATION_ID": "stale", "H8S_SESSION_KEY": "antigravity:stale",
 			}[k]
 		}
 	}
@@ -127,9 +127,15 @@ func TestCallerFollowsOnlyItsHook(t *testing.T) {
 	}
 	check([]string{"work", "design"})
 	// Same logical host + instance, no native ID change in the environment.
+	bind("launch-nonce", hook.HostClaude, "intermediate", "repo:example/tools", "work")
 	bind("launch-nonce", hook.HostClaude, "beta", "repo:example/tools", "work")
 	invoke(map[string]any{"action": "handoff", "work_key": "tools", "summary": "ready"}, "claude-code:beta", "repo:example/tools", "work")
+	idle := mcp.NewServer(paths, cfg, r, mcp.Options{Cwd: dir, DisableSpawnSync: true, Getenv: env("launch-nonce"), NowFn: func() time.Time { return now }})
+	sendMCPHandshakeJSONL(t, idle)
 	bind("launch-nonce", hook.HostClaude, "gamma", "workspace:general", "work")
+	if resp := invokeMCPTool(t, idle, "h8s_recall", map[string]any{"domain": "all"}); resp.IsError || !strings.Contains(resp.Text, `"visible_domains":["work"]`) {
+		t.Fatalf("rotation widened idle connection: %s", resp.Text)
+	}
 	check([]string{"work"})
 	manual, err := r.Recall(t.Context(), spine.RecallRequest{WorkspaceScope: "repo:example/tools", Domain: "all", Query: "private"})
 	if err != nil || len(manual.Notes) != 1 {
@@ -177,5 +183,115 @@ func TestUnboundWritesNeverProjectOrApplyOnLocalSync(t *testing.T) {
 				t.Fatalf("local applied pending operations: %+v %v", res, err)
 			}
 		}
+	}
+}
+
+func TestOffRevokesPendingProjectionBeforeAndAfterPrune(t *testing.T) {
+	now := time.UnixMilli(1800000000000)
+	paths, cfg, _ := setupMCPTestWorkspace(t, now.UnixMilli())
+	cfg.Sync.Transport = config.SyncTransportLocal
+	r := spine.NewReader(paths, cfg)
+	defer r.Close()
+	const scope = "repo:example/off"
+	const launcher = "process:private"
+	bind := func(mode string) {
+		t.Helper()
+		_, err := hook.Run(t.Context(), paths, cfg, r, hook.Options{Host: hook.HostCodex, LauncherID: launcher, ScopeFlag: scope,
+			Getenv: func(k string) string {
+				if k == "H8S_MODE" {
+					return mode
+				}
+				return ""
+			},
+			Stdin: strings.NewReader(`{"session_id":"sample"}`), Now: now, DisableSpawnSync: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	bind("interactive")
+	srv := mcp.NewServer(paths, cfg, r, mcp.Options{LauncherID: launcher, NowFn: func() time.Time { return now }, DisableSpawnSync: true, Getenv: func(string) string { return "" }})
+	note := map[string]any{"action": "note", "title": "private", "decision": "hide after closing"}
+	if res := invokeMCPTool(t, srv, "h8s_record", note); res.IsError {
+		t.Fatal(res.Text)
+	}
+	assertCount := func(n int) {
+		t.Helper()
+		got, err := r.Recall(t.Context(), spine.RecallRequest{WorkspaceScope: scope, Query: "private"})
+		if err != nil || len(got.Notes) != n {
+			t.Fatalf("recall: %+v %v", got, err)
+		}
+		st, err := r.LoadOpeningState(t.Context(), now.UnixMilli(), scope)
+		if err != nil || len(st.EventNotes) != n {
+			t.Fatalf("opening: %+v %v", st, err)
+		}
+	}
+	assertCount(1)
+	now = now.Add(time.Minute)
+	bind("off")
+	assertCount(0)
+	if res := invokeMCPTool(t, srv, "h8s_recall", map[string]any{"scope": "workspace:general", "domain": "all"}); !res.IsError {
+		t.Fatal("off read succeeded")
+	}
+	note["session_key"] = "mcp:default"
+	if res := invokeMCPTool(t, srv, "h8s_record", note); !res.IsError {
+		t.Fatal("off write succeeded")
+	}
+	res, err := syncer.RunWithOptions(t.Context(), paths, cfg, syncer.RunOptions{NowMs: now.UnixMilli()})
+	if err != nil || res.Deferred != 1 || res.Remaining != 1 {
+		t.Fatal(res, err)
+	}
+	assertCount(0)
+}
+
+func TestWorkerUsesOwnBoundContext(t *testing.T) {
+	now := time.UnixMilli(1800000000000)
+	paths, cfg, _ := setupMCPTestWorkspace(t, now.UnixMilli())
+	cfg.HostSessionIDEnvs = []string{"EXAMPLE_SESSION"}
+	r := spine.NewReader(paths, cfg)
+	defer r.Close()
+	env := func(k string) string {
+		return map[string]string{"EXAMPLE_SESSION": "one", "CODEX_THREAD_ID": "agent-child"}[k]
+	}
+	for _, h := range []struct{ scope, input string }{
+		{"workspace:general", `{"session_id":"main"}`},
+		{"repo:example/child", `{"session_id":"main","agent_id":"child","hook_event_name":"SubagentStart"}`},
+	} {
+		if _, err := hook.Run(t.Context(), paths, cfg, r, hook.Options{
+			Host: hook.HostCodex, ScopeFlag: h.scope, Stdin: strings.NewReader(h.input), Getenv: func(k string) string {
+				if k == "CODEX_THREAD_ID" && h.scope == "workspace:general" {
+					return "main"
+				}
+				return env(k)
+			}, Now: now, DisableSpawnSync: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := mcp.NewServer(paths, cfg, r, mcp.Options{Getenv: env, NowFn: func() time.Time { return now }, DisableSpawnSync: true})
+	if got := invokeMCPTool(t, srv, "h8s_recall", map[string]any{"domain": "all"}); got.IsError || !strings.Contains(got.Text, `"visible_domains":["work"]`) {
+		t.Fatalf("wrong worker grant: %s", got.Text)
+	}
+	if got := invokeMCPTool(t, srv, "h8s_record", map[string]any{"action": "note", "title": "worker", "decision": "test"}); !got.IsError {
+		t.Fatalf("worker issued a decision: %s", got.Text)
+	}
+	if got := invokeMCPTool(t, srv, "h8s_record", map[string]any{"action": "handoff", "work_key": "worker", "actor": "human", "summary": "done"}); got.IsError || !strings.Contains(got.Text, "codex:agent-child@t") {
+		t.Fatalf("worker handoff: %s", got.Text)
+	}
+	ops, err := outbox.ReadAll(paths.OutboxFile())
+	if err != nil || len(ops) != 3 || !strings.Contains(string(ops[2].Payload), `"actor":"worker"`) {
+		t.Fatalf("incorrect actor: %+v %v", ops, err)
+	}
+
+	// An interactive Hook carrying the same dirty child variable cannot be
+	// used as a fallback for the child, even before a first tool call.
+	if _, err := hook.Run(t.Context(), paths, cfg, r, hook.Options{
+		Host: hook.HostCodex, ScopeFlag: "workspace:general", Stdin: strings.NewReader(`{"session_id":"main"}`),
+		Getenv: env, Now: now.Add(time.Second), DisableSpawnSync: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ambiguous := mcp.NewServer(paths, cfg, r, mcp.Options{Getenv: env, NowFn: func() time.Time { return now.Add(time.Second) }, DisableSpawnSync: true})
+	if got := invokeMCPTool(t, ambiguous, "h8s_recall", map[string]any{"domain": "all"}); !got.IsError {
+		t.Fatal("ambiguous worker adopted the main session")
 	}
 }

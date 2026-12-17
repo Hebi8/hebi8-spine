@@ -116,7 +116,9 @@ func UpsertRecentSession(lockPath, filePath string, entry RecentSession) error {
 						entry.InstanceID = entries[i].InstanceID
 					}
 				}
-				entry.ReplacedBy = entries[i].ReplacedBy
+				if entry.InstanceID == entries[i].InstanceID && entry.HostSessionID == entries[i].HostSessionID {
+					entry.ReplacedBy = entries[i].ReplacedBy
+				}
 				entries[i] = entry
 			}
 			break
@@ -127,7 +129,9 @@ func UpsertRecentSession(lockPath, filePath string, entry RecentSession) error {
 		// advances a generation. Re-entry and workers cannot promote themselves.
 		if entry.HostSessionID != "" && entry.PersonaMode != "worker" {
 			for i, old := range entries {
-				if old.NodeID == entry.NodeID && old.HostSessionID == entry.HostSessionID && old.InstanceID == entry.InstanceID && old.PersonaMode == "interactive" && old.ReplacedBy == "" {
+				if old.NodeID == entry.NodeID && old.HostSessionID == entry.HostSessionID && old.InstanceID == entry.InstanceID && old.PersonaMode == "interactive" {
+					// A connection may skip several rotations between tool calls.
+					// Keep every observed predecessor linked to the current generation.
 					entries[i].ReplacedBy = entry.SessionKey
 				}
 			}

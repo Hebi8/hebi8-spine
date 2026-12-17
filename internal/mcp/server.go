@@ -115,6 +115,7 @@ func NewServer(paths config.Paths, cfg *config.Config, reader *spine.Reader, opt
 	if opts.Cwd != "" {
 		s.cwdScope = spine.ResolveScopeWithEnv(cfg, opts.Cwd, "", "", "", getenv).Scope
 	}
+	s.captureLaunchLimit()
 	return s
 }
 

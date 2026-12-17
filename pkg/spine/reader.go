@@ -717,9 +717,12 @@ ORDER BY created_at DESC, id ASC`)
 			if len(ops)+len(receiptIDs) == 0 {
 				return nil
 			}
-			ids := make([]string, len(ops), len(ops)+len(receiptIDs))
-			for i := range ops {
-				ids[i] = ops[i].OpID
+			ids := make([]string, 0, len(ops)+len(receiptIDs))
+			for _, op := range ops {
+				ids = append(ids, op.OpID)
+				if op.Origin == outbox.OriginMCP && op.BoundCaller() {
+					ids = append(ids, outbox.DeterministicBindOpID(op.NodeID, op.SessionKey, "off"))
+				}
 			}
 			raw, err := json.Marshal(append(ids, receiptIDs...))
 			if err != nil {
@@ -787,6 +790,15 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 		loc = cfg.Location()
 	}
 
+	// An off Hook can arrive after a pending write, and can itself be
+	// reconciled before compile has finished verifying the write.
+	binds := make(map[string]bool)
+	for _, op := range ops {
+		if op.Origin == outbox.OriginHook && op.Kind == outbox.KindSessionBind {
+			binds[op.OpID] = true
+		}
+	}
+
 	for _, op := range ops {
 		if _, reconciled := st.ProcessedOps[op.OpID]; reconciled {
 			continue
@@ -795,8 +807,14 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 		pendingVerify := op.Origin == outbox.OriginMCP
 		// Unknown callers have no safe projection. A handoff is a replacement
 		// (including status=done), so also wait for its source receipt.
-		if pendingVerify && (!op.BoundCaller() || op.Caller.PersonaMode != "interactive" || op.Kind == outbox.KindHandoff) {
-			continue
+		if pendingVerify {
+			if !op.BoundCaller() || op.Caller.PersonaMode != "interactive" || op.Kind == outbox.KindHandoff {
+				continue
+			}
+			off := outbox.DeterministicBindOpID(op.NodeID, op.SessionKey, "off")
+			if binds[off] || st.ProcessedOps[off].Status == "applied" {
+				continue
+			}
 		}
 
 		mayProject := func(domain string) bool { return !pendingVerify || slices.Contains(op.Caller.VisibleDomains, domain) }

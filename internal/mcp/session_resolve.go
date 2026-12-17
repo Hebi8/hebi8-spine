@@ -72,9 +72,12 @@ func (s *Server) selectBinding(entries map[string]outbox.RecentSession, sig host
 		return entries[k], nil
 	}
 	envKey := strings.TrimSpace(s.getenv("H8S_SESSION_KEY"))
-	if envKey != "" {
+	if envKey != "" && sig.InstanceID == "" && sig.SessionID == "" {
 		if err := guard.ValidateSessionKey(envKey); err != nil {
 			return outbox.RecentSession{}, err
+		}
+		if entries[sig.NativeKey].PersonaMode == "off" {
+			return entries[sig.NativeKey], nil
 		}
 		sig.NativeKey = envKey
 	}
@@ -93,15 +96,19 @@ func (s *Server) selectBinding(entries map[string]outbox.RecentSession, sig host
 			}
 		}
 		b := entries[sig.NativeKey]
-		if b.PersonaMode != "off" && (!b.NativeConfirmed || b.InstanceID != "" || b.HostSessionID != "") {
+		if !b.NativeConfirmed || b.InstanceID != "" || b.HostSessionID != "" {
 			return outbox.RecentSession{}, nil
 		}
 		return b, nil
 	}
 	var main, worker []outbox.RecentSession
+	var inherited bool
 	for _, b := range entries {
 		if b.InstanceID != sig.InstanceID || b.HostSessionID != sig.SessionID || b.ReplacedBy != "" {
 			continue
+		}
+		if b.AmbientNativeKey != "" && b.AmbientNativeKey == sig.NativeKey {
+			inherited = true
 		}
 		switch b.PersonaMode {
 		case "off":
@@ -112,8 +119,15 @@ func (s *Server) selectBinding(entries map[string]outbox.RecentSession, sig host
 			worker = append(worker, b)
 		}
 	}
+	native := entries[sig.NativeKey]
+	sameInstance := native.InstanceID == sig.InstanceID && native.HostSessionID == sig.SessionID
+	if sameInstance && native.NativeConfirmed && native.ReplacedBy == "" && inherited && mode == "" {
+		// Two Hook contexts observed the same native ID. Do not promote an
+		// ambiguous worker to the main session just because there is one main.
+		return outbox.RecentSession{}, nil
+	}
 	candidates := main
-	if mode == "worker" || len(main) == 0 {
+	if mode == "worker" || len(main) == 0 || sameInstance && native.NativeConfirmed && native.PersonaMode == "worker" {
 		candidates = worker
 	}
 	if len(candidates) == 1 {
@@ -121,11 +135,43 @@ func (s *Server) selectBinding(entries map[string]outbox.RecentSession, sig host
 	}
 	// Some hosts multiplex native sessions under one process.
 	for _, b := range candidates {
-		if b.SessionKey == sig.NativeKey && b.NativeConfirmed {
+		if !inherited && b.SessionKey == sig.NativeKey && b.NativeConfirmed {
 			return b, nil
 		}
 	}
+	if native.PersonaMode == "off" {
+		return native, nil
+	}
+	if b := entries[envKey]; b.PersonaMode == "off" {
+		return b, nil
+	}
 	return outbox.RecentSession{}, nil
+}
+
+// Capture only the ceiling of a live, matching launcher. Native variables
+// alone never establish an identity or grant at startup. Resolving lazily on
+// each tool call also handles an MCP server started before its Hook.
+func (s *Server) captureLaunchLimit() {
+	sig := host.Identify(s.cfg, s.getenv, s.opts.LauncherID)
+	if sig.InstanceID == "" {
+		return
+	}
+	entries, err := s.localBindings()
+	if err != nil {
+		return
+	}
+	sig.NativeKey = ""
+	b, err := s.selectBinding(entries, sig, strings.ToLower(strings.TrimSpace(s.getenv("H8S_MODE"))))
+	if err != nil || b.SessionKey == "" || b.InstanceID != sig.InstanceID {
+		return
+	}
+	if b.PersonaMode == "off" {
+		s.off = true
+		return
+	}
+	if b.Scope != "" {
+		s.ceiling = s.cfg.VisibleDomains(b.Scope)
+	}
 }
 
 // resolveCaller is the only authority for both tools. A handshake has no
@@ -227,8 +273,12 @@ func (c caller) prepareRecord(s *Server, req *record.Request, argKey string) err
 			return fmt.Errorf("session_key does not match the caller")
 		}
 	}
-	if c.PersonaMode == "worker" && req.Action != outbox.KindHandoff {
-		return fmt.Errorf("worker cannot authorize this action")
+	req.Actor = "agent"
+	if c.PersonaMode == "worker" {
+		req.Actor = "worker"
+		if req.Action != outbox.KindHandoff {
+			return fmt.Errorf("worker cannot authorize this action")
+		}
 	}
 	req.Scope = strings.TrimSpace(req.Scope)
 	req.Domain = strings.TrimSpace(req.Domain)
