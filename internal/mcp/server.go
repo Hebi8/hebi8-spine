@@ -94,10 +94,10 @@ type Server struct {
 
 	mu                sync.Mutex
 	establishedNative string
-	establishedAtMs   int64
 }
 
-// NewServer constructs a local stdio MCP server.
+// NewServer constructs a local stdio MCP server and eagerly validates any active native
+// session binding so parent identity is established before later nested child CLIs start.
 func NewServer(paths config.Paths, cfg *config.Config, reader *spine.Reader, opts Options) *Server {
 	getenv := opts.Getenv
 	if getenv == nil {
@@ -143,7 +143,7 @@ func NewServer(paths config.Paths, cfg *config.Config, reader *spine.Reader, opt
 		}
 	}
 
-	return &Server{
+	srv := &Server{
 		paths:       paths,
 		cfg:         cfg,
 		reader:      reader,
@@ -156,6 +156,8 @@ func NewServer(paths config.Paths, cfg *config.Config, reader *spine.Reader, opt
 		parentCwdFn: parentCwdFn,
 		nowFn:       nowFn,
 	}
+	srv.primeNativeIdentity(startedAtMs)
+	return srv
 }
 
 // Serve loops over incoming JSON-RPC messages from in and writes responses to out until EOF or ctx cancellation.
@@ -263,6 +265,7 @@ func (s *Server) handleMessage(ctx context.Context, raw []byte) (rpcResponse, bo
 	isNotification := len(req.ID) == 0 || string(req.ID) == "null"
 	switch req.Method {
 	case "initialize":
+		s.primeNativeIdentity(s.nowFn().UnixMilli())
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -279,12 +282,14 @@ func (s *Server) handleMessage(ctx context.Context, raw []byte) (rpcResponse, bo
 		}, !isNotification
 
 	case "notifications/initialized", "initialized":
+		s.primeNativeIdentity(s.nowFn().UnixMilli())
 		return rpcResponse{}, false
 
 	case "ping":
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}, !isNotification
 
 	case "tools/list":
+		s.primeNativeIdentity(s.nowFn().UnixMilli())
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
