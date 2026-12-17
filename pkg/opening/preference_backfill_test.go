@@ -325,3 +325,25 @@ func TestBalancedLensUnderPressure(t *testing.T) {
 		}
 	}
 }
+func TestGeneralNotesYieldBeforeHandoffAtTotalCap(t *testing.T) {
+	cfg := config.DefaultConfig(config.ProfileCraft)
+	now := time.UnixMilli(1800000000000)
+	opts := opening.Options{Scope: "workspace:general", Now: now}
+	const anchor = "h8c://desk/codex:brief#id7"
+	st := &spine.State{OpenWorks: []spine.OpenWork{{WorkKey: "wk:transfer", Scope: opts.Scope, Domain: "work", NodeID: "desk", Summary: strings.Repeat("进度", 77), NextStep: strings.Repeat("下一步", 44), Status: "open", UpdatedAt: now.UnixMilli(), Anchor: anchor}}}
+	for i := range 7 {
+		st.TrunkNodes = append(st.TrunkNodes, spine.TrunkNode{ID: fmt.Sprint(i), Domain: "work", DayLocal: "2027-01-15", OccurredAt: now.UnixMilli() - int64(i), SummaryText: strings.Repeat("主干", 45), Anchors: []string{anchor}})
+	}
+	base := opening.Render(cfg, st, opts)
+	st.EventNotes = []spine.EventNote{{ID: "catchall", Scope: opts.Scope, Domain: "work", Title: "通用杂项", StatusTag: "decided", Decision: strings.Repeat("决定", 80), Premise: strings.Repeat("前提", 45), Anchors: []string{anchor}}}
+	roomy := *cfg
+	roomy.Budgets.CraftTotal = 2000
+	raw := opening.Render(&roomy, st, opts)
+	if raw.EstimatedTokens <= cfg.Budgets.CraftTotal || raw.Sections.NotesIncluded != 1 || raw.Sections.OpenWorksCompact != 0 {
+		t.Fatalf("fixture must exceed only the total cap: %d %+v", raw.EstimatedTokens, raw.Sections)
+	}
+	got := opening.Render(cfg, st, opts)
+	if got.XML != base.XML || got.Sections.NotesFolded != 1 || got.Sections.OpenWorksCompact != 0 || got.EstimatedTokens != guard.EstimateTokens(got.XML) || got.EstimatedTokens > cfg.Budgets.CraftTotal {
+		t.Fatalf("total cap folded the wrong block: %+v", got.Sections)
+	}
+}

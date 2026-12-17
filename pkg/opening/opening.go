@@ -254,7 +254,10 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	if !delta && !isWorker {
 		prefFloor = min(len(rules.lines), protectedRules+2)
 	}
-	isGeneralScope := opts.Scope == "workspace:general"
+	noteFloor := 2
+	if opts.Scope == "workspace:general" {
+		noteFloor = 0
+	}
 	// Keep the two newest active handoffs addressable. Start with complete
 	// lines and only measure the compact alternatives under actual pressure.
 	var previews []workPreview
@@ -285,11 +288,7 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		}
 		// In workspace:general, catch-all notes (already summarized in trunk) yield
 		// before marks, top behavioral preferences, and active open_works.
-		if isGeneralScope && noteBlock.dropLast() {
-			notesFolded++
-			return true
-		}
-		if len(noteBlock.lines) > 2 {
+		if len(noteBlock.lines) > noteFloor {
 			noteBlock.dropLast()
 			notesFolded++
 			return true
@@ -349,7 +348,7 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		// The total cap also includes the envelope. Give up older trunk
 		// history before sacrificing a compact handoff or the current lens.
 		atLensFloor := len(rules.lines) <= prefFloor && len(worksBlock.lines) <= len(previews) &&
-			len(noteBlock.lines) <= 2 && len(marks.lines) <= 1
+			len(noteBlock.lines) <= noteFloor && len(marks.lines) <= 1
 		if !isWorker && !delta && atLensFloor {
 			if reduceWork() || (len(threads.lines) > 0 || len(trunk.lines) > 1) && trim1() {
 				continue
