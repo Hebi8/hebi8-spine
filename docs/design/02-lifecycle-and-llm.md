@@ -176,6 +176,7 @@ INSERT INTO slot_rules (
 ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, 1)
 ON CONFLICT(slot_key) DO UPDATE SET
   previous_statement = CASE
+    WHEN excluded.domain <> slot_rules.domain THEN NULL
     WHEN excluded.statement <> slot_rules.statement THEN slot_rules.statement
     ELSE slot_rules.previous_statement
   END,
@@ -203,7 +204,7 @@ WHERE slot_key = ?
   AND ? > 0
   AND ? >= decided_at;
 ```
-- 效果保障：① `A -> B` 时 `previous_statement` 记为 `A`；② 同句重放 `B` 时 `previous_statement` 仍保 `A`；③ 同毫秒内 `retract` 置 `active = 0` 后，同时间戳旧写入重放被 `AND slot_rules.active = 1` 拦截，严格保证**等时退役优先**；④ 写入严格更晚 `decided_at > slot_rules.decided_at` 的新规 `C` 时 `active` 正常复活为 `1` 并刷新 `domain / category / scope_filter`。
+- 效果保障：① 同域 `A -> B` 时 `previous_statement` 记为 `A`；② 同句重放 `B` 时 `previous_statement` 仍保 `A`；③ 同毫秒内 `retract` 置 `active = 0` 后，同时间戳旧写入重放被 `AND slot_rules.active = 1` 拦截，严格保证**等时退役优先**；④ 写入严格更晚 `decided_at > slot_rules.decided_at` 的新规 `C` 时 `active` 正常复活为 `1` 并刷新 `domain / category / scope_filter`。
 - **防键名漂移**。`extract_episode` 与 `iterate_subject` 都接收当前全量活跃 `slot_rules`（`<= 80`）。前者接收 `marks` 键目录，后者按下文的优先级选取至多 32 条印记。后台 `extract_episode` 只允许更新已有 `redline / intentional`，禁止静默新建。
 
 ### 3. MCP 原始操作核验与六小时期限

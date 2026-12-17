@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
+	"github.com/Hebi8/hebi8-spine/internal/guard"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 )
 
@@ -80,7 +81,8 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 	db := r.db
 	if db != nil {
 		st.HasSnapshot = true
-		err = r.querySnapshotForRecall(ctx, db, st, nowMs)
+		restricted := r.cfg != nil && slices.ContainsFunc(r.cfg.Domains, func(d string) bool { return !domainMatches(d, visibleDomains) })
+		err = r.querySnapshotForRecall(ctx, db, st, nowMs, restricted)
 	}
 	if err != nil {
 		return RecallResult{}, err
@@ -226,7 +228,7 @@ func (r *Reader) resolveRecallDomains(req RecallRequest) []string {
 }
 
 // querySnapshotForRecall queries only the subset of the 10 snapshot contract tables needed for recall.
-func (r *Reader) querySnapshotForRecall(ctx context.Context, db *sql.DB, st *State, nowMs int64) error {
+func (r *Reader) querySnapshotForRecall(ctx context.Context, db *sql.DB, st *State, nowMs int64, restricted bool) error {
 	// meta rev
 	var revStr string
 	if err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT v FROM meta WHERE k = 'rev'), '0')`).Scan(&revStr); err == nil {
@@ -235,15 +237,21 @@ func (r *Reader) querySnapshotForRecall(ctx context.Context, db *sql.DB, st *Sta
 	// slot_rules
 	if rows, err := db.QueryContext(ctx, `
 SELECT slot_key, domain, category, scope_filter, statement, premise,
-       COALESCE(previous_statement, ''), authority_anchor, decided_at, active
+       COALESCE(previous_statement, ''), authority_anchor, decided_at, active,
+       COALESCE((SELECT v FROM meta WHERE k='slot_history:' || slot_rules.slot_key), '')
 FROM slot_rules ORDER BY slot_key ASC`); err == nil {
 		for rows.Next() {
 			var sr SlotRule
 			var act int
+			var proof string
 			if err := rows.Scan(&sr.SlotKey, &sr.Domain, &sr.Category, &sr.ScopeFilter, &sr.Statement,
-				&sr.Premise, &sr.PreviousStatement, &sr.AuthorityAnchor, &sr.DecidedAt, &act); err != nil {
+				&sr.Premise, &sr.PreviousStatement, &sr.AuthorityAnchor, &sr.DecidedAt, &act, &proof); err != nil {
 				rows.Close()
 				return err
+			}
+			// Hide unproven history before both matching and projection.
+			if restricted && sr.PreviousStatement != "" && proof != guard.RuleHistoryDigest(sr.Domain, sr.PreviousStatement) {
+				sr.PreviousStatement = ""
 			}
 			sr.Active = act == 1
 			st.SlotRules = append(st.SlotRules, sr)

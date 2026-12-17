@@ -344,6 +344,8 @@
    - 上传 `outbox.jsonl` 成功瞬间**绝不清空本地 `outbox.jsonl`**；
    - 仅当安装新版 `snapshot.db` 后，查询新快照 `processed_ops` 表；获取 `outbox.lock` 排他锁后，移除所有已在 `processed_ops` 出现终态（无论 `status = 'applied'` 还是 `status = 'rejected'`）的 `op_id` 行——对 `status = 'rejected'` 写一条本地告警日志记录 `reason`——其余未入终态的行写临时文件 `fsync + os.Rename` 原子替换 `outbox.jsonl`。
 
+**规则叠加**。待核写入必须同时有权访问原槽位和目标域，包括已撤回和其他会话排队中的槽位。即使获准换域，旧域的历史正文也不进入新域。
+
 **回执语义**。写入返回的 `queued` 仅表示本地队列追加成功。`sync.accepted_ops` 统计本轮 Hub 新接收的操作数，重复上传可能为零。只有本机已安装快照中的 `processed_ops` 才能确认 `applied` 或 `rejected`。CLI `record --apply` 同步后查询本次 ID，尚无终态时仍显示 `queued`。工作台通过 `GET /api/v1/state?op_id=…` 查询指定回执，展示与当前快照一致的结果。
 
 #### C. 常驻进程无锁线性一致读序（`h8s mcp` 与嵌入式 `pkg/spine` 强制遵循）
@@ -358,7 +360,7 @@
 
 1. **`h8s_recall`**（纯只读，无任何写副作用）：
    - 参数：`{ query?: string, scope?: string, domain?: string, include_retracted?: boolean, include_superseded?: boolean }`（`domain` 可传任意已配置域标识如 `"work"` / `"life"`，或 `"all"`）
-   - 行为：默认按当前 `scope` 的 `scope_visibility` 过滤可见 `domains`（`repo:*` 默认仅 `"work"`，其余默认 `"all"`）；经可见域 `slot_rules(lexicon)` 展开简称，过滤已被有效 `decided` 新卡 `supersedes_id` 取代的旧卡，返回匹配的有效规则（含 `previous_statement`）、活跃 `open_works`、匹配 `marks` 及带锚点的有效 `event_notes`（参数化多词 `LIKE / instr` 精准子串匹配）。需深查对话原话时凭返回锚点直调 `h8c show` / `h8c search`。
+   - 行为：默认按当前 `scope` 的 `scope_visibility` 过滤可见 `domains`（`repo:*` 默认仅 `"work"`，其余默认 `"all"`）；经可见域 `slot_rules(lexicon)` 展开简称，过滤已被有效 `decided` 新卡 `supersedes_id` 取代的旧卡，返回匹配的有效规则（受限检索只使用已核实同域的 `previous_statement`）、活跃 `open_works`、匹配 `marks` 及带锚点的有效 `event_notes`（参数化多词 `LIKE / instr` 精准子串匹配）。需深查对话原话时凭返回锚点直调 `h8c show` / `h8c search`。
 2. **`h8s_record`**（统一 5 动作显式写入：已删除悬空 `remark`，保留 `rule | note | handoff | retract | proposal`）：
    - 参数契约：
      - 通用必填：`action: "rule" | "note" | "handoff" | "retract" | "proposal"`（可选 `session_key` 仅校验与已解析身份一致，须符合 `<agent>:<id>` 格式）；

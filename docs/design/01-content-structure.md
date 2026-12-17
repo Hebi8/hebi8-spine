@@ -25,7 +25,7 @@
    - `event_notes` 与 `trunk_nodes` 均设行级 `redacted = 1` 形态 `CHECK`（同时覆盖 `INSERT` 与 `UPDATE`，包含锁死 `retracted_reason = ''`）、`BEFORE DELETE` 禁删触发器与 `BEFORE UPDATE` 不可变触发器；日常状态下锁死全部正文与结构列，消费遗忘事件将 `redacted` 从 `0` 置 `1` 时在同一 `UPDATE` 中把敏感文本原地覆写为 `'[redacted]'`（可选文本可置空）、清空 `authority_anchor = NULL` 与 `anchors_json = '[]'`，且 `old.redacted = 1 -> new.redacted = 0` 无条件拒绝；
    - `supersedes_id` 权威门禁：**只有有效（`retracted = 0 AND redacted = 0`）且 `status_tag == 'decided'` 的新卡**，才能在默认开场与 `h8s recall` 中遮蔽其指向的旧 `decided` 卡（`proposed_unconfirmed` / `implemented_unverified` 严禁遮蔽现行定论）。
 5. **现行槽位规则按 `decided_at > 0` 单调防倒灌、等时退役优先、同句重放幂等（对应 G2）**：
-   - `slot_rules` 以拍板消息真实时间 `decided_at` 为单调时钟，仅当 `excluded.decided_at > 0` 且满足单调条件（`excluded.decided_at > slot_rules.decided_at`，或同毫秒 `excluded.decided_at = slot_rules.decided_at AND slot_rules.active = 1`，保证同毫秒 `retract` 退役不被旧证据重放复活）时允许更新；仅当 `excluded.statement <> slot_rules.statement` 时才将旧 `statement` 移入 `previous_statement`，并刷新 `active = 1, domain, category, scope_filter`；
+   - `slot_rules` 以拍板消息真实时间 `decided_at` 为单调时钟，仅当 `excluded.decided_at > 0` 且满足单调条件（`excluded.decided_at > slot_rules.decided_at`，或同毫秒 `excluded.decided_at = slot_rules.decided_at AND slot_rules.active = 1`，保证同毫秒 `retract` 退役不被旧证据重放复活）时允许更新；仅同域且 `excluded.statement <> slot_rules.statement` 时将旧 `statement` 移入 `previous_statement`。换域时清空 `previous_statement`，并刷新 `active = 1, domain, category, scope_filter`；
    - 通过 `retract` 作用于 `slot:<slot_key>` 可将对应槽位 `active` 置 `0` 并刷新 `decided_at` 与 `authority_anchor`，打通红线/封条退役通道。
 6. **开放式 `domain` 域划分与可见集硬隔离，主干统一无主语纪实句式按域向内折叠（对应 G1 / G2）**：
    - `slot_rules`、`open_works`、`trunk_nodes`、`event_notes`、`threads`、`proposals` 六张业务表全部携带显式非空 `domain` 列（SQLite DDL 仅约束 `length(trim(domain)) > 0` 且不设盲目默认值，严禁在 DDL 硬编码固定二元枚举；合法域集合 `domains` 如初始 `["work", "life"]`、确定性路由 `domain_routes`、`default_domain` 与场域可见集 `scope_visibility` 统一由 `config.json` 与 Go 单写者校验，后续扩充私人工程、生活、兴趣等细分域时**零建表迁移成本**）；进入受限场域（如 `repo:*` 默认仅允许 `["work"]`）时，`h8s open`（含全局 `*` 规则与本地 `outbox` 叠加项）及默认 `h8s recall` 全表硬过滤可见 `domains`，彻底杜绝非本域内容串味；
@@ -127,6 +127,7 @@ Go 写入层通用格式与按协议分流强校验正则（全部采用 Go 标�
 解决 **G1 / G2 / G3**。全局基础行为守则留在各宿主 CLI 原生全局规则文件，不在 `h8s open` 重复注入。
 1. **`slot_rules` 表（活跃 `<= 80` 条，含显式 `domain` 列）**：四类 `category`：`redline`（红线）、`intentional`（刻意保留例外封条）、`lexicon`（私人简称词典，`<简称>=<展开词1>|<展开词2>`）、`preference`（跨会话稳定偏好）。
    - 携带显式非空 `domain` 列，受场域 `scope_visibility` 约束（例如 `domain = 'life'` 的全局 `*` 偏好在只允许 `work` 的 `repo:*` 代码仓自动隐身）；主权威列命名为 **`authority_anchor`**，写入/回绑期瞬时核验人类原话，不落库存储 `human_quote` 列；
+   - 同域正文变化时在原事务内将域和上一版正文的 SHA-256 摘要写到 `meta['slot_history:' + slot_key]`。换域或擦除时清除摘要，原句重放不补签。旧快照没有上一版的域，不能凭当前域推断。受限召回在搜索和返回结果前剔除未经同域核实的旧值，全域人工查询保留审阅入口。旧库内容不批量清除，表结构不变。
    - `redline + intentional` 按「单次开场生效集（可见 `domains` 下的 `scope_filter = '*'` + 目标 `scope`）」校验 `<= 250 tokens`，在 `h8s open` 享有最高优先级永不退让裁剪；
    - 支持经 `retract(target_id="slot:<slot_key>")` 置 `active = 0`（刷新 `decided_at` 与 `authority_anchor`）主动退役旧红线释放预算；后台 `extract_episode` 只允许更新已有 `redline / intentional` 槽位，禁止静默新建。
 2. **`open_works` 表（进行中交接与活跃主线）**：

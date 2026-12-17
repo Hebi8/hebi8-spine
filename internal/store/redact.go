@@ -279,6 +279,9 @@ SET active = 0,
 WHERE slot_key = ?;`, k); err != nil {
 				return rep, fmt.Errorf("redact slot_rule %q: %w", k, err)
 			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM meta WHERE k=?", "slot_history:"+k); err != nil {
+				return rep, err
+			}
 			rep.RulesRedacted++
 		}
 	}

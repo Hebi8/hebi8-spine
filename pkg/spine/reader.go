@@ -832,6 +832,9 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 			}
 			if idx, ok := ruleIdx[p.SlotKey]; ok {
 				existing := st.SlotRules[idx]
+				if !mayProject(existing.Domain) {
+					continue
+				}
 				if pendingVerify && !existing.PendingVerify && existing.Active {
 					// Never overwrite an authoritative active rule with an unverified MCP proposal;
 					// preserve original authoritative text and attach pending edit hint.
@@ -840,7 +843,9 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 					}
 				} else if p.DecidedAt > existing.DecidedAt || (p.DecidedAt == existing.DecidedAt && existing.Active) {
 					prev := existing.PreviousStatement
-					if p.Statement != existing.Statement {
+					if p.Domain != existing.Domain {
+						prev = ""
+					} else if p.Statement != existing.Statement {
 						prev = existing.Statement
 					}
 					st.SlotRules[idx] = SlotRule{
