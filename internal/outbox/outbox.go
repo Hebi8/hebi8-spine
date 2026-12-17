@@ -49,10 +49,22 @@ type Op struct {
 // Caller captures the launch context at enqueue time. Only the stdio
 // adapter supplies it. Older queues have no proof of caller identity.
 type Caller struct {
+	CallIDHash     string   `json:"call_id_hash,omitempty"`
 	Scope          string   `json:"scope,omitempty"`
 	Domain         string   `json:"domain,omitempty"`
 	PersonaMode    string   `json:"persona_mode,omitempty"`
 	VisibleDomains []string `json:"visible_domains,omitempty"`
+}
+
+// CallIDHash supports hosts that forward an opaque per-call ID as the
+// JSON-RPC request ID and archive the same ID even when output is absent.
+// Sequential counters are not cross-session correlation identifiers.
+func CallIDHash(id string) string {
+	if len(id) < 16 {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(sum[:])
 }
 
 func (op Op) BoundCaller() bool {

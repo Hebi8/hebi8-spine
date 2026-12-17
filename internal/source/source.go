@@ -34,6 +34,21 @@ type Reader interface {
 	ScanForgotten(ctx context.Context) ([]ForgottenRef, error)
 }
 
+// RecordLocator narrows the cold-path candidate set using the archive's
+// tool-output search. Hits are addresses, never evidence of a write.
+type RecordLocator interface {
+	FindRecordCandidates(ctx context.Context, nodeID, opID string) ([]RecordCandidate, error)
+}
+
+// RecordCandidate also carries the message addresses that must still be
+// present on re-read. Other source adapters may enumerate whole sessions.
+type RecordCandidate struct {
+	SessionCandidate
+	Hits []RecordHit
+}
+
+type RecordHit struct{ ID, Rev int64 }
+
 // SessionRef uniquely addresses a session inside a source.
 type SessionRef struct {
 	SourceID   string

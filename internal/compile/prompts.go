@@ -272,19 +272,22 @@ func unpackMCPTool(c source.ToolCall) source.ToolCall {
 		Server               string `json:"server_name"`
 		Arguments            json.RawMessage
 	}
-	if err := json.Unmarshal([]byte(c.Input), &wrapper); err != nil {
+	if err := json.Unmarshal(unwrapJSON([]byte(c.Input)), &wrapper); err != nil {
 		return c
 	}
-	name := strings.TrimSpace(wrapper.ToolName)
+	name := unquoteField(wrapper.ToolName)
 	if name == "" {
-		name = strings.TrimSpace(wrapper.Tool)
+		name = unquoteField(wrapper.Tool)
 	}
 	if name == "" {
 		return c
 	}
-	server := strings.TrimSpace(wrapper.ServerName)
+	server := unquoteField(wrapper.ServerName)
 	if server == "" {
-		server = strings.TrimSpace(wrapper.Server)
+		server = unquoteField(wrapper.Server)
+	}
+	if strings.ContainsAny(name+server, "/\\") {
+		return c
 	}
 	if server != "" {
 		name = server + "/" + name
@@ -293,7 +296,7 @@ func unpackMCPTool(c source.ToolCall) source.ToolCall {
 	c.Input = ""
 	if len(wrapper.Arguments) != 0 {
 		var args bytes.Buffer
-		json.Compact(&args, wrapper.Arguments)
+		json.Compact(&args, unwrapJSON(wrapper.Arguments))
 		c.Input = args.String()
 	}
 	return c

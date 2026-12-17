@@ -789,14 +789,15 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 		pendingVerify := op.Origin == outbox.OriginMCP
 		// Unknown callers have no safe projection. A handoff is a replacement
 		// (including status=done), so also wait for its source receipt.
-		if pendingVerify && (!op.BoundCaller() || op.Kind == outbox.KindHandoff) {
+		if pendingVerify && (!op.BoundCaller() || op.Caller.PersonaMode != "interactive" || op.Kind == outbox.KindHandoff) {
 			continue
 		}
 
+		mayProject := func(domain string) bool { return !pendingVerify || slices.Contains(op.Caller.VisibleDomains, domain) }
 		switch op.Kind {
 		case outbox.KindRule:
 			var p outbox.RulePayload
-			if err := json.Unmarshal(op.Payload, &p); err != nil || p.SlotKey == "" {
+			if err := json.Unmarshal(op.Payload, &p); err != nil || p.SlotKey == "" || !mayProject(p.Domain) {
 				continue
 			}
 			if p.ScopeFilter == "" {
@@ -850,7 +851,7 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 
 		case outbox.KindNote:
 			var p outbox.NotePayload
-			if err := json.Unmarshal(op.Payload, &p); err != nil || p.Title == "" {
+			if err := json.Unmarshal(op.Payload, &p); err != nil || p.Title == "" || !mayProject(p.Domain) {
 				continue
 			}
 			occ := p.OccurredAt
@@ -940,7 +941,7 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 			}
 			if strings.HasPrefix(p.TargetID, "slot:") {
 				key := strings.TrimPrefix(p.TargetID, "slot:")
-				if idx, ok := ruleIdx[key]; ok && dec >= st.SlotRules[idx].DecidedAt {
+				if idx, ok := ruleIdx[key]; ok && dec >= st.SlotRules[idx].DecidedAt && mayProject(st.SlotRules[idx].Domain) {
 					if pendingVerify {
 						// Unverified MCP retract MUST NOT deactivate or hide an authoritative rule.
 						st.SlotRules[idx].PendingRetract = true
@@ -950,7 +951,7 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 						st.SlotRules[idx].AuthorityAnchor = p.AuthorityAnchor
 					}
 				}
-			} else if idx, ok := noteIdx[p.TargetID]; ok && !st.EventNotes[idx].Redacted {
+			} else if idx, ok := noteIdx[p.TargetID]; ok && !st.EventNotes[idx].Redacted && mayProject(st.EventNotes[idx].Domain) {
 				if pendingVerify {
 					// Unverified MCP retract MUST NOT hide an authoritative event_note.
 					st.EventNotes[idx].PendingRetract = true
@@ -966,7 +967,7 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 			if err := json.Unmarshal(op.Payload, &p); err != nil || p.TargetID == "" {
 				continue
 			}
-			if idx, ok := propIdx[p.TargetID]; ok && st.Proposals[idx].Status == "pending" && st.Proposals[idx].CreatedAt == p.ExpectedCreatedAt {
+			if idx, ok := propIdx[p.TargetID]; ok && mayProject(st.Proposals[idx].Domain) && st.Proposals[idx].Status == "pending" && st.Proposals[idx].CreatedAt == p.ExpectedCreatedAt {
 				if pendingVerify {
 					st.Proposals[idx].PendingVerify = true
 					st.Proposals[idx].ResolutionNote = p.Reason

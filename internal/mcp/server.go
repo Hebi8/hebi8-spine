@@ -265,7 +265,7 @@ func (s *Server) handleMessage(ctx context.Context, raw []byte) (rpcResponse, bo
 				Error:   &rpcError{Code: -32602, Message: "invalid tools/call params: " + err.Error()},
 			}, !isNotification
 		}
-		res, isErr := s.callTool(ctx, params.Name, params.Arguments)
+		res, isErr := s.callTool(ctx, params.Name, params.Arguments, req.ID)
 		textBytes, _ := json.Marshal(res)
 		return rpcResponse{
 			JSONRPC: "2.0",
@@ -290,7 +290,7 @@ func (s *Server) handleMessage(ctx context.Context, raw []byte) (rpcResponse, bo
 	}
 }
 
-func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage) (any, bool) {
+func (s *Server) callTool(ctx context.Context, name string, args, reqID json.RawMessage) (any, bool) {
 	switch name {
 	case "h8s_recall":
 		var p struct {
@@ -342,6 +342,10 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		req := callArgs.Request
 		c, err := s.resolveCaller(nowMs)
 		if err == nil {
+			var id string
+			if json.Unmarshal(reqID, &id) == nil && c.key != "mcp:default" {
+				c.CallIDHash = outbox.CallIDHash(id)
+			}
 			err = c.prepareRecord(s, &req, callArgs.SessionKey)
 		}
 		if err != nil {

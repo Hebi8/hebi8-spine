@@ -584,7 +584,7 @@ type OpenWorkInput struct {
 	Status    string
 }
 
-// UpsertOpenWork validates and upserts an open_works handoff entry (allows pending MCP @t anchors).
+// UpsertOpenWork accepts only final provenance. MCP handoffs are verified by Stage 0.
 func UpsertOpenWork(ctx context.Context, tx *sql.Tx, cfg *config.Config, in OpenWorkInput) error {
 	in.WorkKey = strings.TrimSpace(in.WorkKey)
 	if in.WorkKey == "" {
@@ -608,8 +608,7 @@ func UpsertOpenWork(ctx context.Context, tx *sql.Tx, cfg *config.Config, in Open
 	if err := guard.ValidateNoSecrets("open_works.next_step", in.NextStep); err != nil {
 		return err
 	}
-	// open_works.anchor explicitly allows pending MCP @t<unix_ms> anchors (doc 01 §II).
-	if err := guard.ValidateAnchor(in.Anchor, true); err != nil {
+	if err := guard.ValidateAnchor(in.Anchor, false); err != nil {
 		return fmt.Errorf("open_works.anchor: %w", err)
 	}
 	if in.UpdatedAt <= 0 {
@@ -1414,7 +1413,8 @@ ON CONFLICT(node_id, session_key) DO UPDATE SET
   parent_ref      = excluded.parent_ref,
   persona_mode    = excluded.persona_mode,
   bound_at        = excluded.bound_at
-WHERE excluded.bound_at >= session_bindings.bound_at;`,
+WHERE excluded.bound_at > session_bindings.bound_at OR
+      (excluded.bound_at = session_bindings.bound_at AND session_bindings.persona_mode <> 'off');`,
 		in.NodeID, in.NodeName, in.SessionKey, in.Host, in.HostSessionID,
 		in.Scope, in.Domain, in.ParentRef, in.PersonaMode, in.BoundAt,
 	)

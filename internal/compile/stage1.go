@@ -1762,7 +1762,11 @@ LIMIT 1;`, sourceID, nodeID, sessionKey).Scan(
 	return st, true, nil
 }
 
-func loadSessionBinding(ctx context.Context, db *sql.DB, nodeID, sessionKey string) (sessionBindingRow, bool, error) {
+type rowQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func loadSessionBinding(ctx context.Context, db rowQuerier, nodeID, sessionKey string) (sessionBindingRow, bool, error) {
 	var b sessionBindingRow
 	err := db.QueryRowContext(ctx, `
 SELECT node_id, node_name, scope, domain, persona_mode

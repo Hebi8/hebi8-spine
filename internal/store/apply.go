@@ -314,7 +314,7 @@ WHERE node_id = ? AND session_key = ?;`, p.NodeID, p.SessionKey).Scan(
 
 	if prevExists {
 		// Stale out-of-order session_bind did not update stored binding; never trigger late correction or redaction.
-		if p.BoundAt < prevBoundAt {
+		if p.BoundAt < prevBoundAt || p.BoundAt == prevBoundAt && prevMode == "off" {
 			return false, nil
 		}
 		// Authoritative attribution (scope, domain, persona_mode) did not change.
@@ -363,7 +363,7 @@ WHERE node_id = ? AND session_key = ?;`, p.NodeID, p.SessionKey)
 			}
 		}
 		// Also redact even if notes/rules exist for this session without episodes yet.
-		if !needRedact && hasSessionNotesOrOpenWorks(ctx, tx, prefixes) {
+		if !needRedact && hasSessionContent(ctx, tx, prefixes) {
 			needRedact = true
 		}
 		if !needRedact {
@@ -445,7 +445,7 @@ func SessionAnchorPrefixes(nodeID, nodeName, sessionKey string, extraNodeNames .
 	return out
 }
 
-func hasSessionNotesOrOpenWorks(ctx context.Context, tx *sql.Tx, prefixes []string) bool {
+func hasSessionContent(ctx context.Context, tx *sql.Tx, prefixes []string) bool {
 	if len(prefixes) == 0 {
 		return false
 	}
@@ -469,7 +469,9 @@ func hasSessionNotesOrOpenWorks(ctx context.Context, tx *sql.Tx, prefixes []stri
 			}
 		}
 	}
-	owRows, err := tx.QueryContext(ctx, `SELECT anchor FROM open_works`)
+	owRows, err := tx.QueryContext(ctx, `SELECT anchor FROM open_works
+UNION ALL SELECT authority_anchor FROM slot_rules
+UNION ALL SELECT resolution_anchor FROM proposals WHERE resolution_anchor IS NOT NULL`)
 	if err == nil {
 		defer owRows.Close()
 		for owRows.Next() {

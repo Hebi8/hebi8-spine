@@ -13,7 +13,7 @@
 1. **无锚点不落盘，定论必绑人类权威确认（对应 G2 / G3）**：
    - 写入 `spine.db` 任意业务表（`slot_rules`、`open_works`、`trunk_nodes`、`event_notes`、`marks`、`threads`、`proposals`）的记录必须携带至少 1 个合法结构化出处锚点（`Anchor`）；运营与账本表（`meta`、`session_bindings`、`episodes`、`processed_ops`、`tombstones`）豁免业务锚点；
    - 每张 `status_tag == 'decided'` 的 `event_notes` 及每条写入 `slot_rules` 的规则，必须单独绑定指向真实 `author_kind == 'human'` 消息（或终端直敲的 `cli://` 操作、Hub 6 小时内回绑真人的 MCP 操作、已批准的 `proposal`、或 `legacy://` 存量迁移）的 `authority_anchor`；
-   - `slot_rules` 的原话核验在写入/回绑期瞬时执行、不落库存储 `human_quote` 列；真人确认消息净长 `< 12` 字时 `event_notes.human_quote` 强制置空且 `anchors_json` 同时绑定「紧邻的前一条助手方案锚点 + 该真人确认锚点」；非空 `human_quote` 经 NFKC + 去全部空白归一化后若仍非 `clean_human_text` 子串，仅清空 `human_quote` 并记编译告警，保留 `decided` 不回滚、不降级。
+   - `slot_rules` 的原话核验在写入/回绑期瞬时执行、不落库存储 `human_quote` 列；真人确认消息净长 `< 12` 字时 `event_notes.human_quote` 强制置空且 `anchors_json` 同时绑定「紧邻的前一条助手方案锚点 + 该真人确认锚点」；后台提取的非空 `human_quote` 经 NFKC + 去全部空白归一化后若仍非 `clean_human_text` 子串，仅清空 `human_quote` 并记编译告警，保留 `decided` 不回滚、不降级。
 2. **分层反腐化拦截，词边界凭据守卫（对应 G2）**：
    - 反腐化正则严格分层：语义化版本号、IP/端口与两级以上路径**仅拦截 `core_files`**（`self.md` / `counterpart.md`）；`slot_rules` 仅拦截凭据、混合十六进制提交 SHA 与瞬时工单状态词，合法放行 `intentional` 路径封条与 `lexicon` 词典语法；
    - 带 `\b` 词边界的凭据密钥拦截正则（Secret Guard）应用于**全库所有可写文本列**：显式 `h8s record` / `h8s_record` / `h8s core edit` 命中直接拒收，后台会话提取命中则原地替换为 `[REDACTED_SECRET]` 打码落库并记脱敏告警，不回滚隔离整条会话。
@@ -45,7 +45,7 @@
 | 锚点类型 | 语法格式 | 示例 | 用途与直达方式 |
 |---|---|---|---|
 | **原片消息锚点（首选）** | `h8c://<node>/<session_key>#id<msg_id>`（可选带源修订号 `@r<rev>`） | `h8c://desk/claude-code:9cfd2ab1#id14`<br/>`h8c://desk/codex:3503b3@r53#id14` | 精确指向某次会话的 1-based `Message.ID`；直达：`h8c show <node>/<session_key> --around <msg_id> [--rev <rev>]` |
-| **MCP 实时会话锚点（待回绑）** | `h8c://<node>/<session_key>@t<unix_ms>` | `h8c://laptop-pro/antigravity:551e70@t1796382000000` | 会话进行中调用 MCP `h8s_record` 时生成（当轮 `#id<msg_id>` 尚未入 `h8c`）；本地开场叠标 `[待核]`，自 Hub 入箱时刻起 6 小时内回绑人类 `#id<msg_id>` |
+| **MCP 实时会话锚点（待回绑）** | `h8c://<node>/<session_key>@t<unix_ms>` | `h8c://laptop-pro/antigravity:551e70@t1796382000000` | 会话进行中调用 MCP `h8s_record` 时生成（当轮 `#id<msg_id>` 尚未入 `h8c`）；自首次入箱起 6 小时内核对原始工具调用。交接使用调用消息锚点，其他操作使用合规的真人消息锚点 |
 | **CLI 人工操作锚点** | `cli://<node>@t<unix_ms>` | `cli://laptop-pro@t1796382000000` | 真人在终端直接执行 `h8s record` / `h8s core edit` 时生成，天然具备人类权威 |
 | **通用会话流锚点** | `jsonl://<locator>#L<line>` | `jsonl://local/2026-12-04-a1.jsonl#L42` | 兼容非 `h8c` 的自定义 JSONL 会话源（1-based 行号） |
 | **代码提交锚点** | `git://<repo_slug>@<commit_sha7..40>` | `git://acme/sync-bus@59398ea` | 佐证工程改动落地提交（**不可**单独充当 `decided` 的 `authority_anchor`） |
@@ -55,7 +55,7 @@
 Go 写入层通用格式与按协议分流强校验正则（全部采用 Go 标准库 RE2 语法，不匹配即拒收）：
 - 通用包络：`^[a-z][a-z0-9+.-]*://[^\s\[\],]+$`
 - `h8c://` 原片消息锚点：`^h8c://[^/\s]+/[^:\s]+:[^@#\s]+(@r[1-9][0-9]*)?#id[1-9][0-9]*$`（严格拒绝 `#id0` 与旧式 `@g<gen>`）
-- `h8c://` MCP 实时待回绑锚点（仅允许出现在 `outbox.jsonl` 及非权威即时交接 `open_works.anchor` 中；所有 MCP `rule | note | retract | proposal` 写入主库前必须在 Hub 回绑改写为 `#id<msg_id>`）：`^h8c://[^/\s]+/[^:\s]+:[^@#\s]+@t[1-9][0-9]*$`
+- `h8c://` MCP 实时待回绑锚点（仅用于排队与回执。包括交接在内的新操作都须在写入主库前回绑为 `#id<msg_id>`，历史交接不批量改写）：`^h8c://[^/\s]+/[^:\s]+:[^@#\s]+@t[1-9][0-9]*$`
 - `cli://` 终端人工锚点：`^cli://[^/@\s]+@t[1-9][0-9]*$`
 - `git://`：`^git://[^@\s]+@[0-9a-f]{7,40}$`
 - `note://`：`^note://n_[0-9]{8}_[a-z0-9]+$`
@@ -195,6 +195,7 @@ Go 写入层通用格式与按协议分流强校验正则（全部采用 Go 标�
 
 ~/.cache/hebi8-spine/                  # $H8S_CACHE_DIR（所有运行会话的本地毫秒级只读数据源，严格仅 snapshot.db + outbox.jsonl 两层）
   snapshot.db                          # 0600: 经 os.CreateTemp + 校验 + os.Rename 原子替换的只读快照（mode=ro&immutable=1）
+  recent_sessions.json                 # 本机 Hook 关联，最多 64 项，不进入快照和远端收件箱
   sync.lock                            # flock(LOCK_EX|LOCK_NB) 防止多终端并发 sync 竞态
   sync.state.json                      # {"schema_version":1,"epoch":"...","rev":24,"sha256":"...","last_synced_at":1796382300000,"last_attempted_at":1796382300000}
 ```

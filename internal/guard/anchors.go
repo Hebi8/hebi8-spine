@@ -94,9 +94,7 @@ func IsPendingMCPAnchor(anchor string) bool {
 	return reH8CPendingMCP.MatchString(anchor)
 }
 
-// ValidateAnchor validates an anchor URI with control over whether pending MCP @t anchors are permitted.
-// Pending MCP @t anchors are ONLY permitted in outbox.jsonl and open_works.anchor, never in
-// spine.db slot_rules, event_notes, or trunk_nodes.
+// ValidateAnchor allows pending MCP @t anchors only while an operation is queued.
 func ValidateAnchor(anchor string, allowPendingMCP bool) error {
 	kind, err := ClassifyAnchor(anchor)
 	if err != nil {

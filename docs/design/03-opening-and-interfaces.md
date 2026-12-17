@@ -345,7 +345,7 @@
 因为后台 `h8s sync` 的操作顺序是「① `os.Rename` 换入含新 `op` 的 `snapshot.db` → ② 原子清理 `outbox.jsonl` 中对应的 `op`」，常驻进程每次读请求必须按**严格反序**执行三步读取，无需与后台 `sync` 争锁即可彻底消除切换瞬间的短暂失忆：
 1. **先读 `outbox.jsonl`** 拷入内存；
 2. **`os.Stat(snapshot.db)` 核对设备号、inode、修改时间与大小**。发现变化时，先在写锁内重新核对文件，再用 `mode=ro&immutable=1` 重开最新快照。单次 `Recall` 的词表和正文查询在同一读锁内使用同一个句柄。
-3. **查询 `snapshot.db` 并按 `processed_ops` 去重合并**：凡已被步骤 2/3 新快照 `processed_ops` 收录的 `op_id` 自动去重忽略，未收录者叠加在视图顶部（任何交错瞬间都只会“两者皆见并去重”或“恰见其一”，绝不漏见）。
+3. **查询 `snapshot.db` 并按 `processed_ops` 去重合并**：凡已被步骤 2/3 新快照 `processed_ops` 收录的 `op_id` 自动去重忽略，未收录且可见的项按待核策略叠加在视图顶部（任何交错瞬间都只会“两者皆见并去重”或“恰见其一”，绝不漏见）。
 
 ### 3. 极简本地 MCP 服务（`h8s mcp`，共 2 个工具，Schema `< 450 tokens`）
 
@@ -369,7 +369,7 @@ Hook 的 stdin 标识原生会话。启动、初始化握手和工具列表都�
 - 有启动器时，配置 `host_session_id_envs` 指向稳定的逻辑会话 ID，`host_instance_id_envs` 指向同一实例的独立随机标识。各列表按顺序取首个非空值。把同一对值同时交给 Hook 和 stdio，嵌套或独立并行启动时换新实例标识，并清理继承的原生变量。实例标识仅以摘要进入本机瞬态缓存。仅同一逻辑会话、同一实例的新主 Hook 可推进代次，重复 Hook 和 worker 不推进。跨进程保持长连接的启动器须提供共享实例标识。
 - 没有配置实例标识时，Linux 和 macOS 命令行适配器使用父进程 PID 与内核启动标识，跳过一层命令 shell。若宿主用不同进程启动 Hook 与 MCP、复用同一进程承载无标识的并发会话或隔离了环境，应使用上面的显式通道。无进程信号的适配器可用经 Hook stdin 同时核对的原生键。冲突的继承变量、最近时间、同目录或同项目都不足以认领。缓存失效时已绑定连接停止借用该上下文。
 - 手工启动可显式给 `h8s mcp --session-key <agent>:<id> --scope S [--domain D]`。只有启动配置允许在 Hook 之前限定读取。没有安全上限时返回未绑定。连接的可见域只能收窄，查询 `scope` 与 `domain` 继续取交集，`all` 仅代表已获准域，空交集报错。受限调用者不读取无域标签的印记。终端人工 `h8s recall --domain all` 仍独立。明确 `off` 时读写都拒绝。
-- 记录回执的 `status=queued` 表示本机已入队。所有 MCP 操作 `pending_verify=true`。无法证明来源时返回 `pending_source=true` 和 `mcp:default` 临时锚点，省略的域保持空值。仅显式合法目标不随回绑改变。已经绑定的调用者把 `caller` 及可见域上限写入操作信封，工具参数不能提供这些字段。
+- 记录回执的 `status=queued` 表示本机已入队。所有 MCP 操作 `pending_verify=true`。无法证明来源时返回 `pending_source=true` 和 `mcp:default` 临时锚点，省略的域保持空值。仅显式合法目标不随回绑改变。已经绑定的调用者把 `caller` 及可见域上限写入操作信封，工具参数不能提供这些字段。详见[原始操作核验与六小时期限](02-lifecycle-and-llm.md)。
 
 ### 4. 各宿主客户端零侵入挂点与 Go 只读嵌入式包
 

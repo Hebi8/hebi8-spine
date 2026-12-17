@@ -52,8 +52,9 @@ func NewH8CReader(sockPath string) *H8CReader {
 	return &H8CReader{
 		sockPath: p,
 		client: &http.Client{
-			Transport: tr,
-			Timeout:   30 * time.Second,
+			Transport:     tr,
+			Timeout:       30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
 }
@@ -157,6 +158,9 @@ func (r *H8CReader) ScanCandidates(ctx context.Context, sinceUnixMs int64) ([]Se
 		if listing.Next == "" {
 			break
 		}
+		if page+1 == h8cMaxPages {
+			return nil, ErrSessionIncomplete
+		}
 		if seenCursors[listing.Next] {
 			return nil, fmt.Errorf("h8c /v1/sessions pagination cursor repeated: %q", listing.Next)
 		}
@@ -221,6 +225,9 @@ func (r *H8CReader) LoadMessages(ctx context.Context, ref SessionRef, afterMsgID
 				return MessageBatch{}, fmt.Errorf("decode h8c /v1/sessions/messages: %w", err)
 			}
 
+			if (rd.Session.NodeID != "" && ref.NodeID != "" && rd.Session.NodeID != ref.NodeID) || (rd.Session.Key != "" && rd.Session.Key != ref.SessionKey) {
+				return MessageBatch{Incomplete: true}, ErrSessionIncomplete
+			}
 			if page == 0 {
 				firstRev = rd.Rev
 				if rd.Session.Key != "" || rd.Session.NodeID != "" || rd.Session.Node != "" {
@@ -275,6 +282,9 @@ func (r *H8CReader) LoadMessages(ctx context.Context, ref SessionRef, afterMsgID
 			// CRITICAL: follow next until next == 0 even when len(rd.Messages) < limit (byte budget cutoff).
 			if rd.Next == 0 {
 				break
+			}
+			if page+1 == h8cMaxPages {
+				return MessageBatch{Incomplete: true}, ErrSessionIncomplete
 			}
 			if rd.Next <= cursor {
 				return MessageBatch{
@@ -346,6 +356,9 @@ func (r *H8CReader) ScanForgotten(ctx context.Context) ([]ForgottenRef, error) {
 		if pg.Next == "" {
 			break
 		}
+		if page+1 == h8cMaxPages {
+			return nil, ErrSessionIncomplete
+		}
 		if seenCursors[pg.Next] {
 			return nil, fmt.Errorf("h8c /v1/sessions/purged pagination cursor repeated: %q", pg.Next)
 		}
@@ -366,9 +379,12 @@ func (r *H8CReader) get(ctx context.Context, pathAndQuery string) ([]byte, int, 
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, h8cMaxResponseBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, h8cMaxResponseBytes+1))
 	if err != nil {
 		return nil, resp.StatusCode, err
+	}
+	if len(body) > h8cMaxResponseBytes {
+		return nil, resp.StatusCode, ErrSessionIncomplete
 	}
 	return body, resp.StatusCode, nil
 }
@@ -420,4 +436,63 @@ func parseRFC3339Ms(raw string) int64 {
 		return n
 	}
 	return 0
+}
+
+// FindRecordCandidates uses a single bounded, node-specific literal search.
+// A partial or capped result cannot establish uniqueness. Only LoadMessages
+// can verify a receipt, so discard snippets and repeated hits here.
+func (r *H8CReader) FindRecordCandidates(ctx context.Context, nodeID, opID string) ([]RecordCandidate, error) {
+	q := url.Values{"q": {opID}, "node": {nodeID}, "limit": {"100"}}
+	body, status, err := r.get(ctx, "/v1/sessions/search?"+q.Encode())
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, ErrSessionUnavailable
+	}
+	var page struct {
+		More, Partial, Incomplete, Truncated bool
+		Nodes                                []struct {
+			Partial, Incomplete, Truncated, Failed bool
+			Error                                  string
+			Searched                               string
+			NodeID                                 string `json:"node_id"`
+		}
+		Hits []struct {
+			RecordHit
+			Ref, Node, Key string
+			NodeID         string `json:"node_id"`
+		}
+	}
+	if err := json.Unmarshal(body, &page); err != nil {
+		return nil, err
+	}
+	if page.More || page.Partial || page.Incomplete || page.Truncated || len(page.Hits) >= 100 {
+		return nil, ErrSessionIncomplete
+	}
+	for _, n := range page.Nodes {
+		if n.Partial || n.Incomplete || n.Truncated || n.Failed || n.Error != "" || n.Searched == "none" || n.NodeID != "" && n.NodeID != nodeID {
+			return nil, ErrSessionIncomplete
+		}
+	}
+	seen := make(map[string]int)
+	var candidates []RecordCandidate
+	for _, hit := range page.Hits {
+		name, key, ok := strings.Cut(hit.Ref, "/")
+		if !ok {
+			name, key = hit.Node, hit.Key
+		}
+		if hit.ID <= 0 || name == "" || key == "" || hit.Key != "" && hit.Key != key || hit.NodeID != "" && hit.NodeID != nodeID {
+			return nil, ErrSessionIncomplete
+		}
+		index, found := seen[key]
+		if !found {
+			index = len(candidates)
+			seen[key] = index
+			ref := SessionRef{SourceID: r.SourceID(), NodeID: nodeID, NodeName: name, SessionKey: key}
+			candidates = append(candidates, RecordCandidate{SessionCandidate: SessionCandidate{Ref: ref}})
+		}
+		candidates[index].Hits = append(candidates[index].Hits, hit.RecordHit)
+	}
+	return candidates, nil
 }

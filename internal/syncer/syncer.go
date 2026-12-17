@@ -223,6 +223,15 @@ func runLocalSync(ctx context.Context, paths config.Paths, cfg *config.Config, n
 		}
 	}
 
+	// Local is also an inbox transport. A later compile must measure the
+	// verification deadline from this first receipt, not from its own start.
+	for _, op := range ops {
+		if op.Origin == outbox.OriginMCP {
+			if _, err := outbox.WriteInboxOp(paths.InboxDir(), op, nowMs); err != nil {
+				return Result{}, err
+			}
+		}
+	}
 	sum, err := w.ApplyOutboxOps(ctx, cfg, ops, nowMs)
 	if err != nil {
 		return Result{}, err

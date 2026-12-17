@@ -45,7 +45,7 @@
 ### G3 · 结论只是缓存，原文永远是唯一证据
 - **目标**：任何摘要都会丢失当时的边界条件；`spine` 绝不复制存储原始对话全文（防双库膨胀），也绝不允许出现无法回溯出处的悬空结论，或把被推翻的旧卡与无人类确认的代理改动当成现行铁律。
 - **导出的结构**：
-  1. **对齐上游 `h8c` 的强制出处锚点（`Anchor`）与单卡确认硬锁**：原片消息锚点定死为 **`h8c://<node>/<session_key>[@r<rev>]#id<msg_id>`**（无 `@g<gen>`，无双前缀 `<agent>:`）；CLI 人工操作生成 `cli://<node>@t<unix_ms>`；MCP 实时写入生成 `h8c://<node>/<session_key>@t<unix_ms>` 并于 Hub 收到原片后 6 小时内自动回绑紧邻人类消息 `#id<msg_id>`（无人类在场则拒绝入 `processed_ops(status='rejected')`）；存量归档采用离线可定位行号 `legacy://...#L<line>`。极短人类拍板（`< 12` 字）自动置空 `human_quote` 并强制双锚点绑定（前一条助手方案 + 真人确认）；纯 worker `git commit` 只能标 `implemented_unverified`。
+  1. **对齐上游 `h8c` 的强制出处锚点（`Anchor`）与单卡确认硬锁**：原片消息锚点定死为 **`h8c://<node>/<session_key>[@r<rev>]#id<msg_id>`**（无 `@g<gen>`，无双前缀 `<agent>:`）；CLI 人工操作生成 `cli://<node>@t<unix_ms>`；MCP 实时写入生成 `h8c://<node>/<session_key>@t<unix_ms>`。从 Hub 首次收件起 6 小时内，根据节点与操作回执确认实际调用，交接绑定该调用，其余操作核验调用之前的真人授权并回绑 `#id<msg_id>`；存量归档采用离线可定位行号 `legacy://...#L<line>`。极短人类拍板（`< 12` 字）自动置空 `human_quote` 并强制双锚点绑定（前一条助手方案 + 真人确认）；纯 worker `git commit` 只能标 `implemented_unverified`。
   2. **五要素同卡封存与取代链权威门禁**：每张 `event_notes` 同时封存客观决定、技术理据、经归一化子串核验的本人原话切片、成立前提（`premise`）与痛觉摘要；**仅有效（`retracted=0 & redacted=0`）且 `status_tag == 'decided'` 的新卡**才能经 `supersedes_id` 遮蔽旧 `decided` 卡。
   3. **零 FTS5 纯只读高召回寻址与原地脱敏**：彻底砍掉 FTS5 虚表与同义词自膨胀回路；`h8s recall` 纯只读执行 `lexicon` 展开 + 参数化多词 `LIKE / instr` 大小写不敏感子串过滤（数千条短便签全扫 `~1ms`，100% 命中 1/2/多字中文与特殊符号），深搜原话直转 `h8c show / search`。`h8c` 显式遗忘（仅识别 `purged=1` / `pending_forget=1`，绝不误判 30 天常规 `deleted/gone`）触发原地擦除文本并沿 `covered_ids_json` / `note://` 级联清理，原生 `VACUUM INTO` 即可零残留导出快照。
 
