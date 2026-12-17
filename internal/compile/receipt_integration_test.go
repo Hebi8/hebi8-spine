@@ -104,7 +104,12 @@ func TestColdReceiptSearchAndRouting(t *testing.T) {
 		{ID: 1, Seq: 0, Time: exampleTime - 5000, Role: "user", Text: exampleQuote},
 		{ID: 2, Seq: 1, Time: exampleTime - 1000, Role: "assistant", Calls: echoes, Text: jsonText(t, calls)},
 	}
-	var phase atomic.Int32
+	var phase, searches, reads atomic.Int32
+	// Persistent truncation on ordinary peer tool output is unrelated
+	// even on the same assistant message or a different search candidate.
+	real[1].Calls = append(real[1].Calls, source.ToolCall{Tool: "bash", Truncated: true})
+	real = append(real, source.RawMessage{ID: 4, Seq: 7, Role: "assistant", Truncated: true, CallsDropped: 2})
+	decoy[1].Calls = append(decoy[1].Calls, source.ToolCall{Tool: "read_file", Truncated: true})
 	sock := filepath.Join(t.TempDir(), "h.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
@@ -122,7 +127,15 @@ func TestColdReceiptSearchAndRouting(t *testing.T) {
 			if q.Get("node") != exampleNode || !receipts[q.Get("q")] {
 				t.Error("expected search by node and random op ID")
 			}
-			fmt.Fprintf(w, `{"nodes":[{"searched":"live","partial":%t}],"hits":[{"ref":"desk/codex:actual","id":2,"rev":7},{"ref":"desk/codex:other","id":2,"rev":7}]}`, phase.Load() == 0)
+			since := int64(1700000000000)
+			if phase.Load() == 5 {
+				since = exampleTime + 1
+			}
+			rev := 7
+			if phase.Load() == 8 && searches.Add(1) > 1 {
+				rev = 9
+			}
+			fmt.Fprintf(w, `{"nodes":[{"id":"%s","searched":"live","partial":%t,"scanned_since":%d}],"hits":[{"ref":"desk/codex:actual","id":2,"rev":%d},{"ref":"desk/codex:other","id":2,"rev":7}]}`, exampleNode, phase.Load() == 0, since, rev)
 		case "/v1/sessions/messages":
 			if q.Get("node") != exampleNode {
 				t.Error("wrong node")
@@ -138,12 +151,25 @@ func TestColdReceiptSearchAndRouting(t *testing.T) {
 				case 2:
 					ms[1].CallsDropped = 1
 				case 3:
-					rev++
+					rev--
 				case 4:
 					ms = ms[:1]
+				case 6:
+					ms[1].Truncated = true
+				case 7:
+					rev++
+					ms[1].Text = ""
+					ms[1].Calls = nil // hit ID still present but no longer contains this operation
+				case 8:
+					rev++ // an appended turn does not invalidate a stable hit
 				}
 			} else if q.Get("key") != key {
 				t.Errorf("read unrelated key: %s", q.Get("key"))
+			} else if phase.Load() == 8 {
+				rev = 7 + int(reads.Add(1))
+				if rev > 8 {
+					rev = 10
+				}
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"rev": rev, "session": map[string]any{"key": q.Get("key"), "node_id": exampleNode, "node": "desk"}, "messages": ms})
 		default:
@@ -154,13 +180,13 @@ func TestColdReceiptSearchAndRouting(t *testing.T) {
 	go server.Serve(ln)
 	defer server.Close()
 	reader := source.NewH8CReader(sock)
-	for i := range 6 {
+	for i := range 9 {
 		phase.Store(int32(i))
 		res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, Reader: reader, NowMs: exampleTime + 120000 + int64(i)})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if i < 5 {
+		if i < 8 {
 			if res.Stage0Deferred != 3 || res.Stage0Backbound != 0 || res.Stage0Rejected != 0 {
 				t.Fatalf("incomplete phase %d: %+v", i, res)
 			}
@@ -172,6 +198,9 @@ func TestColdReceiptSearchAndRouting(t *testing.T) {
 			t.Fatalf("complete evidence: %+v", res)
 		}
 	}
+	if reads.Load() != 2 {
+		t.Fatalf("expected one cache refresh for the new hit revision, got %d reads", reads.Load())
+	}
 	got, err := r.Recall(ctx, spine.RecallRequest{Domain: "design"})
 	if err != nil || len(got.Rules) != 1 || len(got.Notes) != 1 || len(got.OpenWorks) != 1 {
 		t.Fatalf("bad result: %+v %v", got, err)
@@ -182,7 +211,7 @@ func TestColdReceiptSearchAndRouting(t *testing.T) {
 }
 
 func TestRecordDeadlineAndSourceRestrictions(t *testing.T) {
-	for _, kind := range []string{"handoff", "timeout", "off", "forgotten", "worker", "spawned", "forwarded", "later-only", "repeated", "outside-domain", "native-call-id", "late-off", "wrong-call-id", "plain-quote"} {
+	for _, kind := range []string{"handoff", "timeout", "off", "forgotten", "worker", "spawned", "forwarded", "later-only", "repeated", "outside-domain", "native-call-id", "late-off", "wrong-call-id", "plain-quote", "exec", "wait", "unrelated", "cut-record", "cut-wrapper", "cut-approval", "dropped-record"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx := t.Context()
 			paths, cfg := setupTestEnv(t)
@@ -223,6 +252,26 @@ func TestRecordDeadlineAndSourceRestrictions(t *testing.T) {
 			}
 			ms := []source.RawMessage{msg(1, "user", exampleQuote), msg(2, "assistant", ""), msg(3, "user", exampleQuote)}
 			ms[1].Calls = []source.ToolCall{call}
+			switch kind {
+			case "exec", "wait":
+				ms[1].Calls[0].Tool = kind
+			case "unrelated":
+				ms = append([]source.RawMessage{{ID: 1, Seq: 0, Role: "assistant", CallsDropped: 3, Truncated: true, Calls: []source.ToolCall{{Tool: "bash", Truncated: true}}}}, ms...)
+				for i := range ms {
+					ms[i].ID = int64(i) + 1
+					ms[i].Seq = int64(i)
+					ms[i].Anchor = source.FormatH8CAnchor("desk", exampleNode, key, ms[i].ID)
+				}
+				ms[2].Calls = append(ms[2].Calls, source.ToolCall{Tool: "call_mcp_tool", Input: `{"ToolName":"h8s_recall"}`, Truncated: true})
+			case "cut-record":
+				ms[1].Calls[0].Truncated = true
+			case "cut-wrapper":
+				ms[1].Calls = append(ms[1].Calls, source.ToolCall{Tool: "call_mcp_tool", Input: `{"ToolName":`, Truncated: true})
+			case "cut-approval":
+				ms[0].Truncated = true
+			case "dropped-record":
+				ms[1].CallsDropped = 1
+			}
 			if kind == "plain-quote" {
 				ms[1].Calls = nil
 				ms[1].Text = call.Output
@@ -267,17 +316,20 @@ func TestRecordDeadlineAndSourceRestrictions(t *testing.T) {
 			}
 			entry, ok := seen[res.OpID]
 			switch kind {
-			case "plain-quote", "wrong-call-id":
+			case "plain-quote", "wrong-call-id", "exec", "wait", "cut-record", "cut-wrapper", "cut-approval", "dropped-record":
 				if ok || outcome.Stage0Deferred != 1 {
 					t.Fatalf("unproven call became final: %+v", entry)
 				}
-			case "handoff", "repeated", "native-call-id", "late-off":
+			case "handoff", "repeated", "native-call-id", "late-off", "unrelated":
 				if entry.Status != "applied" {
 					t.Fatalf("valid call rejected: %+v", entry)
 				}
 				var anchor string
 				query := "SELECT authority_anchor FROM slot_rules"
 				suffix := "#id1"
+				if kind == "unrelated" {
+					suffix = "#id2"
+				}
 				if kind == "handoff" {
 					query = "SELECT anchor FROM open_works"
 					suffix = "#id2"
@@ -476,5 +528,76 @@ func TestClosingRetiresOnlyThatPendingGeneration(t *testing.T) {
 	err = w.DB().QueryRow(`SELECT (SELECT count(*) FROM tombstones), (SELECT count(*) FROM event_notes WHERE redacted=1 AND title='[redacted]')`).Scan(&tombstones, &redacted)
 	if err != nil || tombstones == 0 || redacted != 1 {
 		t.Fatal(tombstones, redacted, err)
+	}
+}
+func TestLegacyHintCannotVetoOriginalCallOrBypassLimits(t *testing.T) {
+	for _, kind := range []string{"off", "worker", "forgotten", "ceiling", "pre-reopen"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := t.Context()
+			paths, cfg := setupTestEnv(t)
+			cfg.Domains = append(cfg.Domains, "design")
+			cfg.ScopeVisibility["repo:example/art"] = []string{"design", "work"}
+			const real = "codex:real"
+			const stale = "codex:stale"
+			fs := newFakeSource()
+			bindExample(t, paths, real, "interactive", exampleTime-2000)
+			if kind == "pre-reopen" {
+				closing, err := outbox.MarshalPayload(outbox.SessionBindPayload{NodeID: exampleNode, NodeName: "desk", SessionKey: real, Host: "codex", Scope: "repo:example/art", Domain: "design", PersonaMode: "off", BoundAt: exampleTime + 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{OpID: outbox.BindingID(exampleNode, real, "off", 0), Kind: "session_bind", Origin: "hook", NodeID: exampleNode, SessionKey: real, CreatedAt: exampleTime + 1, Payload: closing}, exampleTime+1); err != nil {
+					t.Fatal(err)
+				}
+				bindExample(t, paths, real, "interactive", exampleTime+2)
+			}
+			if kind == "off" || kind == "worker" {
+				bindExample(t, paths, stale, kind, exampleTime-3000)
+			}
+			if kind == "forgotten" {
+				fs.forgotten = []source.ForgottenRef{{NodeID: exampleNode, SessionKey: stale, Purged: true}}
+			}
+			a := record.Request{Action: "rule", Category: "preference", SlotKey: "test", Statement: exampleQuote, HumanQuote: exampleQuote}
+			input := jsonText(t, a)
+			a.Origin, a.NodeID, a.NodeName, a.NowMs = outbox.OriginMCP, exampleNode, "desk", exampleTime
+			a.SessionKey, a.Domain, a.DomainInferred = stale, "work", true
+			if kind == "ceiling" {
+				a.Caller = &outbox.Caller{VisibleDomains: []string{"work"}}
+				a.SessionKey, a.Domain = "mcp:default", ""
+			}
+			rec, err := record.Execute(ctx, paths, cfg, nil, a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{real, stale} {
+				fs.candidates = append(fs.candidates, source.SessionCandidate{Ref: source.SessionRef{NodeID: exampleNode, NodeName: "desk", SourceID: "h8c", SessionKey: key}})
+				fs.messages[exampleNode+"/"+key] = []source.RawMessage{{ID: 1, Seq: 0, Role: "user", Text: exampleQuote, Time: exampleTime - 1000, Anchor: source.FormatH8CAnchor("desk", exampleNode, key, 1)}}
+			}
+			fs.messages[exampleNode+"/"+real] = append(fs.messages[exampleNode+"/"+real], source.RawMessage{
+				ID: 2, Seq: 1, Role: "assistant", Time: exampleTime, Anchor: source.FormatH8CAnchor("desk", exampleNode, real, 2),
+				Calls: []source.ToolCall{{Tool: "h8s_record", Input: input, Output: jsonText(t, rec)}},
+			})
+			res, err := compile.Run(ctx, paths, cfg, compile.Options{Reader: fs, Stage0Only: true, NowMs: exampleTime + 1000})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := spine.NewReader(paths, cfg)
+			defer r.Close()
+			st, err := r.LoadState(ctx, exampleTime+1000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == "pre-reopen" {
+				if len(st.SlotRules) != 0 || st.ProcessedOps[rec.OpID].Reason != "source_not_allowed" {
+					t.Fatalf("old write resurrected: %+v", st)
+				}
+			} else if kind == "ceiling" {
+				if len(st.SlotRules) != 0 || st.ProcessedOps[rec.OpID].Reason != "domain_not_visible" {
+					t.Fatalf("ceiling lost: %+v", st)
+				}
+			} else if res.Stage0Backbound != 1 || len(st.SlotRules) != 1 || st.SlotRules[0].Domain != "design" || st.SlotRules[0].AuthorityAnchor != "h8c://desk/codex:real#id1" {
+				t.Fatalf("hint won: %+v", res)
+			}
+		})
 	}
 }

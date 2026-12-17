@@ -452,10 +452,13 @@ func (r *H8CReader) FindRecordCandidates(ctx context.Context, nodeID, opID strin
 	}
 	var page struct {
 		More, Partial, Incomplete, Truncated bool
+		ScannedSince                         int64 `json:"scanned_since"`
 		Nodes                                []struct {
 			Partial, Incomplete, Truncated, Failed bool
 			Error                                  string
 			Searched                               string
+			ID, Name                               string
+			ScannedSince                           int64  `json:"scanned_since"`
 			NodeID                                 string `json:"node_id"`
 		}
 		Hits []struct {
@@ -467,13 +470,24 @@ func (r *H8CReader) FindRecordCandidates(ctx context.Context, nodeID, opID strin
 	if err := json.Unmarshal(body, &page); err != nil {
 		return nil, err
 	}
-	if page.More || page.Partial || page.Incomplete || page.Truncated || len(page.Hits) >= 100 {
+	if len(page.Nodes) == 0 || page.More || page.Partial || page.Incomplete || page.Truncated || len(page.Hits) >= 100 {
 		return nil, ErrSessionIncomplete
 	}
+	// A node-filtered query still reports how much of that node h8c
+	// searched. An offline collection of copies is not complete coverage.
+	scannedSince := page.ScannedSince
+	var nodeName string
 	for _, n := range page.Nodes {
-		if n.Partial || n.Incomplete || n.Truncated || n.Failed || n.Error != "" || n.Searched == "none" || n.NodeID != "" && n.NodeID != nodeID {
+		if n.ID == "" {
+			n.ID = n.NodeID
+		}
+		if n.ID != nodeID || n.NodeID != "" && n.NodeID != nodeID ||
+			n.Partial || n.Incomplete || n.Truncated || n.Failed || n.Error != "" ||
+			(n.Searched != "live" && n.Searched != "archive") {
 			return nil, ErrSessionIncomplete
 		}
+		nodeName = n.Name
+		scannedSince = max(scannedSince, n.ScannedSince)
 	}
 	seen := make(map[string]int)
 	var candidates []RecordCandidate
@@ -482,7 +496,8 @@ func (r *H8CReader) FindRecordCandidates(ctx context.Context, nodeID, opID strin
 		if !ok {
 			name, key = hit.Node, hit.Key
 		}
-		if hit.ID <= 0 || name == "" || key == "" || hit.Key != "" && hit.Key != key || hit.NodeID != "" && hit.NodeID != nodeID {
+		if hit.ID <= 0 || name == "" || key == "" || hit.Key != "" && hit.Key != key ||
+			hit.NodeID != "" && hit.NodeID != nodeID || nodeName != "" && name != nodeName && name != nodeID {
 			return nil, ErrSessionIncomplete
 		}
 		index, found := seen[key]
@@ -490,7 +505,7 @@ func (r *H8CReader) FindRecordCandidates(ctx context.Context, nodeID, opID strin
 			index = len(candidates)
 			seen[key] = index
 			ref := SessionRef{SourceID: r.SourceID(), NodeID: nodeID, NodeName: name, SessionKey: key}
-			candidates = append(candidates, RecordCandidate{SessionCandidate: SessionCandidate{Ref: ref}})
+			candidates = append(candidates, RecordCandidate{SessionCandidate: SessionCandidate{Ref: ref}, ScannedSince: scannedSince})
 		}
 		candidates[index].Hits = append(candidates[index].Hits, hit.RecordHit)
 	}

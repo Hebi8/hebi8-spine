@@ -44,7 +44,8 @@ type RecordLocator interface {
 // present on re-read. Other source adapters may enumerate whole sessions.
 type RecordCandidate struct {
 	SessionCandidate
-	Hits []RecordHit
+	Hits         []RecordHit
+	ScannedSince int64 // earliest time covered by the tool-output search, in Unix ms
 }
 
 type RecordHit struct{ ID, Rev int64 }

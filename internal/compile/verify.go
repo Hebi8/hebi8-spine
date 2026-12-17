@@ -1,6 +1,7 @@
 package compile
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -63,17 +64,33 @@ func (v *recordVerifier) candidates(ctx context.Context, op outbox.Op, nodeName 
 	return candidates, nil
 }
 
-func hitsPresent(hits []source.RecordHit, b source.MessageBatch) bool {
+// Search and re-read need not be at the same revision. A newer batch
+// must still contain every exact hit at its address, including the op ID.
+// This check establishes coverage only. matchesCall determines provenance.
+func hitsPresent(hits []source.RecordHit, b source.MessageBatch, opID string) bool {
 	for _, h := range hits {
-		if h.Rev > 0 && b.Rev != h.Rev || !slices.ContainsFunc(b.Messages, func(m source.RawMessage) bool { return m.ID == h.ID }) {
+		if b.Rev < h.Rev {
+			return false
+		}
+		i, ok := slices.BinarySearchFunc(b.Messages, h.ID, func(m source.RawMessage, id int64) int { return cmp.Compare(m.ID, id) })
+		if !ok {
+			return false
+		}
+		m := b.Messages[i]
+		if m.Truncated || m.CallsDropped != 0 {
+			return false
+		}
+		if !strings.Contains(m.Text, opID) && !strings.Contains(m.Thinking, opID) && !slices.ContainsFunc(m.Calls, func(c source.ToolCall) bool {
+			return strings.Contains(c.Input, opID) || strings.Contains(c.Output, opID)
+		}) {
 			return false
 		}
 	}
 	return true
 }
 
-func (v *recordVerifier) load(ctx context.Context, c source.SessionCandidate) (source.MessageBatch, bool) {
-	if b, ok := v.sessions[c.Ref]; ok {
+func (v *recordVerifier) load(ctx context.Context, c source.RecordCandidate) (source.MessageBatch, bool) {
+	if b, ok := v.sessions[c.Ref]; ok && !slices.ContainsFunc(c.Hits, func(h source.RecordHit) bool { return h.Rev > b.Rev }) {
 		return b, !b.Incomplete
 	}
 	b, err := v.reader.LoadMessages(ctx, c.Ref, 0, 0)
@@ -87,17 +104,12 @@ func (v *recordVerifier) load(ctx context.Context, c source.SessionCandidate) (s
 		}
 	}
 	for i, m := range b.Messages {
-		if m.Truncated || m.CallsDropped != 0 || m.ID <= 0 || i > 0 && (m.Seq <= b.Messages[i-1].Seq || m.ID <= b.Messages[i-1].ID) {
+		if m.ID <= 0 || i > 0 && (m.Seq <= b.Messages[i-1].Seq || m.ID <= b.Messages[i-1].ID) {
 			b.Incomplete = true
 		}
 		if v.reader.SourceID() == "h8c" {
 			_, key := parseH8CAnchorNodeAndSession(m.Anchor)
 			if key != c.Ref.SessionKey || !strings.HasSuffix(m.Anchor, "#id"+strconv.FormatInt(m.ID, 10)) {
-				b.Incomplete = true
-			}
-		}
-		for _, call := range m.Calls {
-			if call.Truncated {
 				b.Incomplete = true
 			}
 		}
@@ -185,7 +197,7 @@ func (v *recordVerifier) verify(ctx context.Context, tx *sql.Tx, it outbox.Inbox
 	var found *recordEvidence
 	for _, candidate := range candidates {
 		cand := candidate.SessionCandidate
-		if cand.Ref.NodeID != op.NodeID || guard.ValidateSessionKey(cand.Ref.SessionKey) != nil {
+		if candidate.ScannedSince > op.CreatedAt || cand.Ref.NodeID != op.NodeID || guard.ValidateSessionKey(cand.Ref.SessionKey) != nil {
 			return op, pendingSource, nil
 		}
 		b, blocked, err := v.binding(ctx, tx, cand.Ref, forgotten)
@@ -195,8 +207,8 @@ func (v *recordVerifier) verify(ctx context.Context, tx *sql.Tx, it outbox.Inbox
 		if blocked {
 			continue
 		}
-		batch, ok := v.load(ctx, cand)
-		if !ok || !hitsPresent(candidate.Hits, batch) {
+		batch, ok := v.load(ctx, candidate)
+		if !ok || !hitsPresent(candidate.Hits, batch, op.OpID) {
 			return op, pendingSource, nil
 		}
 		if batch.Session != nil {
@@ -205,10 +217,12 @@ func (v *recordVerifier) verify(ctx context.Context, tx *sql.Tx, it outbox.Inbox
 				cand.App = batch.Session.App
 			}
 		}
+		var dropped, matchedHere bool
 		for i, m := range batch.Messages {
 			if m.Role != "assistant" || m.Sidechain != "" || m.Kind == "meta" {
 				continue
 			}
+			dropped = dropped || m.CallsDropped != 0
 			for _, call := range m.Calls {
 				matched, conflict := p.matchesCall(op, call)
 				if conflict {
@@ -217,6 +231,10 @@ func (v *recordVerifier) verify(ctx context.Context, tx *sql.Tx, it outbox.Inbox
 				if !matched {
 					continue
 				}
+				if m.Truncated || m.CallsDropped != 0 {
+					return op, pendingSource, nil
+				}
+				matchedHere = true
 				if found != nil {
 					return op, "ambiguous_record_receipt", nil
 				}
@@ -226,6 +244,12 @@ func (v *recordVerifier) verify(ctx context.Context, tx *sql.Tx, it outbox.Inbox
 				found = &recordEvidence{session: cand, binding: b, messages: batch.Messages[:i+1]}
 			}
 		}
+		// Without an index there is no way to exclude a dropped record
+		// from an otherwise negative candidate. A different, complete
+		// message carrying the original receipt is sufficient in this session.
+		if len(candidate.Hits) == 0 && dropped && !matchedHere {
+			return op, pendingSource, nil
+		}
 	}
 	if found == nil {
 		return op, pendingSource, nil
@@ -233,6 +257,22 @@ func (v *recordVerifier) verify(ctx context.Context, tx *sql.Tx, it outbox.Inbox
 	b, cand := found.binding, found.session
 	if (cand.Spawned || b.PersonaMode == "worker") && !handoff {
 		return op, "source_not_allowed", nil
+	}
+	// A placeholder carries no trusted generation. Only after the
+	// original receipt identifies its source can we exclude a pre-reopen
+	// write. Compare the node's own event times, never Hub receipt time.
+	if !op.BoundCaller() && b.Scope != "" {
+		var beforeReopen bool
+		err := tx.QueryRowContext(ctx, `SELECT EXISTS(
+          SELECT 1 FROM session_bindings WHERE node_id=? AND session_key=? AND bound_at>=?
+          AND EXISTS(SELECT 1 FROM processed_ops WHERE op_id=? AND status='applied'))`,
+			op.NodeID, cand.Ref.SessionKey, op.CreatedAt, outbox.BindingID(op.NodeID, cand.Ref.SessionKey, "off", 0)).Scan(&beforeReopen)
+		if err != nil {
+			return op, "", err
+		}
+		if beforeReopen {
+			return op, "source_not_allowed", nil
+		}
 	}
 	// The session_bindings table has one row per native key. A later
 	// re-entry can change its route while an earlier, already bound write
@@ -267,10 +307,10 @@ func (v *recordVerifier) verify(ctx context.Context, tx *sql.Tx, it outbox.Inbox
 			return op, "", err
 		}
 	} else {
-		var authorized bool
-		rewritten, authorized = authorize(op, p, clean.Messages[:len(clean.Messages)-1], key, v.cfg)
-		if !authorized {
-			return op, "missing_human_authority", nil
+		var reason string
+		rewritten, reason = authorize(op, p, clean.Messages[:len(clean.Messages)-1], key, v.cfg)
+		if reason != "" {
+			return op, reason, nil
 		}
 	}
 	return reconcileDestination(ctx, tx, v.cfg, rewritten, b)

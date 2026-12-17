@@ -13,7 +13,7 @@
 1. **无锚点不落盘，定论必绑人类权威确认（对应 G2 / G3）**：
    - 写入 `spine.db` 任意业务表（`slot_rules`、`open_works`、`trunk_nodes`、`event_notes`、`marks`、`threads`、`proposals`）的记录必须携带至少 1 个合法结构化出处锚点（`Anchor`）；运营与账本表（`meta`、`session_bindings`、`episodes`、`processed_ops`、`tombstones`）豁免业务锚点；
    - 每张 `status_tag == 'decided'` 的 `event_notes` 及每条写入 `slot_rules` 的规则，必须单独绑定指向真实 `author_kind == 'human'` 消息（或终端直敲的 `cli://` 操作、Hub 6 小时内回绑真人的 MCP 操作、已批准的 `proposal`、或 `legacy://` 存量迁移）的 `authority_anchor`；
-   - `slot_rules` 的原话核验在写入/回绑期瞬时执行、不落库存储 `human_quote` 列；真人确认消息净长 `< 12` 字时 `event_notes.human_quote` 强制置空且 `anchors_json` 同时绑定「紧邻的前一条助手方案锚点 + 该真人确认锚点」；后台提取的非空 `human_quote` 经 NFKC + 去全部空白归一化后若仍非 `clean_human_text` 子串，仅清空 `human_quote` 并记编译告警，保留 `decided` 不回滚、不降级。
+   - `slot_rules` 的原话核验在写入/回绑期瞬时执行、不落库存储 `human_quote` 列；定论的真人确认消息净长 `< 12` 字时 `event_notes.human_quote` 强制置空且 `anchors_json` 同时绑定「紧邻的前一条助手方案锚点 + 该真人确认锚点」；后台提取的非空 `human_quote` 经 NFKC + 去全部空白归一化后若仍非 `clean_human_text` 子串，仅清空 `human_quote` 并记编译告警，保留 `decided` 不回滚、不降级。
 2. **分层反腐化拦截，词边界凭据守卫（对应 G2）**：
    - 反腐化正则严格分层：语义化版本号、IP/端口与两级以上路径**仅拦截 `core_files`**（`self.md` / `counterpart.md`）；`slot_rules` 仅拦截凭据、混合十六进制提交 SHA 与瞬时工单状态词，合法放行 `intentional` 路径封条与 `lexicon` 词典语法；
    - 带 `\b` 词边界的凭据密钥拦截正则（Secret Guard）应用于**全库所有可写文本列**：显式 `h8s record` / `h8s_record` / `h8s core edit` 命中直接拒收，后台会话提取命中则原地替换为 `[REDACTED_SECRET]` 打码落库并记脱敏告警，不回滚隔离整条会话。

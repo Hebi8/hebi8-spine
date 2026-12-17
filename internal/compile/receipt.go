@@ -170,7 +170,13 @@ func (p queuedRecord) matchesInput(input string) bool {
 // uniqueness for this operation. An unrelated tool cannot claim an operation.
 func (p queuedRecord) matchesCall(op outbox.Op, raw source.ToolCall) (match, conflict bool) {
 	c := unpackMCPTool(raw)
-	if !recordTool.MatchString(strings.TrimSpace(c.Tool)) || c.Error || c.Truncated {
+	isRecord := recordTool.MatchString(strings.TrimSpace(c.Tool))
+	if c.Truncated {
+		// A clipped bridge input may have lost the tool name. By contrast
+		// shell, file and identifiable recall output can never be evidence.
+		return false, !c.Error && (isRecord || strings.EqualFold(strings.TrimSpace(c.Tool), "call_mcp_tool"))
+	}
+	if !isRecord || c.Error {
 		return false, false
 	}
 	if strings.TrimSpace(c.Output) == "" {
