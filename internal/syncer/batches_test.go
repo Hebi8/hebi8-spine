@@ -13,6 +13,7 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/lock"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
+	"github.com/Hebi8/hebi8-spine/internal/store"
 )
 
 func queueSample(t *testing.T, p config.Paths, id string) {
@@ -146,5 +147,68 @@ func TestFollowUpFailureBacksOffWithoutLosingPendingOps(t *testing.T) {
 	got, err := outbox.ReadAll(p.OutboxFile())
 	if err != nil || len(got) != 1 || got[0].OpID != "late" {
 		t.Fatal(got, err)
+	}
+}
+func TestLocalInboxCountsNewOpsAndSkipsTerminalReplay(t *testing.T) {
+	ctx := t.Context()
+	p := config.Paths{ConfigDir: t.TempDir(), DataDir: t.TempDir(), CacheDir: t.TempDir()}
+	cfg := config.DefaultConfig(config.ProfileCraft)
+	for _, id := range []string{"applied", "rejected"} {
+		queueSample(t, p, id)
+	}
+	for i, want := range []int{2, 0} {
+		got, err := RunWithOptions(ctx, p, cfg, RunOptions{NowMs: int64(100 + i)})
+		if err != nil || got.AcceptedOps != want || got.Deferred != 2 {
+			t.Errorf("sync %d: %+v %v", i, got, err)
+		}
+	}
+	items, err := outbox.ReadInbox(p.InboxDir())
+	if err != nil || len(items) != 2 || items[0].ReceivedAt != 100 || items[1].ReceivedAt != 100 {
+		t.Fatal(items, err)
+	}
+	// Snapshot the pending batch as sync does before acquiring compile.lock.
+	stale, err := outbox.ReadAll(p.OutboxFile())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := store.OpenWriter(ctx, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	tx, err := w.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, op := range stale {
+		if err = store.RecordProcessedOp(ctx, tx, op.OpID, op.Kind, op.OpID, "", 200); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = store.BumpRev(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = w.ExportSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range stale {
+		if err = outbox.RemoveInboxOp(p.InboxDir(), op.OpID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := runLocalSync(ctx, p, cfg, 300, stale)
+	if err != nil || got.AcceptedOps != 0 || got.Deferred != 0 || got.Pruned != 2 || got.Remaining != 0 {
+		t.Fatal(got, err)
+	}
+	items, err = outbox.ReadInbox(p.InboxDir())
+	if err != nil || len(items) != 0 {
+		t.Fatalf("terminal operation re-enqueued: %+v %v", items, err)
 	}
 }

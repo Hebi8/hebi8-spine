@@ -19,12 +19,13 @@ import (
 
 // Stage0Summary summarizes a Stage 0 local outbox application pass.
 type Stage0Summary struct {
-	Applied  int
-	Rejected int
-	Deferred int
-	Skipped  int
-	Expired  bool
-	NewRev   int64
+	AcceptedOps int
+	Applied     int
+	Rejected    int
+	Deferred    int
+	Skipped     int
+	Expired     bool
+	NewRev      int64
 }
 
 // ApplyOutboxOps runs deterministic 0-LLM Stage 0 reconciliation of outbox ops onto spine.db.
@@ -60,8 +61,16 @@ func (w *Writer) ApplyOutboxOps(ctx context.Context, cfg *config.Config, ops []o
 			return sum, err
 		}
 
-		// Local sync has no transcript reader. Never publish an unverified handoff here.
+		// The batch can predate our acquisition of compile.lock. Publish an
+		// inbox item only after checking the authoritative terminal ledger.
 		if op.Origin == outbox.OriginMCP {
+			written, err := outbox.WriteInboxOp(w.paths.InboxDir(), op, nowMs)
+			if err != nil {
+				return sum, err
+			}
+			if written {
+				sum.AcceptedOps++
+			}
 			sum.Deferred++
 			continue
 		}
