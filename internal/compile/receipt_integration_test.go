@@ -359,6 +359,36 @@ func TestRecordDeadlineAndSourceRestrictions(t *testing.T) {
 	}
 }
 
+// Exercise the real stdio adapter. Neither the generation nor the route is
+// specified by the test. The archive is not published until all calls finish.
+func queueNoteWithReceipt(t *testing.T, srv *mcp.Server, key, title string, now time.Time, messages *[]source.RawMessage) record.Result {
+	t.Helper()
+	id := int64(len(*messages) + 1)
+	args := map[string]any{"action": "note", "title": title, "decision": exampleQuote, "human_quote": exampleQuote}
+	req := jsonText(t, map[string]any{"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": map[string]any{"name": "h8s_record", "arguments": args}})
+	var reply bytes.Buffer
+	if err := srv.Serve(t.Context(), strings.NewReader(req+"\n"), &reply); err != nil {
+		t.Fatal(err)
+	}
+	var resp struct {
+		Result struct {
+			Content []struct{ Text string }
+			IsError bool
+		}
+	}
+	var receipt record.Result
+	if json.Unmarshal(reply.Bytes(), &resp) != nil || resp.Result.IsError || len(resp.Result.Content) != 1 ||
+		json.Unmarshal([]byte(resp.Result.Content[0].Text), &receipt) != nil || receipt.OpID == "" || receipt.PendingSource || !receipt.PendingVerify || !strings.Contains(receipt.Anchor, "/"+key+"@t") {
+		t.Fatalf("unbound or invalid receipt: %s", reply.String())
+	}
+	*messages = append(*messages,
+		source.RawMessage{ID: id, Seq: id - 1, Role: "user", Time: now.UnixMilli() - 1, Text: exampleQuote, Anchor: source.FormatH8CAnchor("desk", exampleNode, key, id)},
+		source.RawMessage{ID: id + 1, Seq: id, Role: "assistant", Time: now.UnixMilli(), Anchor: source.FormatH8CAnchor("desk", exampleNode, key, id+1),
+			Calls: []source.ToolCall{{Tool: "mcp:example/h8s_record", Input: jsonText(t, args), Output: reply.String()}}},
+	)
+	return receipt
+}
+
 func TestSameNativeKeyKeepsTheHookAtCallTime(t *testing.T) {
 	ctx := t.Context()
 	paths, cfg := setupTestEnv(t)
@@ -378,9 +408,17 @@ func TestSameNativeKeyKeepsTheHookAtCallTime(t *testing.T) {
 	srv := mcp.NewServer(paths, cfg, r, mcp.Options{LauncherID: launcher, NowFn: func() time.Time { return now }, Getenv: env, DisableSpawnSync: true})
 	fs := newFakeSource()
 	var ms []source.RawMessage
-	want := map[string]string{}
-	for i, domain := range []string{"life", "work", "life", "work"} {
-		if i == 3 {
+	type route struct{ scope, domain string }
+	routes := []route{
+		{"workspace:general", "life"},
+		{"workspace:general", "work"},
+		{"workspace:planning", "work"},
+		{"workspace:general", "life"},
+		{"repo:example/team", "work"},
+	}
+	want := map[string]route{}
+	for i, dest := range routes {
+		if i == len(routes)-1 {
 			if err := os.Remove(paths.RecentSessionsFile()); err != nil {
 				t.Fatal(err)
 			}
@@ -389,10 +427,10 @@ func TestSameNativeKeyKeepsTheHookAtCallTime(t *testing.T) {
 			now = now.Add(time.Second)
 			h, err := hook.Run(ctx, paths, cfg, r, hook.Options{
 				Host: hook.HostCodex, LauncherID: launcher, Stdin: strings.NewReader(`{"session_id":"reentry"}`),
-				ScopeFlag: "workspace:general", DisableSpawnSync: true, Now: now,
+				ScopeFlag: dest.scope, DisableSpawnSync: true, Now: now,
 				Getenv: func(k string) string {
 					if k == "H8S_DOMAIN" {
-						return domain
+						return dest.domain
 					}
 					return env(k)
 				},
@@ -402,29 +440,11 @@ func TestSameNativeKeyKeepsTheHookAtCallTime(t *testing.T) {
 			}
 		}
 		name := fmt.Sprintf("entry-%d", i)
-		want[name] = domain
-		a := map[string]any{"action": "note", "title": name, "decision": exampleQuote, "human_quote": exampleQuote}
-		req := jsonText(t, map[string]any{"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": map[string]any{"name": "h8s_record", "arguments": a}})
-		var reply bytes.Buffer
-		if err := srv.Serve(ctx, strings.NewReader(req+"\n"), &reply); err != nil {
-			t.Fatal(err)
+		want[name] = dest
+		receipt := queueNoteWithReceipt(t, srv, key, name, now, &ms)
+		if receipt.Scope != dest.scope || receipt.Domain != dest.domain {
+			t.Fatalf("wrong destination: %+v", receipt)
 		}
-		var resp struct {
-			Result struct {
-				Content []struct{ Text string }
-				IsError bool
-			}
-		}
-		var receipt record.Result
-		if json.Unmarshal(reply.Bytes(), &resp) != nil || resp.Result.IsError || len(resp.Result.Content) != 1 || json.Unmarshal([]byte(resp.Result.Content[0].Text), &receipt) != nil || receipt.Domain != domain {
-			t.Fatalf("wrong default: %s", reply.String())
-		}
-		id := int64(2*i + 1)
-		ms = append(ms,
-			source.RawMessage{ID: id, Seq: id - 1, Role: "user", Time: now.UnixMilli() - 1, Text: exampleQuote, Anchor: source.FormatH8CAnchor("desk", exampleNode, key, id)},
-			source.RawMessage{ID: id + 1, Seq: id, Role: "assistant", Time: now.UnixMilli(), Anchor: source.FormatH8CAnchor("desk", exampleNode, key, id+1),
-				Calls: []source.ToolCall{{Tool: "h8s_record", Input: jsonText(t, a), Output: reply.String()}}},
-		)
 		// Each local sync prunes the latest binding while the archive is delayed.
 		if got, err := syncer.RunWithOptions(ctx, paths, cfg, syncer.RunOptions{NowMs: now.UnixMilli()}); err != nil || got.Applied != 1 || got.Deferred != i+1 {
 			t.Fatal(got, err)
@@ -432,7 +452,7 @@ func TestSameNativeKeyKeepsTheHookAtCallTime(t *testing.T) {
 	}
 	fs.messages[exampleNode+"/"+key] = ms
 	got, err := compile.Run(ctx, paths, cfg, compile.Options{Reader: fs, NowMs: now.UnixMilli() + 1000, Stage0Only: true})
-	if err != nil || got.Stage0Backbound != 4 {
+	if err != nil || got.Stage0Backbound != len(routes) {
 		t.Fatal(got, err)
 	}
 	notes, err := r.Recall(ctx, spine.RecallRequest{Domain: "all"})
@@ -440,12 +460,18 @@ func TestSameNativeKeyKeepsTheHookAtCallTime(t *testing.T) {
 		t.Fatal(err, notes)
 	}
 	for _, note := range notes.Notes {
-		if note.Domain != want[note.Title] {
-			t.Fatalf("%s changed from %s to %s", note.Title, want[note.Title], note.Domain)
+		if got := (route{note.Scope, note.Domain}); got != want[note.Title] {
+			t.Fatalf("%s changed from %v to %v", note.Title, want[note.Title], got)
 		}
 	}
 }
+
 func TestClosingRetiresOnlyThatPendingGeneration(t *testing.T) {
+	t.Run("compile-directly", func(t *testing.T) { checkClosingGeneration(t, false) })
+	t.Run("sync-between-transitions", func(t *testing.T) { checkClosingGeneration(t, true) })
+}
+
+func checkClosingGeneration(t *testing.T, prune bool) {
 	ctx := t.Context()
 	paths, cfg := setupTestEnv(t)
 	cfg.NodeID, cfg.NodeName = exampleNode, "desk"
@@ -454,18 +480,27 @@ func TestClosingRetiresOnlyThatPendingGeneration(t *testing.T) {
 	defer r.Close()
 	const key = "codex:reopen"
 	now := time.UnixMilli(exampleTime)
+	const launcher = "process:reopen"
+	const scope = "repo:example/team"
+	cfg.HostSessionIDEnvs = []string{"EXAMPLE_HOST"}
+	env := func(k string) string {
+		if k == "HEBI8XC_DIR" {
+			return filepath.Join(paths.DataDir, "empty")
+		}
+		if k == "EXAMPLE_HOST" {
+			return "shared"
+		}
+		return ""
+	}
 	bind := func(mode string) {
 		t.Helper()
 		now = now.Add(time.Second)
-		if _, err := hook.Run(ctx, paths, cfg, r, hook.Options{Host: hook.HostCodex, ScopeFlag: "repo:example/team", Now: now, DisableSpawnSync: true,
+		if _, err := hook.Run(ctx, paths, cfg, r, hook.Options{Host: hook.HostCodex, ScopeFlag: scope, LauncherID: launcher, Now: now, DisableSpawnSync: true,
 			Getenv: func(k string) string {
 				if k == "H8S_MODE" {
 					return mode
 				}
-				if k == "HEBI8XC_DIR" {
-					return filepath.Join(paths.DataDir, "empty")
-				}
-				return ""
+				return env(k)
 			},
 			Stdin: strings.NewReader(`{"session_id":"reopen"}`),
 		}); err != nil {
@@ -475,32 +510,30 @@ func TestClosingRetiresOnlyThatPendingGeneration(t *testing.T) {
 	fs := newFakeSource()
 	var ids []string
 	var messages []source.RawMessage
-	for i := range 2 {
+	for i, name := range []string{"old", "current"} {
 		bind("interactive")
-		name := fmt.Sprintf("note-%d", i)
-		a := record.Request{Action: "note", Title: name, Decision: exampleQuote, HumanQuote: exampleQuote, Scope: "repo:example/team", Domain: "work"}
-		input := jsonText(t, a)
-		a.Origin, a.SessionKey, a.NodeID, a.NodeName, a.NowMs = outbox.OriginMCP, key, exampleNode, "desk", now.UnixMilli()
-		a.Caller = fixtureCaller()
-		a.Caller.Generation = i
-		a.Caller.Scope = a.Scope
-		res, err := record.Execute(ctx, paths, cfg, r, a)
-		if err != nil {
-			t.Fatal(err)
+		bind("interactive")
+		srv := mcp.NewServer(paths, cfg, r, mcp.Options{LauncherID: launcher, Getenv: env, NowFn: func() time.Time { return now }, DisableSpawnSync: true})
+		receipt := queueNoteWithReceipt(t, srv, key, name, now, &messages)
+		if receipt.Scope != scope || receipt.Domain != "work" {
+			t.Fatalf("wrong destination: %+v", receipt)
 		}
-		ids = append(ids, res.OpID)
-		id := int64(2*i + 1)
-		messages = append(messages,
-			source.RawMessage{ID: id, Seq: id - 1, Time: a.NowMs - 1, Role: "user", Text: exampleQuote, Anchor: source.FormatH8CAnchor("desk", exampleNode, key, id)},
-			source.RawMessage{ID: id + 1, Seq: id, Time: a.NowMs, Role: "assistant", Anchor: source.FormatH8CAnchor("desk", exampleNode, key, id+1), Calls: []source.ToolCall{{Tool: "h8s_record", Input: input, Output: jsonText(t, res)}}},
-		)
+		ids = append(ids, receipt.OpID)
 		if i == 0 {
 			bind("off")
 		}
-		if _, err := syncer.RunWithOptions(ctx, paths, cfg, syncer.RunOptions{NowMs: now.UnixMilli()}); err != nil {
-			t.Fatal(err)
+		if prune {
+			got, err := syncer.RunWithOptions(ctx, paths, cfg, syncer.RunOptions{NowMs: now.UnixMilli()})
+			if err != nil || got.Applied != 2-i || got.AcceptedOps != 1 || got.Deferred != i+1 {
+				t.Fatal(got, err)
+			}
+		}
+		got, err := r.Recall(ctx, spine.RecallRequest{Domain: "all"})
+		if err != nil || len(got.Notes) != i || i == 1 && got.Notes[0].Title != "current" {
+			t.Fatalf("pending projection after %s: %+v %v", name, got, err)
 		}
 	}
+	// Both successful, independently anchored calls become available together.
 	fs.messages[exampleNode+"/"+key] = messages
 	run := func() {
 		t.Helper()
@@ -510,7 +543,9 @@ func TestClosingRetiresOnlyThatPendingGeneration(t *testing.T) {
 	}
 	run()
 	st, err := r.LoadState(ctx, now.UnixMilli())
-	if err != nil || len(st.EventNotes) != 1 || st.EventNotes[0].Title != "note-1" || st.ProcessedOps[ids[0]].Status != "rejected" || st.ProcessedOps[ids[1]].Status != "applied" {
+	if err != nil || len(st.EventNotes) != 1 || st.EventNotes[0].Title != "current" ||
+		st.EventNotes[0].AuthorityAnchor != messages[2].Anchor ||
+		st.ProcessedOps[ids[0]].Status != "rejected" || st.ProcessedOps[ids[0]].Reason != "source_not_allowed" || st.ProcessedOps[ids[1]].Status != "applied" {
 		t.Fatalf("generation replay: %+v %v", st, err)
 	}
 	// This close erases already published content. A subsequent reopen cannot
@@ -530,6 +565,7 @@ func TestClosingRetiresOnlyThatPendingGeneration(t *testing.T) {
 		t.Fatal(tombstones, redacted, err)
 	}
 }
+
 func TestLegacyHintCannotVetoOriginalCallOrBypassLimits(t *testing.T) {
 	for _, kind := range []string{"off", "worker", "forgotten", "ceiling", "pre-reopen"} {
 		t.Run(kind, func(t *testing.T) {
