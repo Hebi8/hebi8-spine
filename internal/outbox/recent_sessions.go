@@ -18,17 +18,18 @@ const recentSessionsMaxEntries = 64
 // It is never synced or exported to snapshot.db, allowing h8s mcp to resolve local cwd/session
 // hints even after outbox.jsonl has been pruned on edge nodes.
 type RecentSession struct {
-	NodeID        string `json:"node_id"`
-	NodeName      string `json:"node_name,omitempty"`
-	SessionKey    string `json:"session_key"`
-	Host          string `json:"host,omitempty"`
-	HostSessionID string `json:"host_session_id,omitempty"`
-	Cwd           string `json:"cwd,omitempty"`
-	Scope         string `json:"scope,omitempty"`
-	Domain        string `json:"domain,omitempty"`
-	PersonaMode   string `json:"persona_mode"`
-	BoundAt       int64  `json:"bound_at"`
-	UpdatedAt     int64  `json:"updated_at"`
+	NodeID           string `json:"node_id"`
+	NodeName         string `json:"node_name,omitempty"`
+	SessionKey       string `json:"session_key"`
+	Host             string `json:"host,omitempty"`
+	HostSessionID    string `json:"host_session_id,omitempty"`
+	AmbientNativeKey string `json:"ambient_native_key,omitempty"`
+	Cwd              string `json:"cwd,omitempty"`
+	Scope            string `json:"scope,omitempty"`
+	Domain           string `json:"domain,omitempty"`
+	PersonaMode      string `json:"persona_mode"`
+	BoundAt          int64  `json:"bound_at"`
+	UpdatedAt        int64  `json:"updated_at"`
 }
 
 // ReadRecentSessions reads local recent session hints without taking a lock.
@@ -64,6 +65,7 @@ func UpsertRecentSession(lockPath, filePath string, entry RecentSession) error {
 	entry.SessionKey = strings.TrimSpace(entry.SessionKey)
 	entry.Host = strings.TrimSpace(entry.Host)
 	entry.HostSessionID = strings.TrimSpace(entry.HostSessionID)
+	entry.AmbientNativeKey = strings.TrimSpace(entry.AmbientNativeKey)
 	entry.Scope = strings.TrimSpace(entry.Scope)
 	entry.Domain = strings.TrimSpace(entry.Domain)
 	entry.PersonaMode = strings.TrimSpace(entry.PersonaMode)

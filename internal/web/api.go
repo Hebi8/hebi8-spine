@@ -23,6 +23,26 @@ func reply(w http.ResponseWriter, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// maybeSpawnRemoteSync triggers detached `h8s sync --quiet` strictly on remote edge
+// transports (http or ssh) so local/single-writer spine.db isolation is never touched.
+func (s *server) maybeSpawnRemoteSync(cfg *config.Config, immediate bool, nowMs int64) {
+	if s.spawnSyncFn == nil || cfg == nil {
+		return
+	}
+	envSyncURL := ""
+	if s.getenv != nil {
+		envSyncURL = s.getenv("H8S_SYNC_URL")
+	}
+	switch cfg.EffectiveSyncTransport(envSyncURL) {
+	case config.SyncTransportHTTP, config.SyncTransportSSH:
+	default:
+		return
+	}
+	if syncer.ShouldSpawnBackgroundSync(s.paths, cfg, envSyncURL, immediate, nowMs) {
+		_ = s.spawnSyncFn()
+	}
+}
+
 func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 	d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20))
 	d.DisallowUnknownFields()
@@ -97,7 +117,8 @@ func (s *server) open(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now()
-	st, err := s.reader.LoadOpeningState(r.Context(), now.UnixMilli(), scope)
+	nowMs := now.UnixMilli()
+	st, err := s.reader.LoadOpeningState(r.Context(), nowMs, scope)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -111,10 +132,11 @@ func (s *server) open(w http.ResponseWriter, r *http.Request) {
 	if a.InjectMode != "off" {
 		opts := opening.Options{
 			Scope: scope, Domain: domain, Mode: mode, Tier: tier, NodeName: s.node.NodeName,
-			OnlineStatus: syncer.OnlineStatus(s.paths, cfg, now.UnixMilli()), Now: now,
+			OnlineStatus: syncer.OnlineStatus(s.paths, cfg, nowMs), Now: now,
 		}
 		opts.LoadStaticSync(s.paths.SnapshotDB(), st)
 		rendered = opening.Render(&lens, st, opts)
+		s.maybeSpawnRemoteSync(cfg, false, nowMs)
 	}
 	reply(w, struct {
 		opening.Rendered
@@ -194,11 +216,12 @@ func (s *server) verdict(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), 500)
 		return
 	}
+	cfg := s.config()
 	for _, p := range st.Proposals {
 		if p.ID != v.TargetID || p.Status != "pending" || p.CreatedAt != v.ExpectedCreatedAt {
 			continue
 		}
-		res, err := record.Execute(r.Context(), s.paths, s.config(), s.reader, record.Request{
+		res, err := record.Execute(r.Context(), s.paths, cfg, s.reader, record.Request{
 			Origin: outbox.OriginCLI, Action: outbox.KindProposal, NodeID: s.node.NodeID, NodeName: s.node.NodeName, NowMs: now,
 			TargetID: p.ID, Domain: p.Domain, ExpectedCreatedAt: p.CreatedAt, Verdict: v.Verdict, Reason: v.Reason,
 		})
@@ -206,6 +229,7 @@ func (s *server) verdict(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 400)
 			return
 		}
+		s.maybeSpawnRemoteSync(cfg, true, now)
 		reply(w, res)
 		return
 	}
@@ -243,10 +267,12 @@ func (s *server) core(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("%s has changed, reload before saving", edit.Target), http.StatusConflict)
 		return
 	}
-	id, err := record.QueueCoreEdit(s.paths, s.config(), s.node, edit.Target, content, now)
+	cfg := s.config()
+	id, err := record.QueueCoreEdit(s.paths, cfg, s.node, edit.Target, content, now)
 	if err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
+	s.maybeSpawnRemoteSync(cfg, true, now)
 	reply(w, map[string]any{"op_id": id, "updated_at": now})
 }

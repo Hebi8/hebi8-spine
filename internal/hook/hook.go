@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
+	"github.com/Hebi8/hebi8-spine/internal/guard"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/syncer"
 	"github.com/Hebi8/hebi8-spine/pkg/opening"
@@ -122,6 +123,7 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 
 	// Derive session_key per host contract.
 	sessionKey := resolveSessionKey(opts.Host, eventName, opts.Subagent, env)
+	isSubagent := opts.Subagent || eventName == "SubagentStart" || env.IsSubagent || strings.TrimSpace(env.ParentConversationID) != ""
 
 	// Derive persona_mode per doc 03 §II.5 exact precedence:
 	// H8S_MODE > (--subagent | SubagentStart | isSubagent | parentConversationId!="") > interactive.
@@ -198,18 +200,20 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 		// Always refresh local-only recent session hints (including persona_mode="off")
 		// so h8s mcp can resolve local cwd/session hints even after outbox pruning.
 		if paths.CacheDir != "" {
+			ambientNativeKey := detectAmbientNativeKey(sessionKey, isSubagent, getenv)
 			_ = outbox.UpsertRecentSession(paths.RecentSessionsLock(), paths.RecentSessionsFile(), outbox.RecentSession{
-				NodeID:        node.NodeID,
-				NodeName:      node.NodeName,
-				SessionKey:    sessionKey,
-				Host:          opts.Host,
-				HostSessionID: hostSessionID,
-				Cwd:           cwd,
-				Scope:         scopeInfo.Scope,
-				Domain:        domain,
-				PersonaMode:   personaMode,
-				BoundAt:       nowMs,
-				UpdatedAt:     nowMs,
+				NodeID:           node.NodeID,
+				NodeName:         node.NodeName,
+				SessionKey:       sessionKey,
+				Host:             opts.Host,
+				HostSessionID:    hostSessionID,
+				AmbientNativeKey: ambientNativeKey,
+				Cwd:              cwd,
+				Scope:            scopeInfo.Scope,
+				Domain:           domain,
+				PersonaMode:      personaMode,
+				BoundAt:          nowMs,
+				UpdatedAt:        nowMs,
 			})
 		}
 	}
@@ -259,6 +263,42 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 		out.OutputBytes = n
 	}
 	return out, nil
+}
+
+// detectAmbientNativeKey inspects the 3 official native CLI session env vars when a
+// top-level (!isSubagent) session hooks with a known stdin sessionKey. If a single
+// valid native session env var is present in the environment and differs from sessionKey,
+// it is a leaked parent/daemon env var and is recorded locally so h8s mcp rejects it.
+func detectAmbientNativeKey(sessionKey string, isSubagent bool, getenv func(string) string) string {
+	if isSubagent || sessionKey == "" {
+		return ""
+	}
+	nativeEnvs := []struct {
+		env    string
+		prefix string
+	}{
+		{"CLAUDE_CODE_SESSION_ID", "claude-code:"},
+		{"CODEX_THREAD_ID", "codex:"},
+		{"ANTIGRAVITY_CONVERSATION_ID", "antigravity:"},
+	}
+	var matched string
+	nonEmptyCount := 0
+	for _, item := range nativeEnvs {
+		if id := strings.TrimSpace(getenv(item.env)); id != "" {
+			nonEmptyCount++
+			if nonEmptyCount > 1 {
+				return ""
+			}
+			cand := item.prefix + id
+			if guard.ValidateSessionKey(cand) == nil {
+				matched = cand
+			}
+		}
+	}
+	if matched != "" && matched != sessionKey {
+		return matched
+	}
+	return ""
 }
 
 func resolveHookCwd(cwdFlag string, env StdinEnvelope, getenv func(string) string) string {
