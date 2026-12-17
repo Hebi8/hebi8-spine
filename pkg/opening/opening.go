@@ -50,6 +50,7 @@ type RenderedCounts struct {
 	SoftRulesIncluded int `json:"soft_rules_included"`
 	MarksIncluded     int `json:"marks_included"`
 	OpenWorksIncluded int `json:"open_works_included"`
+	OpenWorksCompact  int `json:"open_works_compact,omitempty"`
 	NotesIncluded     int `json:"notes_included"`
 	NotesFolded       int `json:"notes_folded"`
 	ProposalsIncluded int `json:"proposals_included"`
@@ -254,6 +255,28 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		prefFloor = min(len(rules.lines), protectedRules+2)
 	}
 	isGeneralScope := opts.Scope == "workspace:general"
+	// Keep the two newest active handoffs addressable. Start with complete
+	// lines and only measure the compact alternatives under actual pressure.
+	var previews []workPreview
+	if !delta && !isWorker {
+		for _, w := range works[:min(2, len(works))] {
+			if w.UpdatedAt < staleCutoffMs {
+				break
+			}
+			previews = append(previews, workPreview{work: w})
+		}
+	}
+	reduceWork := func() bool {
+		if len(worksBlock.lines) > len(previews) {
+			return worksBlock.dropLast()
+		}
+		for i := len(worksBlock.lines) - 1; i >= 0; i-- {
+			if previews[i].compact(&worksBlock, i, nowMs) {
+				return true
+			}
+		}
+		return false
+	}
 	trim2 := func() bool {
 		// New unsynced preferences in delta tier yield first; never drop an edit
 		// or withdrawal of a rule already present in the host's global instructions.
@@ -277,16 +300,30 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		if len(rules.lines) > prefFloor {
 			return rules.dropLast()
 		}
-		if worksBlock.dropLast() {
+		if reduceWork() {
 			return true
+		}
+		// When all bulky lines are compact, prefer one of each over losing
+		// the last work key or the last applicable preference.
+		if len(worksBlock.lines) > 1 {
+			return worksBlock.dropLast()
+		}
+		if len(worksBlock.lines) > 0 && len(rules.lines) > protectedRules+1 {
+			return rules.dropLast()
 		}
 		if len(noteBlock.lines) > 1 {
 			noteBlock.dropLast()
 			notesFolded++
 			return true
 		}
+		if len(worksBlock.lines) > 0 && len(rules.lines) > protectedRules && marks.dropLast() {
+			return true
+		}
 		if len(rules.lines) > protectedRules {
 			return rules.dropLast()
+		}
+		if worksBlock.dropLast() {
+			return true
 		}
 		if noteBlock.dropLast() {
 			notesFolded++
@@ -309,6 +346,15 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		return (envelopeCost + joinedUnits(sec1Cost(), sec2Cost(), sec3Cost())).Tokens()
 	}
 	for totalCost() > totalBudget {
+		// The total cap also includes the envelope. Give up older trunk
+		// history before sacrificing a compact handoff or the current lens.
+		atLensFloor := len(rules.lines) <= prefFloor && len(worksBlock.lines) <= len(previews) &&
+			len(noteBlock.lines) <= 2 && len(marks.lines) <= 1
+		if !isWorker && !delta && atLensFloor {
+			if reduceWork() || (len(threads.lines) > 0 || len(trunk.lines) > 1) && trim1() {
+				continue
+			}
+		}
 		if !trim2() && !proposals.dropLast() && !trim1() {
 			break
 		}
@@ -323,14 +369,18 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		rules.backfillUpTo(protectedRules, fitsSec2AndTotal)
 	}
 	marks.backfillUpTo(1, fitsSec2AndTotal)
+	compactCount := 0
 	if !delta {
 		rules.backfillUpTo(prefFloor, fitsSec2AndTotal)
-		worksBlock.backfillUpTo(len(worksBlock.origLines), fitsSec2AndTotal)
-		rules.backfillUpTo(len(rules.origLines), fitsSec2AndTotal)
-	} else {
-		worksBlock.backfillUpTo(len(worksBlock.origLines), fitsSec2AndTotal)
-		rules.backfillUpTo(len(rules.origLines), fitsSec2AndTotal)
+		worksBlock.backfillUpTo(len(previews), fitsSec2AndTotal)
+		for _, preview := range previews {
+			if preview.restore(&worksBlock, fitsSec2AndTotal) {
+				compactCount++
+			}
+		}
 	}
+	worksBlock.backfillUpTo(len(worksBlock.origLines), fitsSec2AndTotal)
+	rules.backfillUpTo(len(rules.origLines), fitsSec2AndTotal)
 
 	// Assemble only once, after all section and total budgets are settled.
 	var blocks []string
@@ -372,6 +422,7 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 			SoftRulesIncluded: len(rules.lines) - redlines,
 			MarksIncluded:     len(marks.lines),
 			OpenWorksIncluded: len(worksBlock.lines),
+			OpenWorksCompact:  compactCount,
 			NotesIncluded:     len(noteBlock.lines),
 			NotesFolded:       notesFolded,
 			ProposalsIncluded: len(proposals.lines),
@@ -634,7 +685,15 @@ func selectOpeningNotes(all []spine.EventNote, visibleDomains []string, scope st
 		}
 		out = append(out, n)
 	}
+	repo := strings.HasPrefix(scope, "repo:")
 	sort.SliceStable(out, func(i, j int) bool {
+		if repo {
+			a := out[i].StatusTag == "decided" && !out[i].PendingVerify
+			b := out[j].StatusTag == "decided" && !out[j].PendingVerify
+			if a != b {
+				return a
+			}
+		}
 		if out[i].OccurredAt != out[j].OccurredAt {
 			return out[i].OccurredAt > out[j].OccurredAt
 		}
@@ -762,6 +821,51 @@ func formatMarkLine(m spine.Mark, isWorker bool) string {
 		return fmt.Sprintf("- [警惕 %.2f · %s] %s [%s]。", m.EffectiveW, m.TriggerKey, strings.TrimRight(m.Lesson, "。."), inlineAnchors("", m.Anchors))
 	}
 	return fmt.Sprintf("- [警惕 %.2f · 命中 %d 次 · %s] %s [%s]。", m.EffectiveW, m.HitCount, m.TriggerKey, strings.TrimRight(m.Lesson, "。."), inlineAnchors("", m.Anchors))
+}
+
+// A full-tier work index is a complete, recallable address. It never
+// contains a clipped summary, next step or provenance anchor.
+type workPreview struct {
+	work        spine.OpenWork
+	full, short string
+	fullCost    guard.TokenUnits
+}
+
+func (p *workPreview) compact(block *lineBlock, i int, nowMs int64) bool {
+	if p.short != "" {
+		return false
+	}
+	w := p.work
+	p.short = fmt.Sprintf("- [%s · %s · %s] [%s]", w.WorkKey, w.Domain, formatRelativeAge(nowMs-w.UpdatedAt), w.Anchor)
+	cost := guard.MeasureTokens(p.short) + 1
+	if cost >= block.costs[i] {
+		return false
+	}
+	p.full, p.fullCost = block.lines[i], block.costs[i]
+	block.units += cost - p.fullCost
+	block.lines[i], block.costs[i] = p.short, cost
+	// Backfill should retry the affordable address even if the original line
+	// did not fit. Full text is restored in order once all priorities are known.
+	block.origLines[i], block.origCosts[i] = p.short, cost
+	return true
+}
+
+func (p workPreview) restore(block *lineBlock, fits func() bool) bool {
+	if p.full == "" {
+		return false
+	}
+	i := slices.Index(block.lines, p.short)
+	if i < 0 {
+		return false
+	}
+	extra := p.fullCost - block.costs[i]
+	block.units += extra
+	if !fits() {
+		block.units -= extra
+		return true
+	}
+	block.lines[i], block.costs[i] = p.full, p.fullCost
+	return false
 }
 
 func formatOpenWorkLine(ow spine.OpenWork, nowMs, staleCutoffMs int64, isWorker bool) string {

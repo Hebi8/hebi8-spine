@@ -63,7 +63,9 @@
 - 默认总预算上限：`companion` 为 `2,000 tokens`、`craft` 为 `1,350 tokens`、`worker` 为 `550 tokens`（均可在 `config.json` 覆盖）。
 - **段 ① 弹性退让预期**：当 `core_files`（`root.md + self.md + counterpart.md`）接近满容时，段 ① `1.3` 主干节点按时间从旧到新整条退让缩减渲染行数是**预期设计行为**，保住心核完整同时严守 850 tokens 分桶红线。
 - **红线与刻意保留永不退让**：段 ② `2.1` 中的 `redline` 与 `intentional` 享有最高优先级，**绝不在 `h8s open` 时静默裁剪**；防膨胀由写入端（`h8s record` / `h8s_record` / 提案应用）按「单次开场实际生效集（`scope_filter = '*'` + 目标 `scope`）」硬卡 `<= 250 tokens` 实现，满额时通过 `retract(target_id="slot:<slot_key>")` 退役旧规则释放额度。
-- **其余段落严禁半句截断**。超出分桶预算时，按时间从旧到新整条退让为一行折叠提示（如 `… 另有 4 条本场域早期便签，需要时调 h8s_recall`），绝不在句子或锚点中间硬切。当本场域只剩最近一至两条便签时，先将匹配印记裁至最多一条，再从末尾移除 `preference`。预算仍不足时才继续移除便签，保留待核红线与常用简称的优先级。主干或便签被全部裁掉时，一并去掉该块标题与折叠提示。
+- **整条裁剪**。交互式 `full` 按场域相关性、拍板时间和槽位键选择偏好。通用场域优先折叠杂项便签。仓库优先展示本仓已确认决定，较新的未确认提议不能挤掉它。合并计算段预算和总预算时，尽量同时保留前两条偏好、最近的本仓决定、一条警惕和两个新鲜交接。较旧主干仍可按整条折叠。空间极小时只保证硬规则。
+- **交接入口**。全文超出预算时，最近两条尚未陈旧的交接可显示为 `- [wk:export · work · 2h 前] [h8c://desk/codex:sample#id7]`。剩余空间按优先级恢复完整行。JSON 的 `sections.open_works_included` 含入口，`sections.open_works_compact` 仅计入口。用 `h8s_recall({"query":"wk:export"})` 在调用者可见域内取回完整摘要、下一步和锚点。worker 延续精简视图。static 与 delta 不引入本地出处。
+
 
 ---
 
@@ -373,6 +375,7 @@ Hook 的 stdin 标识原生会话。启动、初始化握手和工具列表都�
 
 ### 4. 各宿主客户端零侵入挂点与 Go 只读嵌入式包
 
+- **执行入口**。有期限的默认执行者、审查者和权限由实际创建任务的宿主读取已确认配置，在派单时应用当次覆盖并核对返回的实际参数。Spine 记录拍板、成立前提、期限和来源。模型名、角色映射、变量名与配额策略由宿主适配，详见[接入示例](../../examples/adapters/README.md)。全局原生守则和仓库约定维持各自来源。
 - **Claude Code / Codex / Google Antigravity**：`h8s setup` 为 Claude Code 和 Codex 挂载 `SessionStart` 与 `SubagentStart`，为 Antigravity 启用原生插件的 `SessionStart`，统一调用本地 `h8s hook <host>`，**不挂任何 `Stop` / `PostToolUse` 结束钩子**，零回合尾延迟。
 - **嵌入式 Go 包（严守单写者与两平面契约边界）**：仓库导出 `github.com/Hebi8/hebi8-spine/pkg/spine` 与 `pkg/opening`，供上层 Go 工作台进程内零子进程调用。
   - `pkg/spine` **仅读取 `snapshot.db` 的 10 张只读快照契约表**（`meta`、`core_files`、`slot_rules`、`open_works`、`trunk_nodes`、`event_notes`、`marks`、`threads`、`proposals`、`processed_ops`），**不耦合也不向外暴露** `core_diffs`、`session_bindings`、`episodes`、`tombstones` 四张编译器内部表；

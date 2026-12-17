@@ -69,6 +69,8 @@ h8s setup antigravity
 
 Use `--bin PATH` to select a stable executable path. Setup saves a one-time `.bak` beside each existing file it changes. Restart active CLI sessions to load the integration.
 
+For multiplexed hosts, configure [session and instance correlation](examples/adapters/README.md). A local stdio connection resolves both tools against its Hook context. An unbound connection without an operator-supplied read limit cannot recall. A successful `h8s_record` returns a local queue receipt. Compilation verifies the actual call before publishing a handoff or applying a decision. If a full opening shows a compact work entry, pass its work key as the query to `h8s_recall` for the complete handoff.
+
 ## Connect a Browser
 
 After initialization, run `h8s web` and open the printed loopback address. In a second terminal, run `h8s web --print-token` and paste the token into the inspector. Load [extension/](extension/) as an unpacked Chrome extension, then copy the pairing information from the inspector into the extension popup.
