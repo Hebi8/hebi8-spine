@@ -14,6 +14,8 @@
   let fallbackID, firstSeen;
   let offline = "连接中";
   let schedule;
+  let submitted;
+  const typed = new Map();
   const archive = Spine.archive(
     chat => send("sync", {chat}),
     error => capsule.status("归档" + error.message),
@@ -45,6 +47,8 @@
     const id = ++generation;
     if (type !== "route") override = undefined;
     if (type === "alias") {
+      submitted = undefined;
+      typed.clear();
       account = null;
       archive.reset();
       capsule.render(null, "切换中");
@@ -63,7 +67,11 @@
         return;
       }
       const changed = !old || ["account_key", "inject_mode", "scope", "domain"].some(k => old[k] !== route[k]);
-      if (old?.account_key !== route.account_key) archive.reset();
+      if (old?.account_key !== route.account_key) {
+        submitted = undefined;
+        typed.clear();
+        archive.reset();
+      }
       if (changed) override = undefined;
       account = current;
       resumeSubmit?.();
@@ -88,6 +96,8 @@
   }
 
   function identify(next) {
+    submitted = undefined;
+    typed.clear();
     signal = next;
     override = undefined;
     const id = ++generation;
@@ -105,6 +115,18 @@
   function sameUser() {
     const next = Spine.accountSignal(provider, location.pathname);
     return next.id === signal?.id && next.fallback === signal?.fallback;
+  }
+
+  // A Gemini permission choice can look exactly like a user bubble.
+  // Only an observed composer submission can authenticate a new turn.
+  function rememberSubmission(text, first = false) {
+    if (provider !== "gemini" || !account || staleHead || !sameUser()) return;
+    submitted = {
+      account: account.route.account_key,
+      thread: Spine.conversation(provider, location.pathname),
+      text: text.trim(), first,
+      previous: new Set(Spine.turns(provider).map(m => m.turn_key)),
+    };
   }
 
   // The menu changes intent only. Re-fetch the authorized opening at send time.
@@ -129,8 +151,13 @@
     const original = Spine.readEditor(target);
     const start = currentRoute();
     if (start !== routeURL || (!account && !sameUser())) scan();
-    if (!original.trim() || !Spine.firstTurn(provider, location.pathname, Spine.firstMessage(provider), sent)) return;
+    if (!original.trim()) return;
+    if (!Spine.firstTurn(provider, location.pathname, Spine.firstMessage(provider), sent)) {
+      rememberSubmission(original);
+      return;
+    }
     if (Spine.hasOpening(original) || (account && (!armed(account.route.inject_mode) || !sameUser()))) {
+      rememberSubmission(original, true);
       sent = true;
       updateRound();
       if (!account) capsule.status(offline);
@@ -192,13 +219,14 @@
     sent = true;
     updateRound();
     const submitter = button.isConnected ? button : Spine.sendButton(provider);
+    if (submitter) rememberSubmission(draft, true);
     submitter?.click();
   }
 
   function collect() {
     if (!account || staleHead || !document.body || currentRoute() !== routeURL) return;
     const streaming = Spine.streaming(provider);
-    const messages = streaming ? [] : Spine.turns(provider);
+    const messages = streaming && !submitted ? [] : Spine.turns(provider);
     let conversation = Spine.conversation(provider, path);
     if (!conversation && sent && messages.length) {
       // Give a newly created thread time to receive its canonical URL.
@@ -209,10 +237,37 @@
     }
     if (!conversation) return;
     const {account_key, label} = account.route;
-    archive.observe({
-      provider, account_key, account_label: label || "", conversation_id: conversation,
-      title: document.title, model: Spine.model(provider), messages,
-    }, streaming);
+    const meta = {provider, account_key, account_label: label || "", conversation_id: conversation,
+      title: document.title, model: Spine.model(provider)};
+    if (submitted && submitted.account === account_key && (!submitted.thread || submitted.thread === conversation) &&
+        !conversation.startsWith("temporary-") && sameUser()) {
+      const fresh = messages.filter(m => m.role === "user" && !submitted.previous.has(m.turn_key));
+      if (fresh.length && !fresh.at(-1).turn_key.startsWith("user:seq-")) {
+        const m = fresh.at(-1);
+        if (fresh.length === 1 && m.text.trim() === submitted.text) {
+          typed.set(m.turn_key, {text:m.text, first:submitted.first});
+          // A delayed streaming indicator cancels the normal archive timer.
+          // Send only the bound question independently of that timer.
+          const question = {...m, submitted:true, started:submitted.first};
+          const id = generation;
+          send("sync", {chat:{...meta, messages:[question], updated_at_ms:Date.now()}}).catch(error => {
+            if (id === generation && account?.route.account_key === account_key &&
+                Spine.conversation(provider, location.pathname) === conversation) capsule.status("归档" + error.message);
+          });
+        }
+        submitted = undefined;
+      }
+    }
+    if (typed.size) {
+      for (const m of messages) {
+        const proof = typed.get(m.turn_key);
+        if (proof && proof.text === m.text) {
+          m.submitted = true;
+          if (proof.first) m.started = true;
+        }
+      }
+    }
+    archive.observe({...meta, messages}, streaming);
   }
 
   function scan() {
@@ -225,6 +280,8 @@
     const navigated = routeURL !== currentRoute();
     const leavingThread = path && path !== location.pathname && Spine.conversation(provider, path);
     if (leavingThread) {
+      submitted = undefined;
+      typed.clear();
       staleHead = head;
     } else if (!staleHead && accountChanged && signal && (signal.id || signal.fallback !== next.fallback)) {
       // Re-rendering a profile control may briefly remove the same identity.

@@ -71,7 +71,11 @@ Use `--bin PATH` to select a stable executable path. Setup saves a one-time `.ba
 
 ## Connect a Browser
 
+The [Orbit Web Task prototype](examples/webtask/README.md) combines an independent Gemini browser, per-task permissions, cross-runner observation and the local h8c archive. Its offline demo uses disposable profiles and synthetic provider pages.
+
 After initialization, run `h8s web` and open the printed loopback address. In a second terminal, run `h8s web --print-token` and paste the token into the inspector. Load [extension/](extension/) as an unpacked Chrome extension, then copy the pairing information from the inspector into the extension popup.
+
+The optional [Gemini archive collector](docs/webchat.md) hands selected conversations to a local h8c node and can read late replies from the selected Gemini window on macOS. It is disabled by default.
 
 The [browser guide](extension/README.md) covers Gemini, ChatGPT and Claude account routing, archive-only transcripts, the local HTTP API, packaging and tests. New accounts default to manual injection and normal compilation. Switching injection off still archives conversations. Choose `archive_only` to keep an account out of compilation.
 

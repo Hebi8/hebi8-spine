@@ -3,6 +3,7 @@ module github.com/Hebi8/hebi8-spine
 go 1.27
 
 require (
+	github.com/ebitengine/purego v0.11.1
 	github.com/klauspost/compress v1.20.5
 	golang.org/x/sys v0.51.0
 	golang.org/x/text v0.45.0

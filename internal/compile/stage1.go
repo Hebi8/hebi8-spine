@@ -106,6 +106,7 @@ func runStage1(
 
 	// 1. Forgotten Tombstone In-Place Redaction via Reader.ScanForgotten.
 	var readers []source.Reader
+	legacyOwners := make(map[string]bool)
 	if primary != nil {
 		redactedCount, err := processForgotten(ctx, w, paths, primary, watermarks, nowMs, opts.DryRun, res)
 		if err != nil {
@@ -117,7 +118,25 @@ func runStage1(
 		}
 		readers = append(readers, primary)
 		if primary.SourceID() == "h8c" {
-			readers = append(readers, source.NewJSONLReader(paths.WebChatsDir()).WithWebRoutes(cfg))
+			// A previously compiled JSONL session already owns notes and
+			// watermarks. Keep its original reader until an explicit migration.
+			local := *cfg
+			local.WebArchives = nil
+			for _, a := range cfg.WebArchives {
+				if !a.NewOnly {
+					key := "jsonl:" + source.WebLocator(a)
+					_, exists, err := loadFirstEpisode(ctx, w.DB(), "jsonl", "local", key)
+					if err != nil {
+						return stateChanged, err
+					}
+					if exists {
+						legacyOwners[a.Key()] = true
+						continue
+					}
+				}
+				local.WebArchives = append(local.WebArchives, a)
+			}
+			readers = append(readers, source.NewJSONLReader(paths.WebChatsDir()).WithWebRoutes(&local))
 		}
 	}
 
@@ -137,6 +156,9 @@ func runStage1(
 		}
 
 		for _, cand := range candidates {
+			if legacyOwners[cand.Ref.SessionKey] {
+				continue
+			}
 			if ctx.Err() != nil {
 				return stateChanged, ctx.Err()
 			}
@@ -164,7 +186,7 @@ func runStage1(
 				// can share its last timestamp with a suffix deferred by rate limiting.
 				wm, hasWM := watermarks.Get(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey)
 				if hasWM && cand.UpdatedAtMs <= wm.UpdatedAtMs && cand.MessageCount == wm.MessageCount &&
-					(cand.Web == nil || cand.Web.Revision == prev.ContentRev) {
+					(cand.Web == nil || cand.Web.Revision == 0 || cand.Web.Revision == prev.ContentRev) {
 					continue
 				}
 			}

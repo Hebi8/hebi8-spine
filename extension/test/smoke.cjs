@@ -414,6 +414,38 @@ async function smoke(dir) {
     assert.equal((await state()).accounts.length,4);
     await require("./current.cjs")({ctx, archive, state, until, shadow, bubbleNodes});
 
+    await chat.goto("https://gemini.google.com/u/2/app/late");
+    await until(async () => (await shadow(chat))?.includes("general"), "Gemini late reply");
+    await chat.evaluate(() => {
+      document.getElementById("submit").onclick = () => {
+        turn(true, document.querySelector(".ql-editor").innerText);
+        document.querySelector("user-query").dataset.messageId = "typed";
+        turn(false, "partial");
+        document.querySelector("model-response").dataset.messageId = "answer";
+        const stop = document.createElement("button");
+        stop.className = "stop-button";
+        stop.textContent = "Stop";
+        document.body.append(stop);
+      };
+    });
+    const lateRows = () => archive().filter(m => m.conversation_id === "late");
+    await chat.locator(".ql-editor").fill("Keep this draft");
+    await chat.locator(".ql-editor").press("Enter");
+    await until(() => lateRows().length === 1, "submitted question while streaming");
+    assert.equal(lateRows()[0].submitted, true);
+    assert.equal(lateRows()[0].text, "Keep this draft");
+    await chat.evaluate(() => {
+      document.querySelector("model-response").textContent = "complete";
+      document.querySelector(".stop-button").remove();
+      turn(true, "Allow once");
+      document.querySelector("main").lastChild.dataset.messageId = "card";
+    });
+    await until(() => lateRows().length === 3, "final reply and permission bubble");
+    assert.deepEqual(lateRows().map(m => [m.text, !!m.submitted]), [
+      ["Keep this draft", true], ["complete", false], ["Allow once", false],
+    ]);
+    console.log("Gemini question survives streaming and permission bubble has no authorship");
+
     await chat.goto("https://chatgpt.com/c/mobile");
     await chat.evaluate(() => {
       turn(true,"from mobile");

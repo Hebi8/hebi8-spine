@@ -30,6 +30,7 @@ const (
 type H8CReader struct {
 	sockPath string
 	client   *http.Client
+	routes   *config.Config
 }
 
 // NewH8CReader constructs a pure-Go Unix Domain Socket adapter for h8c control.sock.
@@ -56,6 +57,34 @@ func NewH8CReader(sockPath string) *H8CReader {
 			Timeout:   30 * time.Second,
 		},
 	}
+}
+
+// WithWebRoutes restricts imported web sessions to explicitly enrolled
+// node/key pairs. Ordinary CLI sessions are unchanged.
+func (r *H8CReader) WithWebRoutes(cfg *config.Config) *H8CReader {
+	copy := *r
+	copy.routes = cfg
+	return &copy
+}
+
+func (r *H8CReader) webLens(ref SessionRef) (*WebLens, error) {
+	if r.routes != nil {
+		for _, a := range r.routes.WebArchives {
+			if !a.Matches(ref.NodeID, ref.SessionKey) {
+				continue
+			}
+			route := r.routes.WebRoute(a.Provider, a.AccountKey)
+			if route.CompilePolicy == "archive_only" {
+				break
+			}
+			scope, domain, err := route.Lens(r.routes)
+			if err != nil {
+				return nil, err
+			}
+			return &WebLens{Scope: scope, Domain: domain}, nil
+		}
+	}
+	return nil, ErrSessionUnavailable
 }
 
 // SockPath returns the resolved Unix Domain Socket path.
@@ -152,7 +181,18 @@ func (r *H8CReader) ScanCandidates(ctx context.Context, sinceUnixMs int64) ([]Se
 			return nil, fmt.Errorf("decode h8c /v1/sessions: %w", err)
 		}
 		for _, e := range listing.Sessions {
-			out = append(out, entryToCandidate(e))
+			candidate := entryToCandidate(e)
+			if strings.HasPrefix(candidate.Ref.SessionKey, "webchat:") {
+				lens, err := r.webLens(candidate.Ref)
+				if err == ErrSessionUnavailable {
+					continue
+				}
+				if err != nil {
+					return nil, err
+				}
+				candidate.Web = lens
+			}
+			out = append(out, candidate)
 		}
 		if listing.Next == "" {
 			break
@@ -173,6 +213,12 @@ func (r *H8CReader) ScanCandidates(ctx context.Context, sinceUnixMs int64) ([]Se
 func (r *H8CReader) LoadMessages(ctx context.Context, ref SessionRef, afterMsgID int64, fromSeq int64) (MessageBatch, error) {
 	if strings.TrimSpace(ref.SessionKey) == "" {
 		return MessageBatch{}, fmt.Errorf("h8c load messages: empty session_key")
+	}
+	web := strings.HasPrefix(ref.SessionKey, "webchat:")
+	if web {
+		if _, err := r.webLens(ref); err != nil {
+			return MessageBatch{}, err
+		}
 	}
 	nodeParam := strings.TrimSpace(ref.NodeID)
 	if nodeParam == "" {
@@ -255,6 +301,15 @@ func (r *H8CReader) LoadMessages(ctx context.Context, ref SessionRef, afterMsgID
 			}
 
 			for _, m := range rd.Messages {
+				if web {
+					// Permission UI, unverified prompts and process events stay in h8c.
+					if m.Kind != "text" || (m.Role != "user" && m.Role != "assistant") {
+						continue
+					}
+					if m.Truncated {
+						return MessageBatch{Incomplete: true}, ErrSessionIncomplete
+					}
+				}
 				allMsgs = append(allMsgs, RawMessage{
 					ID:           m.ID,
 					Seq:          m.Seq,

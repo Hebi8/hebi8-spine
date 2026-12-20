@@ -248,6 +248,7 @@ type Config struct {
 	Sync          SyncConfig          `json:"sync,omitempty"`
 	Web           WebConfig           `json:"web,omitempty"`
 	WebAccounts   []WebAccount        `json:"web_accounts,omitempty"`
+	WebArchives   []WebArchive        `json:"web_archives,omitempty"`
 }
 
 // DefaultQuotas returns the specification v2 default quota table (doc 01 §III.1).

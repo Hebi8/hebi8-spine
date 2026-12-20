@@ -1,6 +1,7 @@
 package source
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"crypto/rand"
@@ -8,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -47,6 +49,8 @@ type WebMessage struct {
 	Role      string `json:"role"`
 	Text      string `json:"text"`
 	TimeMs    int64  `json:"time_ms,omitempty"`
+	Submitted bool   `json:"submitted,omitempty"`
+	Started   bool   `json:"started,omitempty"`
 }
 
 func (m WebMessage) key() string {
@@ -74,15 +78,19 @@ func (id *WebID) UnmarshalJSON(b []byte) error {
 // An on-disk id is a stable, 1-based line number. turn_key holds the
 // provider's identity even when a streaming answer changes in place.
 type webLine struct {
+	LocalOnly   bool   `json:"local_only,omitempty"`
+	ArchiveNode string `json:"archive_node,omitempty"`
 	WebChatMeta
-	ID      int64  `json:"id"`
-	TurnKey string `json:"turn_key"`
-	Seq     int64  `json:"seq"`
-	Role    string `json:"role"`
-	Text    string `json:"text"`
-	Time    int64  `json:"time"`
-	Scope   string `json:"scope_hint"`
-	Domain  string `json:"domain_hint"`
+	ID        int64  `json:"id"`
+	TurnKey   string `json:"turn_key"`
+	Seq       int64  `json:"seq"`
+	Role      string `json:"role"`
+	Text      string `json:"text"`
+	Time      int64  `json:"time"`
+	Submitted bool   `json:"submitted,omitempty"`
+	Occurred  int64  `json:"occurred_ms,omitempty"`
+	Scope     string `json:"scope_hint"`
+	Domain    string `json:"domain_hint"`
 }
 
 var plainSegment = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,119}$`)
@@ -123,6 +131,20 @@ func (chat WebChat) Validate() error {
 // SyncWebChat serializes read/merge/write across tabs and bridge processes.
 // Only an edit replaces the file. A pure suffix is one O_APPEND write.
 func SyncWebChat(paths config.Paths, cfg *config.Config, chat WebChat) (int, error) {
+	return syncWebChat(paths, cfg, chat, "")
+}
+
+// SyncTaskChat can register a new first turn or replay that exact submission.
+// A control-plane retry must not relabel an unverified transcript or edit a
+// question that was subsequently changed in a regular browser.
+func SyncTaskChat(paths config.Paths, cfg *config.Config, chat WebChat, origin string) (int, error) {
+	if origin == "" || len(chat.Messages) == 0 || !chat.Messages[0].Started || !chat.Messages[0].Submitted {
+		return 0, ErrSessionUnavailable
+	}
+	return syncWebChat(paths, cfg, chat, origin)
+}
+
+func syncWebChat(paths config.Paths, cfg *config.Config, chat WebChat, origin string) (int, error) {
 	if err := chat.Validate(); err != nil {
 		return 0, err
 	}
@@ -165,6 +187,20 @@ func SyncWebChat(paths config.Paths, cfg *config.Config, chat WebChat) (int, err
 		index[line.TurnKey] = len(lines)
 		lines = append(lines, line)
 	}
+	if origin != "" && len(lines) > 0 {
+		prev, m := lines[0], chat.Messages[0]
+		if prev.ArchiveNode != origin || !prev.Submitted || prev.LocalOnly || prev.TurnKey != m.key() || prev.Text != m.Text || prev.Role != "user" || prev.AccountKey != chat.AccountKey || prev.ConversationID != chat.ConversationID {
+			return 0, ErrSessionUnavailable
+		}
+		// A regular browser may already have supplied the canonical reply.
+		// Keep that version and never append a second answer for an old replay.
+		if len(chat.Messages) > 1 && len(lines) > 1 {
+			if lines[1].Role != "assistant" || lines[1].TurnKey != chat.Messages[1].key() || lines[1].LocalOnly {
+				return 0, ErrSessionUnavailable
+			}
+			chat.Messages = chat.Messages[:1]
+		}
+	}
 	firstNew := len(lines)
 	direct := useWindowSeq(lines, chat.Messages)
 	replace := firstNew == 0 || !bytes.HasSuffix(data, []byte{'\n'})
@@ -179,14 +215,25 @@ func SyncWebChat(paths config.Paths, cfg *config.Config, chat WebChat) (int, err
 			lines = append(lines, webLine{})
 		}
 		prev := lines[i]
+		submitted := chat.Provider == "gemini" && m.Role == "user" && m.Submitted
+		var occurred int64
+		if chat.Provider == "gemini" {
+			occurred = m.TimeMs
+		}
 		if exists {
+			if prev.Text == m.Text {
+				submitted = submitted || prev.Submitted
+			}
+			if occurred == 0 {
+				occurred = prev.Occurred
+			}
 			if prev.Role != m.Role {
 				return 0, fmt.Errorf("turn changed role")
 			}
 			if !direct {
 				m.Seq = prev.Seq
 			}
-			if prev.Text == m.Text && prev.Seq == m.Seq {
+			if prev.Text == m.Text && prev.Seq == m.Seq && prev.Submitted == submitted {
 				continue
 			}
 			if chat.UpdatedAtMs > 0 && chat.UpdatedAtMs < prev.UpdatedAtMs {
@@ -204,7 +251,17 @@ func SyncWebChat(paths config.Paths, cfg *config.Config, chat WebChat) (int, err
 		if at == 0 {
 			at = now
 		}
-		row := webLine{WebChatMeta: chat.WebChatMeta, ID: int64(i + 1), TurnKey: key, Seq: m.Seq, Role: m.Role, Text: m.Text, Time: at, Scope: scope, Domain: domain}
+		row := webLine{
+			WebChatMeta: chat.WebChatMeta, ID: int64(i + 1), TurnKey: key, Seq: m.Seq, Role: m.Role,
+			Text: m.Text, Time: at, Scope: scope, Domain: domain, Submitted: submitted, Occurred: occurred,
+		}
+		row.LocalOnly = prev.LocalOnly || chat.Provider == "gemini" && route.CompilePolicy == "archive_only"
+		row.ArchiveNode = prev.ArchiveNode
+		if i == 0 && !exists && m.Started && submitted && route.CompilePolicy == "compile" && !strings.HasPrefix(chat.ConversationID, "temporary-") {
+			if a, ok := cfg.WebArchiveFor(chat.Provider, chat.AccountKey, chat.ConversationID); ok && a.NewOnly {
+				row.ArchiveNode = a.NodeID
+			}
+		}
 		if row.UpdatedAtMs == 0 {
 			row.UpdatedAtMs = at
 		}
@@ -355,4 +412,115 @@ func orderWebMessages(msgs []RawMessage) {
 			msgs[i].Seq = msgs[i-1].Seq + 1
 		}
 	}
+}
+
+// ArchivedTurn retains the original JSONL line identity across viewport
+// reordering. Time in old files can be the capture time, not the turn time.
+type ArchivedTurn struct {
+	TurnKey, Role, Text, Legacy string
+	Submitted, LocalOnly        bool
+	Observed, Occurred, Seq     int64
+}
+
+func WebLocator(a config.WebArchive) string {
+	return filepath.ToSlash(filepath.Join(a.Provider, webSegment(a.AccountKey), webSegment(a.ConversationID)+".jsonl"))
+}
+
+// ReadArchivedTurns takes a consistent, explicitly enrolled snapshot. Do not
+// deliver a mixed thread or advance a checkpoint past an unfinished write.
+func ReadArchivedTurns(paths config.Paths, a config.WebArchive) ([]ArchivedTurn, error) {
+	fl, err := lock.AcquireExclusive(filepath.Join(paths.DataDir, "webchats.lock"))
+	if err != nil {
+		return nil, err
+	}
+	defer fl.Close()
+	root, err := os.OpenRoot(paths.WebChatsDir())
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	rel := WebLocator(a)
+	data, err := root.ReadFile(rel)
+	if err != nil {
+		return nil, err
+	}
+	var turns []ArchivedTurn
+	for line := range bytes.Lines(data) {
+		var row webLine
+		if line[len(line)-1] != '\n' || json.Unmarshal(line, &row) != nil || row.Provider != a.Provider || row.AccountKey != a.AccountKey || row.ConversationID != a.ConversationID || row.TurnKey == "" {
+			return nil, ErrSessionIncomplete
+		}
+		if len(turns) == 0 && a.NewOnly && row.ArchiveNode != a.NodeID {
+			return nil, ErrSessionUnavailable
+		}
+		turns = append(turns, ArchivedTurn{TurnKey: row.TurnKey, Role: row.Role, Text: row.Text, Submitted: row.Submitted, LocalOnly: row.LocalOnly,
+			Observed: row.UpdatedAtMs, Occurred: row.Occurred, Seq: row.Seq, Legacy: fmt.Sprintf("%s#L%d", JSONLAnchorPrefix(rel), len(turns)+1)})
+	}
+	slices.SortStableFunc(turns, func(a, b ArchivedTurn) int { return cmp.Compare(a.Seq, b.Seq) })
+	return turns, nil
+}
+
+// EnrolledArchives resolves new_only from the sticky marker written on a
+// new chat's first line. An old file edited or re-opened today never qualifies.
+func EnrolledArchives(paths config.Paths, cfg *config.Config) ([]config.WebArchive, error) {
+	var out []config.WebArchive
+	for _, a := range cfg.WebArchives {
+		if !a.NewOnly {
+			out = append(out, a)
+			continue
+		}
+		if cfg.WebRoute(a.Provider, a.AccountKey).CompilePolicy == "archive_only" {
+			continue
+		}
+		chats, err := newArchives(paths, cfg, a)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		out = append(out, chats...)
+	}
+	return out, nil
+}
+
+func newArchives(paths config.Paths, cfg *config.Config, a config.WebArchive) ([]config.WebArchive, error) {
+	root, err := os.OpenRoot(paths.WebChatsDir())
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	dir := filepath.Join(a.Provider, webSegment(a.AccountKey))
+	files, err := fs.ReadDir(root.FS(), filepath.ToSlash(dir))
+	if err != nil {
+		return nil, err
+	}
+	var out []config.WebArchive
+	for _, f := range files {
+		if !f.Type().IsRegular() || !strings.HasSuffix(f.Name(), ".jsonl") {
+			continue
+		}
+		file, err := root.Open(filepath.Join(dir, f.Name()))
+		if err != nil {
+			return nil, err
+		}
+		raw, err := bufio.NewReader(file).ReadBytes('\n')
+		file.Close()
+		if err != nil {
+			continue
+		}
+		var head struct {
+			WebChatMeta
+			ArchiveNode string `json:"archive_node"`
+		}
+		if json.Unmarshal(raw, &head) != nil || head.ArchiveNode != a.NodeID || head.AccountKey != a.AccountKey || head.Provider != a.Provider {
+			continue
+		}
+		if config.ValidateWebIdentity(a.Provider, head.ConversationID) != nil || webSegment(head.ConversationID)+".jsonl" != f.Name() {
+			return nil, ErrSessionIncomplete
+		}
+		owner, _ := cfg.WebArchiveFor(a.Provider, a.AccountKey, head.ConversationID)
+		if owner.NewOnly {
+			owner.ConversationID = head.ConversationID
+			out = append(out, owner)
+		}
+	}
+	return out, nil
 }

@@ -60,6 +60,8 @@ func (r *JSONLReader) recordWarning(msg string) {
 }
 
 type jsonlRecord struct {
+	LocalOnly   bool   `json:"local_only,omitempty"`
+	ArchiveNode string `json:"archive_node,omitempty"`
 	WebChatMeta
 	ID           int64      `json:"id,omitempty"`
 	Seq          *int64     `json:"seq,omitempty"`
@@ -263,7 +265,7 @@ func (r *JSONLReader) readFile(relPath, fullPath string) (SessionCandidate, []Ra
 				if rec.AccountKey != "" && rec.ConversationID != "" && rec.Provider != "" {
 					if r.routes != nil && web == nil {
 						route := r.routes.WebRoute(rec.Provider, rec.AccountKey)
-						if route.CompilePolicy == "archive_only" {
+						if a, owned := r.routes.WebArchiveFor(rec.Provider, rec.AccountKey, rec.ConversationID); (owned && !a.NewOnly) || rec.ArchiveNode != "" || route.CompilePolicy == "archive_only" {
 							return SessionCandidate{}, nil, nil
 						}
 						scope, domain, err := route.Lens(r.routes)
@@ -275,6 +277,13 @@ func (r *JSONLReader) readFile(relPath, fullPath string) (SessionCandidate, []Ra
 					app = rec.Provider
 					if rec.UpdatedAtMs >= updatedMs {
 						title, model, updatedMs = rec.Title, rec.Model, rec.UpdatedAtMs
+					}
+				}
+				if web != nil && rec.LocalOnly {
+					// Preserve the pre-existing local-only reader's policy switch.
+					// Enrolling a route later cannot backfill private rows via h8c.
+					if _, enrolled := r.routes.WebArchiveFor(rec.Provider, rec.AccountKey, rec.ConversationID); enrolled {
+						continue
 					}
 				}
 				if rec.Scope == "" {

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,53 @@ const DefaultWebListen = "127.0.0.1:17880"
 type WebConfig struct {
 	Listen    string `json:"listen,omitempty"`
 	TokenFile string `json:"token_file,omitempty"`
+}
+
+// WebArchive pins one conversation or newly submitted chats to one origin. It is
+// independent of account discovery and cannot be enabled by the extension.
+type WebArchive struct {
+	Provider       string `json:"provider"`
+	AccountKey     string `json:"account_key"`
+	ConversationID string `json:"conversation_id,omitempty"`
+	NewOnly        bool   `json:"new_only,omitempty"`
+	NodeID         string `json:"node_id"`
+}
+
+// A compiler on a different node can resolve the account lens without
+// replicating raw account names, thread IDs or an enrollment index.
+func (a WebArchive) prefix() string {
+	sum := sha256.Sum256([]byte(a.Provider + "\x00" + a.AccountKey))
+	return fmt.Sprintf("webchat:%x", sum[:16])
+}
+
+func (a WebArchive) Key() string {
+	sum := sha256.Sum256([]byte(a.ConversationID))
+	return fmt.Sprintf("%s%x", a.prefix(), sum[:16])
+}
+
+func (a WebArchive) Matches(node, key string) bool {
+	if node != a.NodeID {
+		return false
+	}
+	if a.NewOnly {
+		return len(key) == len("webchat:")+64 && strings.HasPrefix(key, a.prefix())
+	}
+	return key == a.Key()
+}
+
+func (c *Config) WebArchiveFor(provider, account, thread string) (WebArchive, bool) {
+	var opt WebArchive
+	for _, a := range c.WebArchives {
+		if a.Provider != provider || a.AccountKey != account {
+			continue
+		}
+		if a.NewOnly {
+			opt = a
+		} else if a.ConversationID == thread {
+			return a, true
+		}
+	}
+	return opt, opt.NewOnly
 }
 
 type WebAccount struct {
@@ -74,6 +122,20 @@ func (c *Config) validateWeb() error {
 		if err := ValidateWebListen(c.Web.Listen); err != nil {
 			return err
 		}
+	}
+	owners := map[string]bool{}
+	origins := map[string]string{}
+	for i, a := range c.WebArchives {
+		if node := origins[a.prefix()]; node != "" && node != a.NodeID {
+			return fmt.Errorf("web_archives[%d]: one h8c origin per account", i)
+		}
+		origins[a.prefix()] = a.NodeID
+		if c.Source.Driver != "h8c" || a.Provider != "gemini" || ValidateWebIdentity(a.Provider, a.AccountKey) != nil ||
+			(a.NewOnly && a.ConversationID != "") || (!a.NewOnly && ValidateWebIdentity(a.Provider, a.ConversationID) != nil) || ValidateWebIdentity(a.Provider, a.NodeID) != nil ||
+			strings.HasPrefix(a.ConversationID, "temporary-") || owners[a.Key()] {
+			return fmt.Errorf("web_archives[%d]: expected a Gemini account, an h8c node and either new_only or a unique conversation", i)
+		}
+		owners[a.Key()] = true
 	}
 	seen := map[[2]string]bool{}
 	for i, a := range c.WebAccounts {

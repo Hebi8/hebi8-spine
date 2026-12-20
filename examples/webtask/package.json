@@ -1,0 +1,14 @@
+{
+  "name": "spine-webtask-bridge",
+  "private": true,
+  "version": "0.1.0",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "test": "node --test browser.test.cjs",
+    "e2e": "node demo.cjs",
+    "demo": "node demo.cjs --serve"
+  },
+  "dependencies": {
+    "playwright": "1.66.1"
+  }
+}
