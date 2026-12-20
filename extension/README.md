@@ -1,5 +1,7 @@
 # Spine 网页接入
 
+[Gemini 网站与 Mac 客户端实测](../docs/webtask/clients.md) · [三仓接手指南](../docs/webtask/README.md)
+
 在 Gemini、ChatGPT 和 Claude 中按登录账号选择开局透镜。网页原片保存在运行 `h8s web` 的机器上。启用注入后，开局内容会成为用户首条消息的一部分，随问题发给所选平台。
 
 ## 配对

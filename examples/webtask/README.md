@@ -1,5 +1,7 @@
 # Orbit 里的 Gemini Web 任务
 
+[三仓版本、截图与验收清单](../../docs/webtask/README.md) · [网站与 Mac 客户端实测](../../docs/webtask/clients.md)
+
 打开 Orbit 的「新建线程 → Web 任务」。选设备和审批方式，填写正文，点「核对账号和开场」。确认目标账号、开场字数、是否回流 h8c 后，再选「发送任务」。启动真实任务会将正文和勾选的开场发给 Google。
 
 本目录包含独立浏览器执行端、完全本地的提供方样例、模型样例和多进程验收。配合支持 `webtask.v1` 的 Orbit Hub/Runner 和支持 `--webchat` 的 h8c 使用。已经安装的旧版 Orbit 不会自动多出入口。这个实现没有安装登录启动项，也不要求更换日常浏览器插件。
@@ -9,6 +11,7 @@
 预构建 Mac 演示包见 [双击启动与自动验收](DEMO.md)。从源码运行需要 Go、Node.js 22 或以上、pnpm 和三个项目的联动分支。以下在 Spine 仓库根目录执行，`ORBIT_SOURCE` 和 `H8C_SOURCE` 指向对应源码目录。
 
 ```sh
+if [ "$(uname -s)" = Darwin ]; then export TMPDIR=/private/tmp; fi
 export ORBIT_TEST_BIN="$ORBIT_SOURCE/bin"
 export H8C_TEST_BIN="$PWD/bin/h8c"
 export H8S_TEST_BIN="$PWD/bin/h8s"

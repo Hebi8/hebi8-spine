@@ -1,5 +1,9 @@
 # hebi8/spine (`h8s`)
 
+**[Gemini Web Task · 实验分支交接](docs/webtask/README.md)** · [网站、Mac 客户端与调查笔记](docs/webtask/clients.md) · [从源码运行](examples/webtask/README.md)
+
+This branch preserves a three-repository prototype. Start with the handoff above. The release installer below tracks the main project and does not install this experiment.
+
 Universal Subject & Continuity Structure Layer between immutable session streams (such as `h8c`) and temporary compute shells (coding CLIs, multi-machine workbenches, and different underlying models).
 
 Single pure-Go (`CGO_ENABLED=0`) binary `h8s` + read-only embeddable Go packages. Zero-copy provenance anchors, bounded anti-entropy folding, mechanism-keyed intuition marks, collision-driven three-ring self-iteration (zero idle wake), `< 20ms` offline local snapshot opening, zero-port SSH `stdio-sync`, and configurable profiles (`companion`, `craft`, `custom`).
