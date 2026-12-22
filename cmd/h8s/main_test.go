@@ -48,10 +48,12 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	}
 
 	// 2. record rule + handoff + note with --apply
-	if _, err := execCLI("", "record", "rule",
+	if out, err := execCLI("", "record", "rule",
 		"--slot-key", "rl:no-push", "--category", "redline", "--domain", "work",
 		"--statement", "未经确认禁止推送远端", "--apply"); err != nil {
 		t.Fatalf("record rule: %v", err)
+	} else if !strings.HasPrefix(out, "applied rule ") {
+		t.Fatalf("missing applied receipt: %s", out)
 	}
 	if _, err := execCLI("", "record", "note",
 		"--scope", "repo:acme/sync-bus", "--domain", "work",

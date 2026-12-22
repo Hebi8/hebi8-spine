@@ -277,7 +277,7 @@ VALUES
 		Statement: "未经明确确认禁止强推远端分支", AuthorityAnchor: "h8c://desk/claude-code:mcp-quote@t1796399998500", DecidedAt: nowMs - 1500,
 	})
 	writeInbox(outbox.Op{
-		V: 1, OpID: "op_mcp_quote", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		V: 1, OpID: fixtureID("op_mcp_quote"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 		NodeID: "node01", SessionKey: "claude-code:mcp-quote", CreatedAt: nowMs - 1500,
 		HumanQuote: "绝对禁止强制推送远端分支", Payload: mcpRulePayload,
 	}, nowMs-1500)
@@ -288,7 +288,7 @@ VALUES
 		Anchors: []string{"h8c://desk/claude-code:mcp-short@t1796399998500"}, AuthorityAnchor: "h8c://desk/claude-code:mcp-short@t1796399998500",
 	})
 	writeInbox(outbox.Op{
-		V: 1, OpID: "op_mcp_short", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+		V: 1, OpID: fixtureID("op_mcp_short"), Kind: outbox.KindNote, Origin: outbox.OriginMCP,
 		NodeID: "node01", SessionKey: "claude-code:mcp-short", CreatedAt: nowMs - 1500,
 		HumanQuote: "同意", Payload: mcpShortPayload,
 	}, nowMs-1500)
@@ -298,7 +298,7 @@ VALUES
 		Statement: "未经授权擅自添加规则", AuthorityAnchor: "h8c://desk/claude-code:mcp-unauth@t1796399999000", DecidedAt: nowMs - 1000,
 	})
 	writeInbox(outbox.Op{
-		V: 1, OpID: "op_mcp_unauth", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		V: 1, OpID: fixtureID("op_mcp_unauth"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 		NodeID: "node01", SessionKey: "claude-code:mcp-unauth", CreatedAt: nowMs - 1000,
 		HumanQuote: "我批准这条红线", Payload: mcpUnauthPayload,
 	}, nowMs-1000)
@@ -314,6 +314,9 @@ VALUES
 	}, nowMs-7*3600*1000) // received_at > 6h ago
 
 	// Run Stage 0 only!
+	addRecordCall(t, paths, fs, "op_mcp_quote", "claude-code:mcp-quote")
+	addRecordCall(t, paths, fs, "op_mcp_short", "claude-code:mcp-short")
+	addRecordCall(t, paths, fs, "op_mcp_unauth", "claude-code:mcp-unauth")
 	res, err := compile.Run(ctx, paths, cfg, compile.Options{
 		Stage0Only: true,
 		NowMs:      nowMs,
@@ -391,14 +394,18 @@ VALUES
 		t.Fatalf("unexpected short backbound note: quote=%q auth=%q anchors=%s", noteQuote, noteAuth, noteAnchors)
 	}
 
-	// Verify rejected MCP ops recorded with missing_human_authority
-	for _, opID := range []string{"op_mcp_unauth", "op_mcp_expired"} {
+	// Verify timeout and missing authority have distinct terminal reasons.
+	for _, opID := range []string{fixtureID("op_mcp_unauth"), "op_mcp_expired"} {
 		var status, reason string
 		if err := w2.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = ?`, opID).Scan(&status, &reason); err != nil {
 			t.Fatalf("missing processed_ops for %s: %v", opID, err)
 		}
-		if status != "rejected" || reason != "missing_human_authority" {
-			t.Fatalf("expected %s rejected/missing_human_authority, got %s/%s", opID, status, reason)
+		wantReason := "missing_human_authority"
+		if opID == "op_mcp_expired" {
+			wantReason = "source_verification_timeout"
+		}
+		if status != "rejected" || reason != wantReason {
+			t.Fatalf("expected %s rejected/%s, got %s/%s", opID, wantReason, status, reason)
 		}
 	}
 }
@@ -1228,13 +1235,14 @@ func TestB4MCPBackbindRejectsEmptyQuoteOnLongHumanTurn(t *testing.T) {
 		Statement: "禁止自动合并", AuthorityAnchor: "h8c://desk/claude-code:mcp-long-empty@t1796599999000", DecidedAt: nowMs - 1000,
 	})
 	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-		V: 1, OpID: "op_mcp_empty_quote_long", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		V: 1, OpID: fixtureID("op_mcp_empty_quote_long"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 		NodeID: "nb4", SessionKey: "claude-code:mcp-long-empty", CreatedAt: nowMs - 1000,
 		HumanQuote: "", Payload: rulePayload,
 	}, nowMs-1000); err != nil {
 		t.Fatal(err)
 	}
 
+	addRecordCall(t, paths, fs, "op_mcp_empty_quote_long", "claude-code:mcp-long-empty")
 	res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
 	if err != nil {
 		t.Fatalf("stage0: %v", err)
@@ -1249,7 +1257,7 @@ func TestB4MCPBackbindRejectsEmptyQuoteOnLongHumanTurn(t *testing.T) {
 	}
 	defer w.Close()
 	var status, reason string
-	if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = 'op_mcp_empty_quote_long'`).Scan(&status, &reason); err != nil {
+	if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = ?`, fixtureID("op_mcp_empty_quote_long")).Scan(&status, &reason); err != nil {
 		t.Fatal(err)
 	}
 	if status != "rejected" || reason != "missing_human_authority" {
@@ -1333,7 +1341,7 @@ VALUES ('h8c', 'nupg01', 'claude-code:worker-to-interactive', 0, 1, 1, 2, ?, 1, 
 		Statement: "等待原片的 MCP 偏好", AuthorityAnchor: "h8c://desk/claude-code:mcp-waiting@t1796630000000", DecidedAt: nowMs - 1000,
 	})
 	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-		V: 1, OpID: "op_mcp_waiting", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		V: 1, OpID: "op_mcp_waiting", Caller: fixtureCaller(), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 		NodeID: "nwait", SessionKey: "claude-code:mcp-waiting", CreatedAt: nowMs - 1000, HumanQuote: "确认偏好", Payload: pendingMCPPayload,
 	}, nowMs-1000); err != nil {
 		t.Fatal(err)
@@ -1480,7 +1488,7 @@ VALUES ('h8c', 'nupg01', 'claude-code:worker-to-interactive', 0, 1, 1, 2, ?, 1, 
 func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("placeholder_unique_quote_and_short_dual_anchor", func(t *testing.T) {
+	t.Run("placeholder_unique_receipt_and_short_dual_anchor", func(t *testing.T) {
 		paths, cfg := setupTestEnv(t)
 		nowMs := int64(1796700000000)
 
@@ -1509,7 +1517,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			Statement: "热路径绝对禁止发起远端网络请求", AuthorityAnchor: "h8c://desk/mcp:default@t1796699998500", DecidedAt: nowMs - 1500,
 		})
 		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-			V: 1, OpID: "op_ph_rule", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			V: 1, OpID: fixtureID("op_ph_rule"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 			NodeID: "n10", SessionKey: "mcp:default", CreatedAt: nowMs - 1500,
 			HumanQuote: "热路径绝对禁止发起任何远端网络请求", Payload: rulePayload,
 		}, nowMs-1500); err != nil {
@@ -1522,13 +1530,15 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			Anchors: []string{"h8c://desk/mcp:default@t1796699998600"}, AuthorityAnchor: "h8c://desk/mcp:default@t1796699998600",
 		})
 		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-			V: 1, OpID: "op_ph_short_note", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			V: 1, OpID: fixtureID("op_ph_short_note"), Kind: outbox.KindNote, Origin: outbox.OriginMCP,
 			NodeID: "n10", SessionKey: "mcp:default", CreatedAt: nowMs - 1400,
 			HumanQuote: "就这么定", Payload: notePayload,
 		}, nowMs-1400); err != nil {
 			t.Fatal(err)
 		}
 
+		addRecordCall(t, paths, fs, "op_ph_rule", "claude-code:real-quote")
+		addRecordCall(t, paths, fs, "op_ph_short_note", "codex:real-short")
 		res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
 		if err != nil {
 			t.Fatalf("stage0: %v", err)
@@ -1601,13 +1611,14 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			Statement: "导出快照前必须校验十表清单与外键完整性", AuthorityAnchor: "h8c://desk/claude-code:sessB@t1796709998500", DecidedAt: nowMs - 1500,
 		})
 		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-			V: 1, OpID: "op_wrong_guess", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			V: 1, OpID: fixtureID("op_wrong_guess"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 			NodeID: "n11", SessionKey: "claude-code:sessB", CreatedAt: nowMs - 1500,
 			HumanQuote: "导出快照前必须校验十表清单与外键完整性", Payload: rulePayload,
 		}, nowMs-1500); err != nil {
 			t.Fatal(err)
 		}
 
+		addRecordCall(t, paths, fs, "op_wrong_guess", "claude-code:sessA")
 		res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
 		if err != nil {
 			t.Fatalf("stage0: %v", err)
@@ -1656,7 +1667,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			t.Fatalf("expected deferred=1 within 6h window, got %+v", res1)
 		}
 
-		// Past 6h timeout: rejected with missing_human_authority.
+		// Past 6h timeout: rejected with source_verification_timeout.
 		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 6*3600*1000 + 60000, Reader: fs})
 		if err != nil {
 			t.Fatalf("stage0 run 2: %v", err)
@@ -1674,8 +1685,8 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 		if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = 'op_ph_timeout'`).Scan(&status, &reason); err != nil {
 			t.Fatal(err)
 		}
-		if status != "rejected" || reason != "missing_human_authority" {
-			t.Fatalf("expected rejected/missing_human_authority, got %s/%s", status, reason)
+		if status != "rejected" || reason != "source_verification_timeout" {
+			t.Fatalf("expected rejected/source_verification_timeout, got %s/%s", status, reason)
 		}
 	})
 
@@ -1700,13 +1711,15 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			Statement: "禁止未经确认修改生产库配置", AuthorityAnchor: "h8c://desk/mcp:default@t1796729998500", DecidedAt: nowMs - 1500,
 		})
 		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-			V: 1, OpID: "op_ambiguous", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			V: 1, OpID: fixtureID("op_ambiguous"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 			NodeID: "n13", SessionKey: "mcp:default", CreatedAt: nowMs - 1500,
 			HumanQuote: "全局禁止未经确认直接修改生产库配置", Payload: rulePayload,
 		}, nowMs-1500); err != nil {
 			t.Fatal(err)
 		}
 
+		addRecordCall(t, paths, fs, "op_ambiguous", "claude-code:dup-1")
+		addRecordCall(t, paths, fs, "op_ambiguous", "codex:dup-2")
 		res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
 		if err != nil {
 			t.Fatalf("stage0: %v", err)
@@ -1721,11 +1734,11 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 		}
 		defer w.Close()
 		var status, reason string
-		if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = 'op_ambiguous'`).Scan(&status, &reason); err != nil {
+		if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = ?`, fixtureID("op_ambiguous")).Scan(&status, &reason); err != nil {
 			t.Fatal(err)
 		}
-		if status != "rejected" || reason != "ambiguous_session_authority" {
-			t.Fatalf("expected rejected/ambiguous_session_authority, got %s/%s", status, reason)
+		if status != "rejected" || reason != "ambiguous_record_receipt" {
+			t.Fatalf("expected rejected/ambiguous_record_receipt, got %s/%s", status, reason)
 		}
 		var cnt int
 		_ = w.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM slot_rules WHERE slot_key = 'rl:ambiguous'`).Scan(&cnt)
@@ -1790,7 +1803,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			Statement: "候选搜索跳过 off、遗忘与超期会话", AuthorityAnchor: "h8c://desk/mcp:default@t1796739998500", DecidedAt: nowMs - 1500,
 		})
 		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-			V: 1, OpID: "op_skip_check", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			V: 1, OpID: fixtureID("op_skip_check"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 			NodeID: "n14", SessionKey: "mcp:default", CreatedAt: nowMs - 1500,
 			HumanQuote: sharedQuote, Payload: rulePayload,
 		}, nowMs-1500); err != nil {
@@ -1815,6 +1828,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			{ID: 7, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "定下来" + sharedQuote + "。", Anchor: "h8c://desk/codex:sess-valid#id7"},
 		}
 
+		addRecordCall(t, paths, fs, "op_skip_check", "codex:sess-valid")
 		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 1000, Reader: fs})
 		if err != nil {
 			t.Fatalf("stage0 run 2: %v", err)
@@ -1861,7 +1875,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			Anchors: []string{"h8c://desk/claude-code:fresh@t1796749998500"},
 		})
 		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-			V: 1, OpID: "op_fresh_unquoted", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			V: 1, OpID: fixtureID("op_fresh_unquoted"), Caller: fixtureCaller(), Kind: outbox.KindNote, Origin: outbox.OriginMCP,
 			NodeID: "n15", SessionKey: "claude-code:fresh", CreatedAt: nowMs - 1500, Payload: notePayload,
 		}, nowMs-1500); err != nil {
 			t.Fatal(err)
@@ -1881,6 +1895,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 		fs.messages["n15/claude-code:fresh"] = []source.RawMessage{
 			{ID: 1, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "先帮我把这部分代码实现出来，回头我再一起验收。", Anchor: "h8c://desk/claude-code:fresh#id1"},
 		}
+		addRecordCall(t, paths, fs, "op_fresh_unquoted", "claude-code:fresh")
 		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 1000, Reader: fs})
 		if err != nil {
 			t.Fatalf("stage0 run 2: %v", err)
@@ -1967,7 +1982,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			t.Fatalf("unquoted non-decided note under mcp:default MUST NOT attach to unrelated session, got %+v", res1)
 		}
 
-		// Run 2 (>6h timeout): rejected with missing_human_authority and 0 rows inserted.
+		// Run 2 (>6h timeout): rejected with source_verification_timeout and 0 rows inserted.
 		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 6*3600*1000 + 60000, Reader: fs})
 		if err != nil {
 			t.Fatalf("stage0 run 2: %v", err)
@@ -1985,8 +2000,8 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 		if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = 'op_off_unquoted'`).Scan(&status, &reason); err != nil {
 			t.Fatal(err)
 		}
-		if status != "rejected" || reason != "missing_human_authority" {
-			t.Fatalf("expected rejected/missing_human_authority, got %s/%s", status, reason)
+		if status != "rejected" || reason != "source_verification_timeout" {
+			t.Fatalf("expected rejected/source_verification_timeout, got %s/%s", status, reason)
 		}
 		var cnt int
 		_ = w.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM event_notes WHERE title = '私密会话草稿'`).Scan(&cnt)
@@ -2049,13 +2064,14 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			Statement: "只读热路径禁止打开编译器内部表", AuthorityAnchor: "h8c://desk/mcp:default@t1796769998500", DecidedAt: nowMs - 1500,
 		})
 		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-			V: 1, OpID: "op_skip_workers", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			V: 1, OpID: fixtureID("op_skip_workers"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 			NodeID: "n17", SessionKey: "mcp:default", CreatedAt: nowMs - 1500,
 			HumanQuote: humanSentence, Payload: rulePayload,
 		}, nowMs-1500); err != nil {
 			t.Fatal(err)
 		}
 
+		addRecordCall(t, paths, fs, "op_skip_workers", "claude-code:human-main")
 		res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
 		if err != nil {
 			t.Fatalf("stage0: %v", err)
@@ -2119,7 +2135,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			Statement: "跨候选回绑剔除已绑定但标记为 Spawned 的子会话", AuthorityAnchor: "h8c://desk/mcp:default@t1796779998500", DecidedAt: nowMs - 1500,
 		})
 		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-			V: 1, OpID: "op_spawned_bound", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			V: 1, OpID: fixtureID("op_spawned_bound"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 			NodeID: "n18", SessionKey: "mcp:default", CreatedAt: nowMs - 1500,
 			HumanQuote: humanSentence, Payload: rulePayload,
 		}, nowMs-1500); err != nil {
@@ -2143,6 +2159,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 		fs.messages["n18/claude-code:human-real"] = []source.RawMessage{
 			{ID: 5, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "定下来" + humanSentence + "，记成红线。", Anchor: "h8c://desk/claude-code:human-real#id5"},
 		}
+		addRecordCall(t, paths, fs, "op_spawned_bound", "claude-code:human-real")
 		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 1000, Reader: fs})
 		if err != nil {
 			t.Fatalf("stage0 run 2: %v", err)
@@ -2208,7 +2225,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			Anchors: []string{"h8c://desk/claude-code:dissent@t1796789998500"}, AuthorityAnchor: "h8c://desk/claude-code:dissent@t1796789998500",
 		})
 		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-			V: 1, OpID: "op_short_dissent_primary", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			V: 1, OpID: fixtureID("op_short_dissent_primary"), Kind: outbox.KindNote, Origin: outbox.OriginMCP,
 			NodeID: "n19", SessionKey: "claude-code:dissent", CreatedAt: nowMs - 1500,
 			HumanQuote: "就这么定", Payload: note1,
 		}, nowMs-1500); err != nil {
@@ -2222,7 +2239,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			Anchors: []string{"h8c://desk/claude-code:dissent@t1796789998550"}, AuthorityAnchor: "h8c://desk/claude-code:dissent@t1796789998550",
 		})
 		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-			V: 1, OpID: "op_short_dissent_primary_substr", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			V: 1, OpID: fixtureID("op_short_dissent_primary_substr"), Kind: outbox.KindNote, Origin: outbox.OriginMCP,
 			NodeID: "n19", SessionKey: "claude-code:dissent", CreatedAt: nowMs - 1450,
 			HumanQuote: "同意", Payload: note1b,
 		}, nowMs-1450); err != nil {
@@ -2278,7 +2295,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			Anchors: []string{"h8c://desk/claude-code:primary-empty-ok@t1796789998800"}, AuthorityAnchor: "h8c://desk/claude-code:primary-empty-ok@t1796789998800",
 		})
 		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-			V: 1, OpID: "op_short_primary_empty_ok", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			V: 1, OpID: fixtureID("op_short_primary_empty_ok"), Caller: fixtureCaller(), Kind: outbox.KindNote, Origin: outbox.OriginMCP,
 			NodeID: "n19", SessionKey: "claude-code:primary-empty-ok", CreatedAt: nowMs - 1200,
 			Payload: note4,
 		}, nowMs-1200); err != nil {
@@ -2292,7 +2309,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			Anchors: []string{"h8c://desk/mcp:default@t1796789998900"}, AuthorityAnchor: "h8c://desk/mcp:default@t1796789998900",
 		})
 		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-			V: 1, OpID: "op_short_punct_ok", Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			V: 1, OpID: fixtureID("op_short_punct_ok"), Kind: outbox.KindNote, Origin: outbox.OriginMCP,
 			NodeID: "n19", SessionKey: "mcp:default", CreatedAt: nowMs - 1100,
 			HumanQuote: "同意", Payload: note5,
 		}, nowMs-1100); err != nil {
@@ -2300,6 +2317,10 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 		}
 
 		// Run 1: Case 1 & 1b rejected immediately, Case 2 & 2b & 3 deferred (0 matches), Case 4 & 5 applied!
+		addRecordCall(t, paths, fs, "op_short_dissent_primary", "claude-code:dissent")
+		addRecordCall(t, paths, fs, "op_short_dissent_primary_substr", "claude-code:dissent")
+		addRecordCall(t, paths, fs, "op_short_primary_empty_ok", "claude-code:primary-empty-ok")
+		addRecordCall(t, paths, fs, "op_short_punct_ok", "codex:punct-ok")
 		res1, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
 		if err != nil {
 			t.Fatalf("stage0 run 1: %v", err)
@@ -2308,7 +2329,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			t.Fatalf("expected 2 applied (primary empty + punct ok), 2 rejected (primary dissents), 3 deferred (cross dissents), got %+v", res1)
 		}
 
-		// Run 2 (>6h timeout): Case 2, 2b & 3 rejected with missing_human_authority; 0 rows inserted for "短句拒绝校验".
+		// Run 2 (>6h timeout): Case 2, 2b & 3 without receipts expire; 0 rows inserted for "短句拒绝校验".
 		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 6*3600*1000 + 60000, Reader: fs})
 		if err != nil {
 			t.Fatalf("stage0 run 2: %v", err)
@@ -2324,8 +2345,8 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 		defer w.Close()
 
 		for _, opID := range []string{
-			"op_short_dissent_primary",
-			"op_short_dissent_primary_substr",
+			fixtureID("op_short_dissent_primary"),
+			fixtureID("op_short_dissent_primary_substr"),
 			"op_short_dissent_cross_quote",
 			"op_short_dissent_cross_substr",
 			"op_short_dissent_cross_empty",
@@ -2334,8 +2355,12 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = ?`, opID).Scan(&status, &reason); err != nil {
 				t.Fatalf("query processed_ops %s: %v", opID, err)
 			}
-			if status != "rejected" || reason != "missing_human_authority" {
-				t.Fatalf("op %s = %s/%s, want rejected/missing_human_authority", opID, status, reason)
+			want := "missing_human_authority"
+			if strings.HasPrefix(opID, "op_short_dissent_cross_") {
+				want = "source_verification_timeout"
+			}
+			if status != "rejected" || reason != want {
+				t.Fatalf("op %s = %s/%s, want rejected/%s", opID, status, reason, want)
 			}
 		}
 		var dissentCnt int
@@ -2454,26 +2479,29 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			}
 		}
 
-		writeProposalOp("op_prop_toolcall_ok", "mcp:default", "prop_20261204_01", "可以，这个没事啦", nowMs-1500)
-		writeProposalOp("op_prop_toolcall_empty_dissent", "claude-code:tool-call-empty-dissent", "prop_20261204_02", "", nowMs-1400)
-		writeProposalOp("op_prop_quoted_history_only", "mcp:default", "prop_20261204_03", "好吧没事", nowMs-1300)
+		writeProposalOp(fixtureID("op_prop_toolcall_ok"), "mcp:default", "prop_20261204_01", "可以，这个没事啦", nowMs-1500)
+		writeProposalOp(fixtureID("op_prop_toolcall_empty_dissent"), "claude-code:tool-call-empty-dissent", "prop_20261204_02", "", nowMs-1400)
+		writeProposalOp(fixtureID("op_prop_quoted_history_only"), "mcp:default", "prop_20261204_03", "好吧没事", nowMs-1300)
 
 		// Run 1: Case 1 uniquely backbinds; Case 2 rejected immediately (transcript covered, empty quote cannot use Calls);
 		// Case 3 deferred (QuotedContext alone never confirms target).
+		addRecordCall(t, paths, fs, "op_prop_toolcall_ok", "codex:tool-call-ok")
+		addRecordCall(t, paths, fs, "op_prop_toolcall_empty_dissent", "claude-code:tool-call-empty-dissent")
+		addRecordCall(t, paths, fs, "op_prop_quoted_history_only", "claude-code:quoted-history-only")
 		res1, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
 		if err != nil {
 			t.Fatalf("stage0 run 1: %v", err)
 		}
-		if res1.Stage0Applied != 1 || res1.Stage0Backbound != 1 || res1.Stage0Rejected != 1 || res1.Stage0Deferred != 1 {
-			t.Fatalf("expected 1 applied (toolcall+quote), 1 rejected (empty-quote dissent), 1 deferred (quoted-only), got %+v", res1)
+		if res1.Stage0Applied != 1 || res1.Stage0Backbound != 1 || res1.Stage0Rejected != 2 || res1.Stage0Deferred != 0 {
+			t.Fatalf("expected 1 applied (toolcall+quote), 2 rejected (empty-quote dissent and quoted-only), got %+v", res1)
 		}
 
-		// Run 2 (>6h timeout): Case 3 rejected with missing_human_authority; prop_20261204_02 & _03 remain pending.
+		// Run 2 (>6h timeout): Both refusals are terminal; prop_20261204_02 & _03 remain pending.
 		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 6*3600*1000 + 60000, Reader: fs})
 		if err != nil {
 			t.Fatalf("stage0 run 2: %v", err)
 		}
-		if res2.Stage0Rejected != 1 || res2.Stage0Applied != 0 {
+		if res2.Stage0Rejected != 0 || res2.Stage0Applied != 0 {
 			t.Fatalf("expected 1 timed-out rejection for quoted-history-only, got %+v", res2)
 		}
 
@@ -2497,7 +2525,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 		checkProposal("prop_20261204_02", "pending", "")
 		checkProposal("prop_20261204_03", "pending", "")
 
-		for _, opID := range []string{"op_prop_toolcall_empty_dissent", "op_prop_quoted_history_only"} {
+		for _, opID := range []string{fixtureID("op_prop_toolcall_empty_dissent"), fixtureID("op_prop_quoted_history_only")} {
 			var rejStatus, rejReason string
 			if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = ?`, opID).Scan(&rejStatus, &rejReason); err != nil {
 				t.Fatalf("query processed_ops %s: %v", opID, err)
@@ -2569,7 +2597,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			Statement: "Stage 0 回绑跳过编译器内部与静默会话", AuthorityAnchor: "h8c://desk/mcp:default@t1796809998500", DecidedAt: nowMs - 1500,
 		})
 		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-			V: 1, OpID: "op_skip_internal", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			V: 1, OpID: fixtureID("op_skip_internal"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 			NodeID: "n21", SessionKey: "mcp:default", CreatedAt: nowMs - 1500,
 			HumanQuote: humanQuote, Payload: rulePayload,
 		}, nowMs-1500); err != nil {
@@ -2582,7 +2610,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			Statement: "主会话命中编译器内部哨兵必拒绝", AuthorityAnchor: "h8c://desk/codex:compiler-fold@t1796809998600", DecidedAt: nowMs - 1400,
 		})
 		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-			V: 1, OpID: "op_direct_internal", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+			V: 1, OpID: fixtureID("op_direct_internal"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 			NodeID: "n21", SessionKey: "codex:compiler-fold", CreatedAt: nowMs - 1400,
 			HumanQuote: "历史便签（原话：", Payload: directPayload,
 		}, nowMs-1400); err != nil {
@@ -2590,6 +2618,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 		}
 
 		// Run 1: Only internal/ignored sessions exist -> Op 1 MUST defer (0 matches), Op 2 MUST reject immediately!
+		addRecordCall(t, paths, fs, "op_direct_internal", "codex:compiler-fold")
 		res1, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
 		if err != nil {
 			t.Fatalf("stage0 run 1: %v", err)
@@ -2606,6 +2635,7 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 		fs.messages["n21/claude-code:human-main"] = []source.RawMessage{
 			{ID: 9, Seq: 0, Role: "user", Time: nowMs - 2000, Text: "定下来" + humanQuote + "，记成红线。", Anchor: "h8c://desk/claude-code:human-main#id9"},
 		}
+		addRecordCall(t, paths, fs, "op_skip_internal", "claude-code:human-main")
 		res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 1000, Reader: fs})
 		if err != nil {
 			t.Fatalf("stage0 run 2: %v", err)
@@ -2628,11 +2658,11 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 			t.Fatalf("expected rule anchored to human-main#id9, got %q", ruleAuth)
 		}
 		var rejStatus, rejReason string
-		if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = 'op_direct_internal'`).Scan(&rejStatus, &rejReason); err != nil {
+		if err := w.DB().QueryRowContext(ctx, `SELECT status, reason FROM processed_ops WHERE op_id = ?`, fixtureID("op_direct_internal")).Scan(&rejStatus, &rejReason); err != nil {
 			t.Fatal(err)
 		}
-		if rejStatus != "rejected" || rejReason != "missing_human_authority" {
-			t.Fatalf("direct internal op = %s/%s, want rejected/missing_human_authority", rejStatus, rejReason)
+		if rejStatus != "rejected" || rejReason != "source_not_allowed" {
+			t.Fatalf("direct internal op = %s/%s, want rejected/source_not_allowed", rejStatus, rejReason)
 		}
 	})
 }

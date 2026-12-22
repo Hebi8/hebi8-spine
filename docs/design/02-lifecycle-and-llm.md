@@ -100,7 +100,7 @@ type Reader interface {
      - `authority_anchor` 指向该真人确认消息；
      - `human_quote` 强制置空 `""`（避免展示毫无语境的“行”）；
      - `anchors_json` **强制同时纳入「紧邻的前一条助手方案消息锚点 + 该真人确认消息锚点」**，使回溯原文一步看到完整方案与拍板；
-  3. **非空 `human_quote` 宽容归一化核验**：当 `human_quote` 非空时，Go 层将 `human_quote` 与目标消息的 `clean_human_text` 同做 **Unicode NFKC + 去全部空白字符**（及全半角引号）归一化并做子串判定；若仍非子串，**仅清空 `human_quote = ""` 并记编译告警，保留 `status_tag = 'decided'` 不回滚、不降级**（因为 `authority_anchor` 本身已铁证真实人类在场确认）；
+  3. **后台提取的非空 `human_quote` 宽容归一化核验**：当 `human_quote` 非空时，Go 层将 `human_quote` 与目标消息的 `clean_human_text` 同做 **Unicode NFKC + 去全部空白字符**（及全半角引号）归一化并做子串判定；若仍非子串，**仅清空 `human_quote = ""` 并记编译告警，保留 `status_tag = 'decided'` 不回滚、不降级**（因为 `authority_anchor` 本身已铁证真实人类在场确认）；
   4. **纯 Worker 提交降级铁律**：若仅有 `worker` / 代理的真实文件改动或 `git commit`，无对应人类消息确认，即使模型输出 `decided`，Go 写入层**强制将其降级为 `implemented_unverified`**（`actor_kind = 'worker'` 或 `'main_agent'`），且严禁自动写入 `slot_rules`；既无落地也无人类确认的强制标 `proposed_unconfirmed`。
 - **`supersedes_id` 权威等级门禁**：
   - 新便签声明推翻或修订某条既有有效便签时写入 `supersedes_id`（Go 校验目标存在且非自身）；
@@ -176,6 +176,7 @@ INSERT INTO slot_rules (
 ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, 1)
 ON CONFLICT(slot_key) DO UPDATE SET
   previous_statement = CASE
+    WHEN excluded.domain <> slot_rules.domain THEN NULL
     WHEN excluded.statement <> slot_rules.statement THEN slot_rules.statement
     ELSE slot_rules.previous_statement
   END,
@@ -203,17 +204,18 @@ WHERE slot_key = ?
   AND ? > 0
   AND ? >= decided_at;
 ```
-- 效果保障：① `A -> B` 时 `previous_statement` 记为 `A`；② 同句重放 `B` 时 `previous_statement` 仍保 `A`；③ 同毫秒内 `retract` 置 `active = 0` 后，同时间戳旧写入重放被 `AND slot_rules.active = 1` 拦截，严格保证**等时退役优先**；④ 写入严格更晚 `decided_at > slot_rules.decided_at` 的新规 `C` 时 `active` 正常复活为 `1` 并刷新 `domain / category / scope_filter`。
+- 效果保障：① 同域 `A -> B` 时 `previous_statement` 记为 `A`；② 同句重放 `B` 时 `previous_statement` 仍保 `A`；③ 同毫秒内 `retract` 置 `active = 0` 后，同时间戳旧写入重放被 `AND slot_rules.active = 1` 拦截，严格保证**等时退役优先**；④ 写入严格更晚 `decided_at > slot_rules.decided_at` 的新规 `C` 时 `active` 正常复活为 `1` 并刷新 `domain / category / scope_filter`。
 - **防键名漂移**。`extract_episode` 与 `iterate_subject` 都接收当前全量活跃 `slot_rules`（`<= 80`）。前者接收 `marks` 键目录，后者按下文的优先级选取至多 32 条印记。后台 `extract_episode` 只允许更新已有 `redline / intentional`，禁止静默新建。
 
-### 3. MCP 实时操作（`@t<unix_ms>`）的入箱 6 小时延迟权威回绑
-- 终端人工直敲 `h8s record` / `h8s core edit`（`origin = "cli"`）携带 `cli://<node>@t<unix_ms>`，天然具备人类权威，Stage 0 立即落库；
-- 会话进行中由 MCP `h8s_record`（`origin = "mcp"`）发起的操作携带 `h8c://<node>/<session_key>@t<unix_ms>`：
-  - **仅非权威交接操作 `handoff`（写 `open_works`）**在 Stage 0 立即带 `@t<unix_ms>` 落库；
-  - **其余全部 MCP 动作（`rule` 全部四类、`note`、`retract`、`proposal`）**一律先留在 `$H8S_DATA_DIR/inbox/` 等待原片回绑改写为 `#id<msg_id>`（避免 `@t<unix_ms>` 进入不可变 `event_notes` 或无人类确认越权写入；同一 `target_key` 的待决操作按 `created_at` 保序处理）：
-    1. **离线友好的 6 小时计时起点**：6 小时超时严格从 **Hub 收到该 `inbox` 文件的入箱时刻 `received_at`**（而非边缘客户端离线创建时的 `op.created_at`）起算，确保随身机断网飞行数小时落地同步后仍能正常等待 `h8c` 原片汇合；
-    2. **人类授权精准回绑**：原片覆盖 `op.created_at` 后，Hub 检索 `created_at` 之前紧邻的 `author_kind == 'human'` 消息 `#id<msg_id>`：对 `rule / retract / proposal` 及 `decided` 便签，强制核验非空 `human_quote` 为该真人消息归一化子串，或当真人消息净长 `< 12` 字时核验紧邻前一条助手消息显式包含目标 `slot_key / target_id`（防止 Agent 借一句无关的“继续”越权篡改规则），回绑同时将 `authority_anchor` 与 `anchors_json` 中的 `@t` 改写为 `#id<msg_id>`（`< 12` 字同步清空 `human_quote` 并补齐双锚点）；
-    3. 若原片已覆盖但查无合规人类授权消息，或自 Hub `received_at` 起超过 6 小时仍未回绑成功，立即写入 **`processed_ops(status = 'rejected', reason = 'missing_human_authority')`** 并移除该 `inbox` 文件。
+### 3. MCP 原始操作核验与六小时期限
+
+人工终端 `origin=cli` 沿用 `cli://` 即时处理。MCP 的 `@t` 是临时定位信息。Stage 0 先处理同批 Hook，再依次核验每个操作。单机同步只把这类操作放入收件箱，和远端同步一样保留第一次收到的 `received_at`。仅编译阶段可读原片，热路径不访问归档。
+
+1. **先确定调用。** 已绑定的连接只能在本会话内核验。旧版提示和占位身份由可选的 `source.RecordLocator` 按稳定节点 ID 与随机 `op_id` 查找。内置适配器只走 `control.sock` 的 `GET /v1/sessions/search?node=…&q=…`，候选来源不支持搜索时完整枚举。命中摘要没有授权效力。搜索须报告目标节点的 `nodes[].id`（兼容 `node_id`）及完整的 `live` 或 `archive` 覆盖。缺节点、仅 `copies`、`none`、`partial`、超过上限或 `scanned_since` 晚于写入时刻均待核。重读 `/v1/sessions/messages`，检查节点、会话、消息地址、完整性和唯一性。同批缓存低于命中修订号时重读。后续轮次推进修订号后，只要每个命中仍在原地址且含该操作 ID，便可继续核验。同一个操作在召回结果、历史叙述或其他工具里出现，不算写入。
+2. **核对成功回执。** 仅接受助手的直接 `h8s_record` 工具调用或真实的 MCP 转发封装。解开嵌套 JSON 字符串和完成日志前缀，对照回执中的操作 ID、动作、临时锚点与请求中的目标键、正文、引文、提案版本和批复动作。失败调用不能作为证据。整批、命中消息或授权证据不全时保持待核。输入和输出共用截断标记，截断调用不能作为核准证据。对截断的记录调用或工具名无法还原的转发调用，只有完整 JSON 输出能排除关联。记录回执须明确指向另一笔操作，未知工具的转发结果须不含本笔 `op_id`。空输出、半截输出或含本笔 `op_id` 的截断结果仍待核。同一可信调用 ID 的输出互相矛盾时，无论是否截断都须待核。无关工具或其他轮次长正文的截断不影响完整回执。普通 `exec`、`wait` 的命令文本和输出均无回执效力。只有上游归档提供独立的结构化 MCP 调用才可核验。若客户端省略输出，只有同时具备已确认调用者、同会话绑定、参数匹配和独立的调用边界才可继续。适配器可将同一唯一的字符串调用 ID（至少 16 字节）作为 JSON-RPC 请求 ID 和归档的 `call` 字段。队列只记摘要。普通数字请求序号和引文都不提供这个能力。
+3. **再判断权限。** 显式遗忘、`off`、编译器内部或被忽略会话不能提供来源。worker 和归档标记的子会话不能提供真人授权。交接只需证明调用来源，锚点取包含该调用的助手消息。其余操作以该调用所在消息为界，在前缀中执行全轮信封清洗，只核对最近的真人回合。后续消息不参与，时间容差不用于选择授权人。长回复中的引文按规范化子串及 ASCII 词边界核对，跨会话纠正时保留 8 字的有效引文下限。非定论便签没有引文时只绑定最近真人回合，即使指令很短也不作拍板处理。短确认向前跳过系统、工具、元数据与旁链消息，必须在下一个真人、派单或定时回合之前找到紧邻的主链助手方案。该方案需要提及目标，提供引文时还要整句相符，写便签时清空短引文并保留双锚点。单调时钟取拍板消息的实际时间。
+4. **同时校正归属。** `note` 与 `handoff` 分别记录 `scope_inferred`、`domain_inferred`，`rule` 记录 `domain_inferred`。只用已证实来源的绑定修正推断值，无需找到旧绑定。同一个原生键重入时，已由 Hook 确认且实际回执同源的写入沿用调用当时的场域和域，后一次重入不能改变之前待核内容的去向。已绑定操作还须检查调用当代的关闭回执。即使当前代已经重新开启，已关闭代的待核操作仍然拒绝。无可信代次的操作先按回执确认实际来源，若该来源有关闭记录且写入不晚于重新绑定，也不核准。重开不会移除遗忘墓碑或恢复已擦除内容。关闭、遗忘和 worker 限制始终作用于实际来源，旧版未证实的提示键不作为拒绝的依据。没有标志的存量字段按显式值处理。目标必须满足原连接上限、来源场域和目标场域的可见性。归属缺失时不发布。
+5. **区分排队和终态。** 扫描失败、原片不全或缺少来源时，保留入箱文件，不写终态。两个合规调用指向同一操作会被拒绝为 `ambiguous_record_receipt`。已定位调用却没有授权时拒绝为 `missing_human_authority`。自收件满 6 小时仍未处理的操作拒绝为 `source_verification_timeout`，即使此时才见到回执也不再核准。离线创建时间不消耗这六小时。终态为 `processed_ops.applied` 或 `rejected`，边缘依据安装后的快照对账。
 
 ### 4. 消费 `h8c` 显式遗忘的原地脱敏、全表级联与 10 表快照导出
 - `ScanForgotten()` **仅识别 `session_state.purged = 1`（及本机 `pending_forget = 1`）**，绝不误判源端 30 天常规清理（`deleted = 1` / `gone = 1`）；
@@ -238,7 +240,7 @@ WHERE slot_key = ?
 2. **消费就绪操作**：Hub 守护循环检测到新 `inbox/` 文件（或本机 `outbox.jsonl` 有新增）后，获取 `compile.lock` 执行 Stage 0：
    - 跳过已在 `processed_ops` 中的重复 `op_id`（幂等）；
    - 消费就绪的 `session_bind`、`handoff`、`rule`、`note`、`retract`、`proposal`（批复 `verdict = "approve"` 时校验 `expected_created_at` 与目标规则未漂移后同事务原子应用 `payload_json`）、`core_edit`；
-   - 对原片尚未到位、需人类权威的 MCP `@t<unix_ms>` 操作保留在 `inbox/` 中等待回绑（超 6 小时转 `rejected`）；
+   - 对原片或归属尚未到位的全部 MCP `@t<unix_ms>` 操作保留在 `inbox/` 中等待回绑（收件满 6 小时转 `rejected`）；
    - 无论成功应用还是校验拒绝（超预算、缺人类权威、目标过期、凭据拦截），均落盘 `processed_ops(op_id, kind, status='applied'|'rejected', reason, processed_at)`，彻底消灭毒 `op`；
    - 若晚到的 `session_bind` 权威 `scope / persona_mode` 推翻了先前兜底归属，按 Section I.2 修正；
 3. **三张动态开场表自动逆熵收口（0-LLM 确定性推进）**：

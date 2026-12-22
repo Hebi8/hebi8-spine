@@ -13,20 +13,16 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
-      - name: Run quality gates
-        run: |
-          bash scripts/check-privacy.sh
-          test -z "$(gofmt -l .)"
-          go vet ./...
-          CGO_ENABLED=0 go test ./...
-          go test -race ./...
-
-      - name: Build release targets
+          cache: true
+      - name: Run fast deterministic gates
         run: |
           set -euo pipefail
           num='(0|[1-9][0-9]*)'
@@ -36,29 +32,116 @@ jobs:
             echo "Invalid SemVer tag $TAG" >&2
             exit 1
           fi
+          bash scripts/check-privacy.sh
+          test -z "$(gofmt -l .)"
+
+      - name: Check verified CI run for this SHA
+        id: ci-reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          empty_wait="${CI_REUSE_EMPTY_WAIT_SEC:-5}"
+          poll_sec="${CI_REUSE_POLL_SEC:-10}"
+          max_wait="${CI_REUSE_MAX_WAIT_SEC:-180}"
+          deadline=$((SECONDS + max_wait))
+          retried_empty=0
+          while true; do
+            if ! runs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&per_page=20")"; then
+              echo "CI lookup API error; running full checks"
+              echo "reuse=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            newest="$(jq -c '[(.workflow_runs // [])[] | select(.event == "push" or .event == "workflow_dispatch")] | sort_by((.run_started_at // .created_at // ""), .id) | reverse | .[0] // empty' <<< "$runs_json")"
+            if [[ -z "$newest" ]]; then
+              if (( retried_empty == 0 )); then
+                retried_empty=1
+                echo "No CI run found for ${GITHUB_SHA}; retrying in ${empty_wait}s"
+                sleep "$empty_wait"
+                continue
+              fi
+              echo "No push/workflow_dispatch CI run found for ${GITHUB_SHA}; running full checks"
+              echo "reuse=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            run_id="$(jq -r '.id' <<< "$newest")"
+            status="$(jq -r '.status // ""' <<< "$newest")"
+            conclusion="$(jq -r '.conclusion // ""' <<< "$newest")"
+            if [[ "$status" != "completed" ]]; then
+              if (( SECONDS >= deadline )); then
+                echo "CI run ${run_id} still ${status} after ${max_wait}s; running full checks"
+                echo "reuse=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              echo "Waiting ${poll_sec}s for CI run ${run_id} (status=${status})"
+              sleep "$poll_sec"
+              continue
+            fi
+            if [[ "$conclusion" != "success" ]]; then
+              echo "CI run ${run_id} concluded ${conclusion}; running full checks"
+              echo "reuse=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if ! jobs_json="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100")"; then
+              echo "CI jobs API error for run ${run_id}; running full checks"
+              echo "reuse=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if (( $(jq -r '[(.jobs // [])[] | select((.name == "Test" or .name == "test") and .conclusion == "success")] | length' <<< "$jobs_json") >= 1 )); then
+              echo "Reusing verified CI run ${run_id} for ${GITHUB_SHA}"
+              echo "reuse=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "CI run ${run_id} missing passing Test job; running full checks"
+              echo "reuse=false" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          done
+
+      - name: Run Go vet & race tests
+        if: steps.ci-reuse.outputs.reuse != 'true'
+        run: |
+          go vet ./...
+          CGO_ENABLED=0 go build ./...
+          go test -race ./...
+
+      - name: Build release targets
+        run: |
+          set -euo pipefail
           COMMIT="$(git rev-parse --short=12 HEAD)"
           stage="$RUNNER_TEMP/stage"
           mkdir -p "$stage/dist"
+          pids=()
           for os in linux darwin windows; do
             for arch in amd64 arm64; do
-              dir="$RUNNER_TEMP/${os}_${arch}"
-              bin=h8s
-              case "$os" in
-                darwin) dir="$stage/darwin_$arch" ;;
-                windows) bin=h8s.exe ;;
-              esac
-              mkdir -p "$dir"
-              CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
-                go build -trimpath -buildvcs=true \
-                -ldflags "-s -w -X main.version=${TAG} -X main.commit=${COMMIT}" \
-                -o "$dir/$bin" ./cmd/h8s
-              archive="$stage/dist/h8s_${TAG}_${os}_${arch}"
-              case "$os" in
-                linux) tar -C "$dir" -czf "$archive.tar.gz" h8s ;;
-                windows) python3 -m zipfile -c "$archive.zip" "$dir/h8s.exe" ;;
-              esac
+              (
+                set -euo pipefail
+                dir="$RUNNER_TEMP/${os}_${arch}"
+                bin=h8s
+                case "$os" in
+                  darwin) dir="$stage/darwin_$arch" ;;
+                  windows) bin=h8s.exe ;;
+                esac
+                mkdir -p "$dir"
+                CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
+                  go build -trimpath -buildvcs=true \
+                  -ldflags "-s -w -X main.version=${TAG} -X main.commit=${COMMIT}" \
+                  -o "$dir/$bin" ./cmd/h8s
+                archive="$stage/dist/h8s_${TAG}_${os}_${arch}"
+                case "$os" in
+                  linux) tar -C "$dir" -czf "$archive.tar.gz" h8s ;;
+                  windows) python3 -m zipfile -c "$archive.zip" "$dir/h8s.exe" ;;
+                esac
+              ) &
+              pids+=($!)
             done
           done
+          rc=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || rc=$?
+          done
+          if (( rc != 0 )); then
+            exit "$rc"
+          fi
 
       - name: Verify linux/amd64 archive
         run: |
@@ -72,68 +155,74 @@ jobs:
           sed -n '3p' "$check/version" | grep -Ex 'schema [0-9]+'
       - uses: actions/upload-artifact@v4
         with:
-          name: release-stage
-          path: ${{ runner.temp }}/stage
+          name: release-linux-windows
+          path: ${{ runner.temp }}/stage/dist
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-darwin
+          path: ${{ runner.temp }}/stage/darwin_*/h8s
           retention-days: 1
           if-no-files-found: error
 
-  publish:
-    runs-on: macos-latest
+  sign:
+    runs-on: [self-hosted, macOS, ARM64, hebi8-mini]
     needs: build
-    permissions:
-      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: release-stage
+          name: unsigned-darwin
           path: ${{ runner.temp }}/stage
 
-      - name: Sign macOS binaries
+      - name: Sign and notarize macOS binaries
         env:
-          MACOS_SIGN_P12_BASE64: ${{ secrets.MACOS_SIGN_P12_BASE64 }}
-          MACOS_SIGN_P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
-          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: |
           set -euo pipefail
+          : "${APPLE_CERTIFICATE_P12:?}" "${APPLE_CERTIFICATE_PASSWORD:?}"
+          : "${APPLE_API_KEY_P8_BASE64:?}" "${APPLE_API_KEY_ID:?}" "${APPLE_API_ISSUER_ID:?}"
+          export -n APPLE_CERTIFICATE_P12 APPLE_CERTIFICATE_PASSWORD
+          export -n APPLE_API_KEY_P8_BASE64 APPLE_API_KEY_ID APPLE_API_ISSUER_ID
           umask 077
-          if [[ -n "${MACOS_SIGN_P12_BASE64:-}" && -n "${MACOS_SIGN_P12_PASSWORD:-}" ]]; then
-            kc="$RUNNER_TEMP/h8s-sign.keychain-db"
-            password="$(openssl rand -hex 24)"
-            security create-keychain -p "$password" "$kc"
-            security set-keychain-settings "$kc"
-            security unlock-keychain -p "$password" "$kc"
-            existing_kcs=()
-            while IFS= read -r line; do
-              line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//')"
-              if [[ -n "$line" ]]; then
-                existing_kcs+=("$line")
-              fi
-            done < <(security list-keychains -d user)
-            security list-keychains -d user -s "$kc" ${existing_kcs[@]+"${existing_kcs[@]}"}
-
-            printf '%s' "$MACOS_SIGN_P12_BASE64" | tr -d '[:space:]' | base64 --decode > "$RUNNER_TEMP/id.p12"
-            security import "$RUNNER_TEMP/id.p12" -k "$kc" -f pkcs12 -P "$MACOS_SIGN_P12_PASSWORD" -T /usr/bin/codesign
-            security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$kc" >/dev/null
-            identity="${MACOS_SIGN_IDENTITY:-hebi8-spine local signing}"
-          else
-            echo "Signing certificate or password missing. Using ad-hoc signatures for both macOS binaries."
+          cd "$RUNNER_TEMP/stage"
+          tmp="$(mktemp -d "$RUNNER_TEMP/h8s-sign.XXXXXXXX")"
+          kc="$tmp/signing.keychain-db"
+          # Delete only our keychain and any implicit entry, never reset the shared search list.
+          trap 'security delete-keychain "$kc" || true; rm -rf "$tmp"' EXIT
+          trap 'exit 1' HUP INT TERM
+          password="$(openssl rand -hex 24)"
+          security create-keychain -p "$password" "$kc"
+          security unlock-keychain -p "$password" "$kc"
+          printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "$tmp/cert.p12"
+          security import "$tmp/cert.p12" -k "$kc" -f pkcs12 -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$tmp/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$kc" >/dev/null
+          identity="$(security find-identity -v -p codesigning "$kc" | awk '/"Developer ID Application: / {print $2}')"
+          if [[ ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+            echo "Expected one valid Developer ID Application identity" >&2
+            exit 1
           fi
           for arch in amd64 arm64; do
-            bin="$RUNNER_TEMP/stage/darwin_$arch/h8s"
+            bin="darwin_$arch/h8s"
             chmod 0755 "$bin"
-            if [[ -n "${kc:-}" ]]; then
-              codesign --force --sign "$identity" --keychain "$kc" --identifier io.github.hebi8.h8s "$bin"
-            else
-              codesign -s - -f --identifier io.github.hebi8.h8s "$bin"
-            fi
-            codesign --verify "$bin"
+            codesign --force --sign "$identity" --keychain "$kc" --timestamp --options runtime \
+              --identifier io.github.hebi8.h8s "$bin"
+            codesign --verify --strict "$bin"
           done
+          security delete-keychain "$kc"
+          trap 'rm -rf "$tmp"' EXIT
 
-      - name: Clean up temporary keychain
-        if: always()
-        run: |
-          security delete-keychain "$RUNNER_TEMP/h8s-sign.keychain-db" >/dev/null 2>&1 || true
-          rm -f "$RUNNER_TEMP/id.p12"
+          zip -q "$tmp/h8s.zip" darwin_amd64/h8s darwin_arm64/h8s
+          printf '%s' "$APPLE_API_KEY_P8_BASE64" | base64 --decode > "$tmp/key.p8"
+          xcrun notarytool submit "$tmp/h8s.zip" --key "$tmp/key.p8" \
+            --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" \
+            --wait --timeout 30m --output-format json | tee "$tmp/result.json"
+          test "$(plutil -extract status raw -o - "$tmp/result.json")" = Accepted
 
       - name: Verify darwin/arm64 and package signed binaries
         run: |
@@ -144,12 +233,35 @@ jobs:
           test "$(sed -n '1p' version)" = "h8s $TAG"
           sed -n '2p' version | grep -Ex 'commit [0-9a-f]{12}'
           sed -n '3p' version | grep -Ex 'schema [0-9]+'
+          mkdir -p dist
           for arch in amd64 arm64; do
             archive="$PWD/dist/h8s_${TAG}_darwin_${arch}.tar.gz"
-            COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -C "darwin_$arch" -czf "$archive" h8s
+            COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs \
+              --uid 0 --gid 0 --uname root --gname wheel -C "darwin_$arch" -czf "$archive" h8s
             test "$(tar -tzf "$archive")" = h8s
           done
-          cd dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-darwin
+          path: ${{ runner.temp }}/stage/dist
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    runs-on: ubuntu-latest
+    needs: [build, sign]
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/stage/dist
+      - name: Generate and verify checksums
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/stage/dist"
           shasum -a 256 h8s_"$TAG"_*.tar.gz h8s_"$TAG"_*.zip > checksums.txt
           shasum -a 256 -c checksums.txt
           test "$(wc -l < checksums.txt)" -eq 6
@@ -157,7 +269,7 @@ jobs:
 
       - name: Publish GitHub Release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

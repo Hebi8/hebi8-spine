@@ -43,7 +43,7 @@ func InboxPath(inboxDir, opID string) (string, error) {
 }
 
 // WriteInboxOp atomically persists op into inboxDir/<op_id>.json if it does not already exist.
-// Uses same-directory temp file + fsync + os.Rename and NEVER acquires compile.lock.
+// Uses same-directory temp file + fsync + an exclusive link and NEVER acquires compile.lock.
 // Returns written=false when the file already existed (preserving original received_at).
 func WriteInboxOp(inboxDir string, op Op, receivedAtMs int64) (written bool, err error) {
 	if op.V == 0 {
@@ -79,12 +79,7 @@ func WriteInboxOp(inboxDir string, op Op, receivedAtMs int64) (written bool, err
 		return false, fmt.Errorf("create temp inbox file: %w", err)
 	}
 	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
+	defer os.Remove(tmpName)
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
 		return false, err
@@ -100,10 +95,13 @@ func WriteInboxOp(inboxDir string, op Op, receivedAtMs int64) (written bool, err
 	if err := tmp.Close(); err != nil {
 		return false, err
 	}
-	if err := os.Rename(tmpName, dst); err != nil {
-		return false, fmt.Errorf("rename inbox item: %w", err)
+	// Do not let a concurrent retry replace the first received_at.
+	if err := os.Link(tmpName, dst); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("publish inbox item: %w", err)
 	}
-	cleanup = false
 	return true, nil
 }
 

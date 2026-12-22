@@ -10,7 +10,7 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/store"
 )
 
-func TestStage0FastRescueQuotedWriteFromStalePrimarySession(t *testing.T) {
+func TestStage0StalePrimaryRequiresTheOriginalReceipt(t *testing.T) {
 	ctx := context.Background()
 	paths, cfg := setupTestEnv(t)
 	nowMs := int64(1797400000000)
@@ -84,7 +84,7 @@ func TestStage0FastRescueQuotedWriteFromStalePrimarySession(t *testing.T) {
 	}
 	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
 		V:          1,
-		OpID:       "op_fast_rescue_rule",
+		OpID:       fixtureID("op_fast_rescue_rule"),
 		Kind:       outbox.KindRule,
 		Origin:     outbox.OriginMCP,
 		NodeID:     "n21",
@@ -97,6 +97,11 @@ func TestStage0FastRescueQuotedWriteFromStalePrimarySession(t *testing.T) {
 	}
 
 	// First Stage 0 pass (only 4s after ReceivedAt, not 6h!) must immediately rescue and apply the rule!
+	before, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+	if err != nil || before.Stage0Deferred != 1 || before.Stage0Applied != 0 {
+		t.Fatalf("quote without a receipt claimed the op: %+v %v", before, err)
+	}
+	addRecordCall(t, paths, fs, "op_fast_rescue_rule", "antigravity:today-active")
 	res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
 	if err != nil {
 		t.Fatalf("stage0 fast rescue: %v", err)
@@ -268,7 +273,7 @@ func TestStage0BoundaryAwareQuotesAndProvisionalStaleDecidedAtStaysDeferred(t *t
 		t.Fatal(err)
 	}
 	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-		V: 1, OpID: "op_short_ok_defer", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		V: 1, OpID: fixtureID("op_short_ok_defer"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 		NodeID: "n23", SessionKey: "antigravity:stale-primary", CreatedAt: nowMs - 5*1000,
 		HumanQuote: "OK", Payload: shortRulePayload,
 	}, nowMs-4*1000); err != nil {
@@ -289,7 +294,7 @@ func TestStage0BoundaryAwareQuotesAndProvisionalStaleDecidedAtStaysDeferred(t *t
 		t.Fatal(err)
 	}
 	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-		V: 1, OpID: "op_disapprove_word_boundary_defer", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		V: 1, OpID: fixtureID("op_disapprove_word_boundary_defer"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 		NodeID: "n23", SessionKey: "antigravity:stale-primary", CreatedAt: nowMs - 5*1000,
 		HumanQuote: "approve", Payload: approvePayload,
 	}, nowMs-4*1000); err != nil {
@@ -311,7 +316,7 @@ func TestStage0BoundaryAwareQuotesAndProvisionalStaleDecidedAtStaysDeferred(t *t
 		t.Fatal(err)
 	}
 	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-		V: 1, OpID: "op_provisional_stale_guard", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		V: 1, OpID: fixtureID("op_provisional_stale_guard"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 		NodeID: "n23", SessionKey: "antigravity:pending-primary", CreatedAt: nowMs - 10*1000,
 		HumanQuote: "统一启用新版双阶段构建缓存校验策略", Payload: staleRescuePayload,
 	}, nowMs-150*1000); err != nil {
@@ -332,7 +337,7 @@ func TestStage0BoundaryAwareQuotesAndProvisionalStaleDecidedAtStaysDeferred(t *t
 		t.Fatal(err)
 	}
 	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-		V: 1, OpID: "op_english_multiword_primary", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		V: 1, OpID: fixtureID("op_english_multiword_primary"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 		NodeID: "n23", SessionKey: "codex:english-primary", CreatedAt: nowMs - 4*1000,
 		HumanQuote: "enable the build cache", Payload: engPrimaryPayload,
 	}, nowMs-3*1000); err != nil {
@@ -353,19 +358,23 @@ func TestStage0BoundaryAwareQuotesAndProvisionalStaleDecidedAtStaysDeferred(t *t
 		t.Fatal(err)
 	}
 	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-		V: 1, OpID: "op_english_multiword_rescue", Kind: outbox.KindRule, Origin: outbox.OriginMCP,
+		V: 1, OpID: fixtureID("op_english_multiword_rescue"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
 		NodeID: "n23", SessionKey: "antigravity:stale-primary", CreatedAt: nowMs - 3500,
 		HumanQuote: "prefer persistent worker builds", Payload: engRescuePayload,
 	}, nowMs-3*1000); err != nil {
 		t.Fatal(err)
 	}
 
+	addRecordCall(t, paths, fs, "op_english_multiword_primary", "codex:english-primary")
+	addRecordCall(t, paths, fs, "op_english_multiword_rescue", "codex:english-rescue-target")
+	addRecordCall(t, paths, fs, "op_short_ok_defer", "codex:unrelated-english")
+	addRecordCall(t, paths, fs, "op_disapprove_word_boundary_defer", "codex:dissent-english")
 	res1, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
 	if err != nil {
 		t.Fatalf("stage0 pass 1: %v", err)
 	}
-	if res1.Stage0Applied != 2 || res1.Stage0Backbound != 2 || res1.Stage0Rejected != 0 || res1.Stage0Deferred != 3 {
-		t.Fatalf("expected 2 multi-word English ops applied and 3 unsafe/stale ops safely deferred (0 rejected), got %+v", res1)
+	if res1.Stage0Applied != 2 || res1.Stage0Backbound != 2 || res1.Stage0Rejected != 2 || res1.Stage0Deferred != 1 {
+		t.Fatalf("expected 2 multi-word English ops applied and 2 bad quotes rejected, 1 receipt missing, got %+v", res1)
 	}
 
 	// Now antigravity:pending-primary transcript arrives at nowMs - 10s (> existing decided_at nowMs - 60s):
@@ -378,6 +387,7 @@ func TestStage0BoundaryAwareQuotesAndProvisionalStaleDecidedAtStaysDeferred(t *t
 		{ID: 99, Seq: 0, Role: "user", Time: nowMs - 10*1000, Text: "现在正式敲定：统一启用新版双阶段构建缓存校验策略。", Anchor: "h8c://desk/antigravity:pending-primary#id99"},
 	}
 
+	addRecordCall(t, paths, fs, "op_provisional_stale_guard", "antigravity:pending-primary")
 	res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 5000, Reader: fs})
 	if err != nil {
 		t.Fatalf("stage0 pass 2 after primary arrives: %v", err)
@@ -479,7 +489,7 @@ func TestStage0CrossCandidateReconcilesPoisonedNoteScopeAndDomain(t *testing.T) 
 		{ID: 1, Seq: 0, Role: "user", Time: nowMs - 18*3600*1000, Text: "旧仓库昨日会话内容。", Anchor: "h8c://desk/antigravity:wrong-repo-a#id1"},
 	}
 	fs.messages["n22/antigravity:real-general"] = []source.RawMessage{
-		{ID: 21, Seq: 0, Role: "user", Time: nowMs - 12000, Text: "把通用发版结论记一条便签，显式通用场域但未指明域的工程便签也记上，另外那条指定三号仓的便签也一并记下。", Anchor: "h8c://desk/antigravity:real-general#id21"},
+		{ID: 21, Seq: 0, Role: "user", Time: nowMs - 12000, Text: "把通用发版结论记一条便签，显式通用场域但未指明域的工程便签也记上，另外那条指定三号仓的便签也一并记下。顺便把那条显式归入个人生活域的便签和升级前旧队列生活便签都记一下。", Anchor: "h8c://desk/antigravity:real-general#id21"},
 	}
 	fs.messages["n22/antigravity:real-team"] = []source.RawMessage{
 		{ID: 25, Seq: 0, Role: "user", Time: nowMs - 11000, Text: "团队工作区占位会话下把这条工程协同定论记录归档。", Anchor: "h8c://desk/antigravity:real-team#id25"},
@@ -512,7 +522,7 @@ func TestStage0CrossCandidateReconcilesPoisonedNoteScopeAndDomain(t *testing.T) 
 		}
 		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
 			V:          1,
-			OpID:       opID,
+			OpID:       fixtureID(opID),
 			Kind:       outbox.KindNote,
 			Origin:     outbox.OriginMCP,
 			NodeID:     "n22",
@@ -535,11 +545,18 @@ func TestStage0CrossCandidateReconcilesPoisonedNoteScopeAndDomain(t *testing.T) 
 	writeNote("op_rebind_to_repob", "antigravity:wrong-repo-a", "二号仓快照定论", "repo:acme/repo-a", "work", true, true, "二号仓已经切换只读快照句柄并验收通过", nowMs-6000)
 	// Case 5: Explicit third scope repo:acme/explicit-third (!scopeInferred, domainInferred) -> keeps repo:acme/explicit-third + work!
 	writeNote("op_keep_explicit_third", "antigravity:wrong-repo-a", "三号仓显式指定定论", "repo:acme/explicit-third", "work", false, true, "另外那条指定三号仓的便签也一并记下", nowMs-5000)
-	// Case 6: Inferred scope="workspace:general" (scopeInferred=true) + EXPLICIT domain="life" (!domainInferred) from inside codex:real-repo-b -> MUST retain workspace:general + life!
+	// Case 6: Inferred scope="workspace:general" (scopeInferred=true) + EXPLICIT domain="life" (!domainInferred) from inside a permitted general workspace -> MUST retain workspace:general + life!
 	writeNote("op_keep_explicit_life_domain", "mcp:default", "仅显式指定生活域便签", "workspace:general", "life", true, false, "顺便把那条显式归入个人生活域的便签", nowMs-4000)
 	// Case 7: Pre-upgrade legacy queued note omitting both provenance flags (false, false) -> MUST retain workspace:general + life!
 	writeNote("op_keep_legacy_general_life", "mcp:default", "旧版本队列生活便签", "workspace:general", "life", false, false, "升级前旧队列生活便签都记一下", nowMs-3000)
 
+	addRecordCall(t, paths, fs, "op_rebind_to_general", "antigravity:real-general")
+	addRecordCall(t, paths, fs, "op_explicit_general_inferred_domain", "antigravity:real-general")
+	addRecordCall(t, paths, fs, "op_keep_explicit_third", "antigravity:real-general")
+	addRecordCall(t, paths, fs, "op_keep_explicit_life_domain", "antigravity:real-general")
+	addRecordCall(t, paths, fs, "op_keep_legacy_general_life", "antigravity:real-general")
+	addRecordCall(t, paths, fs, "op_team_placeholder_inferred_domain", "antigravity:real-team")
+	addRecordCall(t, paths, fs, "op_rebind_to_repob", "codex:real-repo-b")
 	res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
 	if err != nil {
 		t.Fatalf("stage0 scope reconciliation run: %v", err)
@@ -565,8 +582,8 @@ func TestStage0CrossCandidateReconcilesPoisonedNoteScopeAndDomain(t *testing.T) 
 		{"团队场域工程定论", "workspace:team", "work", "h8c://desk/antigravity:real-team#id25"},
 		{"二号仓快照定论", "repo:acme/repo-b", "work", "h8c://desk/codex:real-repo-b#id31"},
 		{"三号仓显式指定定论", "repo:acme/explicit-third", "work", "h8c://desk/antigravity:real-general#id21"},
-		{"仅显式指定生活域便签", "workspace:general", "life", "h8c://desk/codex:real-repo-b#id31"},
-		{"旧版本队列生活便签", "workspace:general", "life", "h8c://desk/codex:real-repo-b#id31"},
+		{"仅显式指定生活域便签", "workspace:general", "life", "h8c://desk/antigravity:real-general#id21"},
+		{"旧版本队列生活便签", "workspace:general", "life", "h8c://desk/antigravity:real-general#id21"},
 	} {
 		var gotScope, gotDomain, gotAuth string
 		if err := w.DB().QueryRowContext(ctx, `SELECT scope, domain, authority_anchor FROM event_notes WHERE title = ?`, want.title).Scan(&gotScope, &gotDomain, &gotAuth); err != nil {

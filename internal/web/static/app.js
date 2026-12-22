@@ -5,6 +5,11 @@ const clone = id => $(id).content.firstElementChild.cloneNode(true);
 const names = {gemini: "Gemini", chatgpt: "ChatGPT", claude: "Claude", "*": "所有平台"};
 const storageKey = "h8s.web.token";
 let token = localStorage.getItem(storageKey);
+const queueKey = "h8s.web.pending";
+const savedQueue = sessionStorage.getItem(queueKey) || "";
+// Existing tabs may still have the old space-separated list of IDs.
+const pending = new Map(savedQueue.startsWith("[") ? JSON.parse(savedQueue) :
+  savedQueue.split(" ").filter(Boolean).map(id => [id, "操作 " + id.slice(-6)]));
 let selected, previewTimer, toastTimer;
 let renderId = 0;
 let stateId = 0;
@@ -28,6 +33,40 @@ function notice(message, error = false) {
 }
 
 const report = error => notice(error.message, true);
+
+function saveQueue() {
+  sessionStorage.setItem(queueKey, JSON.stringify([...pending]));
+}
+
+function trackWrite(result, label) {
+  if (result.unchanged) return notice("本机内容未变");
+  pending.set(result.op_id, label);
+  saveQueue();
+  notice(label + "已在本机排队，等待账本确认");
+}
+
+function showReceipts({receipts, pending_outbox}) {
+  const updates = [];
+  let failed = false;
+  for (const [id, status] of Object.entries(receipts)) {
+    if (!pending.has(id) || (status !== "applied" && status !== "rejected")) continue;
+    const label = pending.get(id);
+    pending.delete(id);
+    if (status === "applied") updates.push(label + "已确认");
+    else {
+      failed = true;
+      updates.push("账本未接受" + label);
+    }
+  }
+  const waiting = [...pending.values()].reverse().join("、");
+  $("#queue").textContent = pending_outbox ?
+    [`${pending_outbox} 项已在本机排队，等待账本确认`, waiting].filter(Boolean).join(" · ") : "";
+  if (!updates.length) return;
+  saveQueue();
+  // Never replace a newer queued action with an earlier action's receipt.
+  if (waiting) updates.unshift(waiting + "仍在本机排队");
+  notice(updates.join("\n"), failed);
+}
 
 function domainOptions(select, domains, value) {
   select.replaceChildren(new Option("跟随路由", ""), ...domains.map(d => new Option(d, d)));
@@ -135,10 +174,11 @@ function renderProposals(list) {
     buttons.forEach(button => button.onclick = async () => {
       buttons.forEach(b => b.disabled = true);
       try {
-        await request("proposals/verdict", "POST", {
+        const result = await request("proposals/verdict", "POST", {
           target_id: p.id, verdict: button.value, expected_created_at: p.created_at,
         });
-        notice("审批已排队，等待编译");
+        const decision = button.value === "reject" ? "驳回" : "同意";
+        trackWrite(result, `提案「${p.target_key || p.id}」的${decision}决定`);
         await refresh();
       } catch (error) {
         report(error);
@@ -184,7 +224,7 @@ function renderCore({core, quotas}) {
         base.content = area.value.trim();
         base.updated_at = res.updated_at;
         area.defaultValue = area.value = base.content;
-        notice("心核修改已排队，等待编译");
+        trackWrite(res, `心核 ${name} 修改`);
         await refresh();
       } catch (error) {
         report(error);
@@ -201,10 +241,12 @@ function renderCore({core, quotas}) {
 
 async function refresh() {
   const id = ++stateId;
-  const state = await request("state");
+  const params = new URLSearchParams();
+  for (const op of pending.keys()) params.append("op_id", op);
+  const state = await request(pending.size ? "state?" + params : "state");
   if (stateId !== id) return;
   $("#status").textContent = "已连接 · rev " + state.snapshot_rev;
-  $("#queue").textContent = state.pending_outbox ? `${state.pending_outbox} 项等待 h8s compile 对账` : "";
+  showReceipts(state);
   domainOptions($("#domain"), state.domains, $("#domain").value);
   renderRoutes(state);
   renderProposals(state.proposals);
@@ -236,6 +278,7 @@ $("#pair").onsubmit = event => {
 };
 $("#unpair").onclick = () => {
   localStorage.removeItem(storageKey);
+  sessionStorage.removeItem(queueKey);
   location.reload();
 };
 $("#refresh").onclick = () => refresh().catch(report);

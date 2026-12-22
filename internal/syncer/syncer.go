@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"time"
 
@@ -174,40 +175,84 @@ func RunWithOptions(ctx context.Context, paths config.Paths, cfg *config.Config,
 		}
 	}
 
-	fl, ok, err := lock.TryAcquireExclusive(paths.SyncLock())
-	if err != nil {
-		return Result{}, err
-	}
-	if !ok {
-		return Result{Transport: transport, Locked: true, Message: "another sync is in progress"}, nil
-	}
-	defer fl.Close()
+	ctx, cancel := context.WithTimeout(ctx, SyncHardTimeout)
+	defer cancel()
+	return syncBatches(ctx, paths, transport, outbox.ReadAll, func(ops []outbox.Op) (Result, error) {
+		if opts.NowMs <= 0 {
+			nowMs = time.Now().UnixMilli()
+		}
+		switch transport {
+		case config.SyncTransportLocal:
+			return runLocalSync(ctx, paths, cfg, nowMs, ops)
+		case config.SyncTransportHTTP, config.SyncTransportSSH:
+			return runRemoteSync(ctx, paths, cfg, transport, opts, nowMs, ops)
+		default:
+			return Result{Transport: transport}, fmt.Errorf("unsupported sync transport %q", transport)
+		}
+	})
+}
 
-	// Enforce 20s hard timeout on the entire sync lifecycle.
-	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, SyncHardTimeout)
-		defer cancel()
-	}
-
-	switch transport {
-	case config.SyncTransportLocal:
-		return runLocalSync(ctx, paths, cfg, nowMs)
-
-	case config.SyncTransportHTTP, config.SyncTransportSSH:
-		return runRemoteSync(ctx, paths, cfg, transport, opts, nowMs)
-
-	default:
-		return Result{Transport: transport}, fmt.Errorf("unsupported sync transport %q", transport)
+// The append side always kicks a nonblocking sync. If it loses the lock,
+// the owner must see its append after unlocking. If it wins, that new owner
+// reads the queue under the same lock. No marker file or polling is needed.
+func syncBatches(ctx context.Context, paths config.Paths, transport string, read func(string) ([]outbox.Op, error), send func([]outbox.Op) (Result, error)) (Result, error) {
+	total := Result{Transport: transport}
+	sent := make(map[string]bool)
+	for first := true; ; first = false {
+		if err := ctx.Err(); err != nil {
+			return total, err
+		}
+		fl, ok, err := lock.TryAcquireExclusive(paths.SyncLock())
+		if err != nil {
+			return total, err
+		}
+		if !ok {
+			if first {
+				total.Locked = true
+				total.Message = "another sync is in progress"
+			}
+			return total, nil
+		}
+		ops, err := read(paths.OutboxFile())
+		var batch Result
+		if err == nil {
+			ops = slices.DeleteFunc(ops, func(op outbox.Op) bool { return sent[op.OpID] })
+			// An empty initial request still checks for snapshot updates.
+			if first || len(ops) > 0 {
+				batch, err = send(ops)
+				total.Applied += batch.Applied
+				total.Rejected += batch.Rejected
+				total.Deferred += batch.Deferred
+				total.AcceptedOps += batch.AcceptedOps
+				total.Pruned += batch.Pruned
+				total.Updated = total.Updated || batch.Updated
+				total.Rev, total.Message = batch.Rev, batch.Message
+			}
+		}
+		unlockErr := fl.Close()
+		if err != nil {
+			return total, err
+		}
+		if unlockErr != nil {
+			return total, unlockErr
+		}
+		for _, op := range ops {
+			sent[op.OpID] = true
+		}
+		// Check the real IDs in the queue *after* release. Already delivered ops
+		// may be present for hours until a snapshot contains a terminal receipt.
+		queued, err := read(paths.OutboxFile())
+		if err != nil {
+			return total, err
+		}
+		total.Remaining = len(queued)
+		if !slices.ContainsFunc(queued, func(op outbox.Op) bool { return !sent[op.OpID] }) {
+			return total, nil
+		}
 	}
 }
 
-func runLocalSync(ctx context.Context, paths config.Paths, cfg *config.Config, nowMs int64) (Result, error) {
-	ops, err := outbox.ReadAll(paths.OutboxFile())
-	if err != nil {
-		return Result{}, err
-	}
-
+func runLocalSync(ctx context.Context, paths config.Paths, cfg *config.Config, nowMs int64, ops []outbox.Op) (Result, error) {
 	w, err := store.OpenWriter(ctx, paths)
 	if err != nil {
 		return Result{}, err
@@ -286,15 +331,16 @@ func runLocalSync(ctx context.Context, paths config.Paths, cfg *config.Config, n
 	})
 
 	return Result{
-		Transport: config.SyncTransportLocal,
-		Applied:   sum.Applied,
-		Rejected:  sum.Rejected,
-		Deferred:  sum.Deferred,
-		Updated:   needExport,
-		Pruned:    pruned,
-		Remaining: remaining,
-		Rev:       snapMeta.Rev,
-		Message:   "local sync completed",
+		Transport:   config.SyncTransportLocal,
+		AcceptedOps: sum.AcceptedOps,
+		Applied:     sum.Applied,
+		Rejected:    sum.Rejected,
+		Deferred:    sum.Deferred,
+		Updated:     needExport,
+		Pruned:      pruned,
+		Remaining:   remaining,
+		Rev:         snapMeta.Rev,
+		Message:     "local sync completed",
 	}, nil
 }
 

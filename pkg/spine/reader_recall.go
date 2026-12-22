@@ -10,18 +10,20 @@ import (
 	"time"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
+	"github.com/Hebi8/hebi8-spine/internal/guard"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 )
 
 // RecallRequest specifies parameters for zero-FTS5 read-only recall (doc 03 §IV.1 / §IV.3).
 type RecallRequest struct {
-	Query             string `json:"query,omitempty"`
-	WorkspaceScope    string `json:"workspace_scope,omitempty"` // Current workspace scope for scope_visibility isolation
-	Scope             string `json:"scope,omitempty"`           // Explicit scope filter (--scope / MCP scope param)
-	Domain            string `json:"domain,omitempty"`          // Explicit domain slug or "all"
-	IncludeSuperseded bool   `json:"include_superseded,omitempty"`
-	IncludeRetracted  bool   `json:"include_retracted,omitempty"`
-	NowMs             int64  `json:"-"`
+	AllowedDomains    []string `json:"-"` // optional caller ceiling, nil keeps manual CLI semantics
+	Query             string   `json:"query,omitempty"`
+	WorkspaceScope    string   `json:"workspace_scope,omitempty"` // Current workspace scope for scope_visibility isolation
+	Scope             string   `json:"scope,omitempty"`           // Explicit scope filter (--scope / MCP scope param)
+	Domain            string   `json:"domain,omitempty"`          // Explicit domain slug or "all"
+	IncludeSuperseded bool     `json:"include_superseded,omitempty"`
+	IncludeRetracted  bool     `json:"include_retracted,omitempty"`
+	NowMs             int64    `json:"-"`
 }
 
 // RecallResult contains matched active rules, open works, marks, and event notes.
@@ -57,6 +59,15 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 	}
 
 	visibleDomains := r.resolveRecallDomains(req)
+	if req.AllowedDomains != nil {
+		visibleDomains = slices.DeleteFunc(visibleDomains, func(d string) bool {
+			return !slices.Contains(req.AllowedDomains, d) || req.Scope != "" && !r.cfg.IsDomainVisible(req.Scope, d)
+		})
+		// domainMatches treats an absent filter as unrestricted.
+		if len(visibleDomains) == 0 {
+			return RecallResult{}, fmt.Errorf("domain not visible to this caller")
+		}
+	}
 
 	// Step 3: Query snapshot.db (lexicon + processed_ops + supersedes + parameterized LIKE/instr search).
 	st := &State{
@@ -70,7 +81,8 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 	db := r.db
 	if db != nil {
 		st.HasSnapshot = true
-		err = r.querySnapshotForRecall(ctx, db, st, nowMs)
+		restricted := r.cfg != nil && slices.ContainsFunc(r.cfg.Domains, func(d string) bool { return !domainMatches(d, visibleDomains) })
+		err = r.querySnapshotForRecall(ctx, db, st, nowMs, restricted)
 	}
 	if err != nil {
 		return RecallResult{}, err
@@ -170,6 +182,10 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 		}
 	}
 
+	// Marks have no domain tags.
+	if req.AllowedDomains != nil && len(req.AllowedDomains) < len(r.cfg.Domains) {
+		st.Marks = nil
+	}
 	var matchedMarks []Mark
 	for _, m := range st.Marks {
 		if len(termGroups) == 0 || matchTermGroups(markHaystack(m), termGroups) {
@@ -212,7 +228,7 @@ func (r *Reader) resolveRecallDomains(req RecallRequest) []string {
 }
 
 // querySnapshotForRecall queries only the subset of the 10 snapshot contract tables needed for recall.
-func (r *Reader) querySnapshotForRecall(ctx context.Context, db *sql.DB, st *State, nowMs int64) error {
+func (r *Reader) querySnapshotForRecall(ctx context.Context, db *sql.DB, st *State, nowMs int64, restricted bool) error {
 	// meta rev
 	var revStr string
 	if err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT v FROM meta WHERE k = 'rev'), '0')`).Scan(&revStr); err == nil {
@@ -221,15 +237,21 @@ func (r *Reader) querySnapshotForRecall(ctx context.Context, db *sql.DB, st *Sta
 	// slot_rules
 	if rows, err := db.QueryContext(ctx, `
 SELECT slot_key, domain, category, scope_filter, statement, premise,
-       COALESCE(previous_statement, ''), authority_anchor, decided_at, active
+       COALESCE(previous_statement, ''), authority_anchor, decided_at, active,
+       COALESCE((SELECT v FROM meta WHERE k='slot_history:' || slot_rules.slot_key), '')
 FROM slot_rules ORDER BY slot_key ASC`); err == nil {
 		for rows.Next() {
 			var sr SlotRule
 			var act int
+			var proof string
 			if err := rows.Scan(&sr.SlotKey, &sr.Domain, &sr.Category, &sr.ScopeFilter, &sr.Statement,
-				&sr.Premise, &sr.PreviousStatement, &sr.AuthorityAnchor, &sr.DecidedAt, &act); err != nil {
+				&sr.Premise, &sr.PreviousStatement, &sr.AuthorityAnchor, &sr.DecidedAt, &act, &proof); err != nil {
 				rows.Close()
 				return err
+			}
+			// Hide unproven history before both matching and projection.
+			if restricted && sr.PreviousStatement != "" && proof != guard.RuleHistoryDigest(sr.Domain, sr.PreviousStatement) {
+				sr.PreviousStatement = ""
 			}
 			sr.Active = act == 1
 			st.SlotRules = append(st.SlotRules, sr)

@@ -322,6 +322,11 @@ func UpsertSlotRule(ctx context.Context, tx *sql.Tx, cfg *config.Config, in Slot
 	if err := ValidateSlotRuleContent(ctx, tx, cfg, in); err != nil {
 		return false, err
 	}
+	var oldDomain, oldText string
+	err = tx.QueryRowContext(ctx, "SELECT domain, statement FROM slot_rules WHERE slot_key=?", in.SlotKey).Scan(&oldDomain, &oldText)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
 	res, err := tx.ExecContext(ctx, `
 INSERT INTO slot_rules (
   slot_key, domain, category, scope_filter, statement, premise,
@@ -329,6 +334,7 @@ INSERT INTO slot_rules (
 ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, 1)
 ON CONFLICT(slot_key) DO UPDATE SET
   previous_statement = CASE
+    WHEN excluded.domain <> slot_rules.domain THEN NULL
     WHEN excluded.statement <> slot_rules.statement THEN slot_rules.statement
     ELSE slot_rules.previous_statement
   END,
@@ -352,7 +358,16 @@ WHERE excluded.decided_at > 0
 		return false, fmt.Errorf("upsert slot_rules %q: %w", in.SlotKey, err)
 	}
 	n, _ := res.RowsAffected()
-	return n > 0, nil
+	if n == 0 {
+		return false, nil
+	}
+	// Never attest a legacy previous_statement on an identical replay.
+	if oldDomain != "" && oldDomain != in.Domain {
+		_, err = tx.ExecContext(ctx, "DELETE FROM meta WHERE k=?", "slot_history:"+in.SlotKey)
+	} else if oldDomain == in.Domain && oldText != in.Statement {
+		err = SetMeta(ctx, tx, "slot_history:"+in.SlotKey, guard.RuleHistoryDigest(oldDomain, oldText))
+	}
+	return true, err
 }
 
 func loadActiveSlotRulesForBudget(ctx context.Context, tx *sql.Tx, candidateKey string) ([]guard.RedlineRule, int, bool, error) {
@@ -584,7 +599,7 @@ type OpenWorkInput struct {
 	Status    string
 }
 
-// UpsertOpenWork validates and upserts an open_works handoff entry (allows pending MCP @t anchors).
+// UpsertOpenWork accepts only final provenance. MCP handoffs are verified by Stage 0.
 func UpsertOpenWork(ctx context.Context, tx *sql.Tx, cfg *config.Config, in OpenWorkInput) error {
 	in.WorkKey = strings.TrimSpace(in.WorkKey)
 	if in.WorkKey == "" {
@@ -608,8 +623,7 @@ func UpsertOpenWork(ctx context.Context, tx *sql.Tx, cfg *config.Config, in Open
 	if err := guard.ValidateNoSecrets("open_works.next_step", in.NextStep); err != nil {
 		return err
 	}
-	// open_works.anchor explicitly allows pending MCP @t<unix_ms> anchors (doc 01 §II).
-	if err := guard.ValidateAnchor(in.Anchor, true); err != nil {
+	if err := guard.ValidateAnchor(in.Anchor, false); err != nil {
 		return fmt.Errorf("open_works.anchor: %w", err)
 	}
 	if in.UpdatedAt <= 0 {
@@ -1414,7 +1428,8 @@ ON CONFLICT(node_id, session_key) DO UPDATE SET
   parent_ref      = excluded.parent_ref,
   persona_mode    = excluded.persona_mode,
   bound_at        = excluded.bound_at
-WHERE excluded.bound_at >= session_bindings.bound_at;`,
+WHERE excluded.bound_at > session_bindings.bound_at OR
+      (excluded.bound_at = session_bindings.bound_at AND session_bindings.persona_mode <> 'off');`,
 		in.NodeID, in.NodeName, in.SessionKey, in.Host, in.HostSessionID,
 		in.Scope, in.Domain, in.ParentRef, in.PersonaMode, in.BoundAt,
 	)

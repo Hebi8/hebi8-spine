@@ -18,11 +18,16 @@ const recentSessionsMaxEntries = 64
 // It is never synced or exported to snapshot.db, allowing h8s mcp to resolve local cwd/session
 // hints even after outbox.jsonl has been pruned on edge nodes.
 type RecentSession struct {
+	Generation       int    `json:"generation,omitempty"`
+	Resume           bool   `json:"-"` // only an explicit SessionStart resume may reactivate a replaced key
 	NodeID           string `json:"node_id"`
 	NodeName         string `json:"node_name,omitempty"`
 	SessionKey       string `json:"session_key"`
 	Host             string `json:"host,omitempty"`
 	HostSessionID    string `json:"host_session_id,omitempty"`
+	InstanceID       string `json:"instance_id,omitempty"`
+	ReplacedBy       string `json:"replaced_by,omitempty"`
+	NativeConfirmed  bool   `json:"native_confirmed,omitempty"`
 	AmbientNativeKey string `json:"ambient_native_key,omitempty"`
 	Cwd              string `json:"cwd,omitempty"`
 	Scope            string `json:"scope,omitempty"`
@@ -96,17 +101,59 @@ func UpsertRecentSession(lockPath, filePath string, entry RecentSession) error {
 		entries = nil
 	}
 
+	// A resume is a new piece of evidence, unlike a delayed repeat of
+	// an older Hook. It must still belong to the same launcher and logical
+	// session, and cannot predate the generation it replaces.
+	resume := entry.Resume && entry.PersonaMode == "interactive" && entry.HostSessionID != "" && entry.InstanceID != ""
+	if resume {
+		for _, old := range entries {
+			if old.NodeID == entry.NodeID && old.InstanceID == entry.InstanceID && old.HostSessionID == entry.HostSessionID && old.PersonaMode == "interactive" && old.ReplacedBy == "" && entry.UpdatedAt <= old.UpdatedAt {
+				resume = false
+				break
+			}
+		}
+	}
+	advance := false
 	found := false
 	for i := range entries {
 		if entries[i].NodeID == entry.NodeID && entries[i].SessionKey == entry.SessionKey {
 			found = true
-			if entry.UpdatedAt >= entries[i].UpdatedAt {
-				if entries[i].BoundAt > 0 && entries[i].BoundAt < entry.BoundAt {
+			if entry.UpdatedAt > entries[i].UpdatedAt || entry.UpdatedAt == entries[i].UpdatedAt && (entry.PersonaMode == "off" || entries[i].PersonaMode != "off") {
+				if entry.Generation == entries[i].Generation && entries[i].BoundAt > 0 && entries[i].BoundAt < entry.BoundAt {
 					entry.BoundAt = entries[i].BoundAt
+				}
+				if entry.PersonaMode == "off" {
+					// A closing Hook can run with a stripped environment.
+					if entry.HostSessionID == "" {
+						entry.HostSessionID = entries[i].HostSessionID
+					}
+					if entry.InstanceID == "" {
+						entry.InstanceID = entries[i].InstanceID
+					}
+				}
+				if entry.InstanceID == entries[i].InstanceID && entry.HostSessionID == entries[i].HostSessionID {
+					if resume && entries[i].ReplacedBy != "" {
+						advance = true
+					} else {
+						entry.ReplacedBy = entries[i].ReplacedBy
+					}
 				}
 				entries[i] = entry
 			}
 			break
+		}
+	}
+	if !found || advance {
+		// Only a new main Hook for the same logical host session and launcher
+		// advances a generation. Re-entry and workers cannot promote themselves.
+		if entry.HostSessionID != "" && entry.PersonaMode != "worker" {
+			for i, old := range entries {
+				if old.SessionKey != entry.SessionKey && old.NodeID == entry.NodeID && old.HostSessionID == entry.HostSessionID && old.InstanceID == entry.InstanceID && old.PersonaMode == "interactive" {
+					// A connection may skip several rotations between tool calls.
+					// Keep every observed predecessor linked to the current generation.
+					entries[i].ReplacedBy = entry.SessionKey
+				}
+			}
 		}
 	}
 	if !found {

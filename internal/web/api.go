@@ -61,10 +61,17 @@ func (s *server) config() *config.Config {
 
 func (s *server) state(w http.ResponseWriter, r *http.Request) {
 	cfg := s.config()
-	st, err := s.reader.LoadOpeningState(r.Context(), time.Now().UnixMilli(), "workspace:general")
+	ids := r.URL.Query()["op_id"]
+	st, err := s.reader.LoadOpeningStateWithReceipts(r.Context(), time.Now().UnixMilli(), "workspace:general", ids...)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
+	}
+	receipts := make(map[string]string)
+	for _, id := range ids {
+		if e, ok := st.ProcessedOps[id]; ok {
+			receipts[id] = e.Status
+		}
 	}
 	accounts := []config.WebAccount{cfg.WebRoute("*", "*")}
 	for _, a := range cfg.WebAccounts {
@@ -80,7 +87,7 @@ func (s *server) state(w http.ResponseWriter, r *http.Request) {
 	}
 	reply(w, map[string]any{
 		"accounts": accounts, "domains": cfg.Domains, "default_domain": cfg.DefaultDomain,
-		"snapshot_rev": st.Rev, "pending_outbox": st.PendingOutboxCount,
+		"snapshot_rev": st.Rev, "pending_outbox": st.PendingOutboxCount, "receipts": receipts,
 		"proposals": pending, "core": map[string]spine.CoreFile{"self.md": st.CoreFiles["self.md"], "counterpart.md": st.CoreFiles["counterpart.md"]},
 		"quotas": map[string]int{"self.md": cfg.Quotas.SelfMaxRunes, "counterpart.md": cfg.Quotas.CounterpartMaxRunes},
 	})
@@ -274,5 +281,5 @@ func (s *server) core(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.maybeSpawnRemoteSync(cfg, true, now)
-	reply(w, map[string]any{"op_id": id, "updated_at": now})
+	reply(w, map[string]any{"op_id": id, "status": "queued", "updated_at": now})
 }

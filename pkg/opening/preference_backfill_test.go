@@ -210,6 +210,14 @@ func TestWorkspaceGeneralFoldsCatchAllNotesAndBackfillsPreferences(t *testing.T)
 	if !strings.Contains(res.XML, "派单默认模型") || !strings.Contains(res.XML, "待办粒度") {
 		t.Fatalf("expected top-2 behavioral preferences preserved in workspace:general opening:\n%s", res.XML)
 	}
+	if res.Sections.OpenWorksIncluded != 2 || res.Sections.OpenWorksCompact != 0 || res.Sections.RedlinesIncluded != 7 {
+		t.Fatalf("expected seven hard rules and two complete handoffs: %+v", res.Sections)
+	}
+	for _, work := range st.OpenWorks {
+		if !strings.Contains(res.XML, work.WorkKey) {
+			t.Fatalf("lost %s: %s", work.WorkKey, res.XML)
+		}
+	}
 	if got := guard.EstimateTokens(res.XML); res.EstimatedTokens != got {
 		t.Fatalf("token estimate mismatch: reported=%d measured=%d", res.EstimatedTokens, got)
 	}
@@ -247,5 +255,95 @@ func TestWorkspaceGeneralFoldsCatchAllNotesAndBackfillsPreferences(t *testing.T)
 	}
 	if got := guard.EstimateTokens(repoRes.XML); repoRes.EstimatedTokens != got {
 		t.Fatalf("repoRes token estimate mismatch: reported=%d measured=%d", repoRes.EstimatedTokens, got)
+	}
+}
+
+func TestBalancedLensUnderPressure(t *testing.T) {
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	now := time.UnixMilli(1800000000000)
+	const repo = "repo:example/engine"
+	const anchor = "h8c://desk/codex:session-12345678901234567890#id10"
+	st := &spine.State{
+		Marks: []spine.Mark{{TriggerKey: "check", MatchTokens: "go", EffectiveW: 0.9, Lesson: "核对平台要求", Anchors: []string{anchor}}},
+		EventNotes: []spine.EventNote{
+			{ID: "local", Scope: repo, Domain: "work", StatusTag: "decided", Decision: "当前仓库定论", DayLocal: "2026-12-01", AuthorityAnchor: anchor, Anchors: []string{anchor}},
+			{ID: "draft", Scope: repo, Domain: "work", StatusTag: "proposed_unconfirmed", Decision: "Draft that should yield", OccurredAt: 1},
+			{ID: "later", Scope: repo, Domain: "work", StatusTag: "proposed_unconfirmed", Decision: strings.Repeat("等待讨论", 38), OccurredAt: now.UnixMilli()},
+		},
+	}
+	for i := range 7 {
+		cat := "redline"
+		if i == 0 {
+			cat = "intentional"
+		}
+		st.SlotRules = append(st.SlotRules, spine.SlotRule{SlotKey: fmt.Sprint(i), Category: cat, Active: true, Domain: "work", ScopeFilter: "*", Statement: fmt.Sprintf("守则%d%s", i, strings.Repeat("文", 28)), AuthorityAnchor: anchor})
+	}
+	for i := range 8 {
+		st.SlotRules = append(st.SlotRules, spine.SlotRule{SlotKey: fmt.Sprintf("p%d", i), Category: "preference", Active: true, Domain: "work", ScopeFilter: "*", DecidedAt: now.UnixMilli() + int64(i), Statement: fmt.Sprintf("偏好%d%s", i, strings.Repeat("例", 32)), AuthorityAnchor: anchor})
+	}
+	for i := range 2 {
+		st.OpenWorks = append(st.OpenWorks, spine.OpenWork{WorkKey: fmt.Sprintf("task-%d", i), Domain: "work", Scope: repo, UpdatedAt: now.Add(-time.Duration(i+1) * time.Hour).UnixMilli(), Status: "open", Anchor: fmt.Sprintf("h8c://desk/codex:incoming-%d#id1", i), Summary: strings.Repeat("正文", 76), NextStep: strings.Repeat("下步", 64)})
+	}
+	st.OpenWorks = append(st.OpenWorks, spine.OpenWork{WorkKey: "hidden", Domain: "life", Scope: repo, Status: "open", UpdatedAt: now.UnixMilli(), Summary: "hidden"})
+	opts := opening.Options{Scope: repo, StackTokens: []string{"go"}, Now: now}
+	full := opening.Render(cfg, st, opts)
+	if full.Sections.OpenWorksCompact != 2 || full.Sections.RedlinesIncluded != 7 || full.Sections.MarksIncluded != 1 || full.Sections.NotesIncluded < 1 || strings.Contains(full.XML, "Draft that should yield") {
+		t.Fatalf("lost lens: %+v\n%s", full.Sections, full.XML)
+	}
+	for _, want := range []string{"偏好7", "偏好6", "当前仓库定论", "task-0 · work · 1h 前", "task-1 · work · 2h 前", st.OpenWorks[0].Anchor, st.OpenWorks[1].Anchor} {
+		if !strings.Contains(full.XML, want) {
+			t.Fatalf("missing %q: %s", want, full.XML)
+		}
+	}
+	if strings.Contains(full.XML, "hidden") || strings.Contains(full.XML, "正文") || strings.Contains(full.XML, "下步") {
+		t.Fatal("truncated or cross-domain handoff")
+	}
+	// Exercise exact rounding and heading costs through both compression and
+	// restoration as the available space increases.
+	for _, budget := range []int{520, 570, 640, 712, 800, 834, 849, 850, 920, 1130, 1600} {
+		cfg.Budgets.Section2Max = budget
+		res := opening.Render(cfg, st, opts)
+		_, body, _ := strings.Cut(res.XML, "\n")
+		section, _, ok := strings.Cut(body, "\n\n[当下坐标]")
+		if !ok || guard.EstimateTokens(section) > budget || res.EstimatedTokens != guard.EstimateTokens(res.XML) || res.EstimatedTokens > cfg.Budgets.CompanionTotal || res.Sections.RedlinesIncluded != 7 {
+			t.Fatalf("bad budget %d: %+v", budget, res.Sections)
+		}
+		if again := opening.Render(cfg, st, opts); again.XML != res.XML {
+			t.Fatal("not deterministic")
+		}
+	}
+	opts.Mode = "worker"
+	if got := opening.Render(cfg, st, opts); strings.Contains(got.XML, "[偏好]") || got.Sections.OpenWorksCompact != 0 {
+		t.Fatal("worker inherited interactive content")
+	}
+	opts.Mode = "interactive"
+	for _, tier := range []string{opening.TierStatic, opening.TierDelta} {
+		opts.Tier = tier
+		got := opening.Render(cfg, st, opts)
+		if got.Sections.OpenWorksCompact != 0 || strings.Contains(got.XML, "h8c://") {
+			t.Fatalf("local references in %s", tier)
+		}
+	}
+}
+func TestGeneralNotesYieldBeforeHandoffAtTotalCap(t *testing.T) {
+	cfg := config.DefaultConfig(config.ProfileCraft)
+	now := time.UnixMilli(1800000000000)
+	opts := opening.Options{Scope: "workspace:general", Now: now}
+	const anchor = "h8c://desk/codex:brief#id7"
+	st := &spine.State{OpenWorks: []spine.OpenWork{{WorkKey: "wk:transfer", Scope: opts.Scope, Domain: "work", NodeID: "desk", Summary: strings.Repeat("进度", 77), NextStep: strings.Repeat("下一步", 44), Status: "open", UpdatedAt: now.UnixMilli(), Anchor: anchor}}}
+	for i := range 7 {
+		st.TrunkNodes = append(st.TrunkNodes, spine.TrunkNode{ID: fmt.Sprint(i), Domain: "work", DayLocal: "2027-01-15", OccurredAt: now.UnixMilli() - int64(i), SummaryText: strings.Repeat("主干", 45), Anchors: []string{anchor}})
+	}
+	base := opening.Render(cfg, st, opts)
+	st.EventNotes = []spine.EventNote{{ID: "catchall", Scope: opts.Scope, Domain: "work", Title: "通用杂项", StatusTag: "decided", Decision: strings.Repeat("决定", 80), Premise: strings.Repeat("前提", 45), Anchors: []string{anchor}}}
+	roomy := *cfg
+	roomy.Budgets.CraftTotal = 2000
+	raw := opening.Render(&roomy, st, opts)
+	if raw.EstimatedTokens <= cfg.Budgets.CraftTotal || raw.Sections.NotesIncluded != 1 || raw.Sections.OpenWorksCompact != 0 {
+		t.Fatalf("fixture must exceed only the total cap: %d %+v", raw.EstimatedTokens, raw.Sections)
+	}
+	got := opening.Render(cfg, st, opts)
+	if got.XML != base.XML || got.Sections.NotesFolded != 1 || got.Sections.OpenWorksCompact != 0 || got.EstimatedTokens != guard.EstimateTokens(got.XML) || got.EstimatedTokens > cfg.Budgets.CraftTotal {
+		t.Fatalf("total cap folded the wrong block: %+v", got.Sections)
 	}
 }

@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
-	"github.com/Hebi8/hebi8-spine/internal/guard"
+	"github.com/Hebi8/hebi8-spine/internal/host"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/syncer"
 	"github.com/Hebi8/hebi8-spine/pkg/opening"
@@ -26,6 +26,7 @@ const (
 
 // StdinEnvelope models the common JSON payload delivered by claude, codex, and antigravity hooks.
 type StdinEnvelope struct {
+	Source               string   `json:"source"`
 	HookEventName        string   `json:"hook_event_name"`
 	SessionID            string   `json:"session_id"`
 	AgentID              string   `json:"agent_id"`
@@ -40,6 +41,7 @@ type StdinEnvelope struct {
 // Options configures a single `h8s hook <host>` invocation.
 type Options struct {
 	Host             string
+	LauncherID       string
 	Subagent         bool
 	CwdFlag          string
 	ScopeFlag        string
@@ -69,7 +71,7 @@ type Outcome struct {
 // Run executes the deterministic hot-path session hook (0 network, 0 LLM):
 // 1. Parse stdin JSON and derive workspace CWD, session_key, scope, domain, persona_mode
 // 2. Lock-free check of deterministic bind op_id in outbox.jsonl and snapshot.db(processed_ops)
-// 3. On first bind only, append session_bind under outbox.lock with fsync=false
+// 3. On first bind or changed attribution, append session_bind under outbox.lock with fsync=false
 // 4. If persona_mode == "off", write 0 bytes to stdout and return cleanly
 // 5. Render opening via pkg/opening and write exact host-specific JSON envelope to stdout
 // 6. Trigger detached Setsid background sync when effective transport != "none"
@@ -139,10 +141,11 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 		domain, _ = cfg.ResolveDomain(scopeInfo.Scope, "")
 	}
 
-	hostSessionID := firstNonEmptyEnv(cfg.HostSessionIDEnvs, getenv)
+	signals := host.Identify(cfg, getenv, opts.LauncherID)
+	hostSessionID := signals.SessionID
 	parentRef := strings.TrimSpace(env.ParentConversationID)
 	if parentRef == "" {
-		parentRef = firstNonEmptyEnv(cfg.ParentSessionIDEnvs, getenv)
+		parentRef = host.FirstEnv(cfg.ParentSessionIDEnvs, getenv)
 	}
 
 	out := Outcome{
@@ -157,15 +160,32 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 
 	// Deterministic bind op_id + lock-free dedup against outbox.jsonl and snapshot.db(processed_ops).
 	if sessionKey != "" {
-		bindOpID := outbox.DeterministicBindOpID(node.NodeID, sessionKey, personaMode)
-		out.BindOpID = bindOpID
-
-		exists, derr := reader.HasOpIDLockFree(ctx, bindOpID)
-		if derr != nil {
-			return out, derr
+		var previous outbox.RecentSession
+		if paths.CacheDir != "" {
+			recent, _ := outbox.ReadRecentSessions(paths.RecentSessionsFile())
+			for _, b := range recent {
+				if b.NodeID == node.NodeID && b.SessionKey == sessionKey {
+					previous = b
+					break
+				}
+			}
 		}
+		generation, exists, err := bindingGeneration(ctx, reader, node.NodeID, sessionKey, personaMode, previous)
+		if err != nil {
+			return out, err
+		}
+		bindOpID := outbox.BindingID(node.NodeID, sessionKey, personaMode, generation)
+		// Route changes within the same active period do not invalidate
+		// earlier pending writes. Only the matching off receipt does.
+		if exists && personaMode != "off" && paths.CacheDir != "" &&
+			(previous.Scope != scopeInfo.Scope || previous.Domain != domain || previous.PersonaMode != personaMode) {
+			bindOpID = outbox.NewOpID("bind")
+			exists = false
+		}
+		out.BindOpID = bindOpID
 		if !exists {
 			payload, err := outbox.MarshalPayload(outbox.SessionBindPayload{
+				Generation:    generation,
 				NodeID:        node.NodeID,
 				NodeName:      node.NodeName,
 				SessionKey:    sessionKey,
@@ -200,14 +220,21 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 		// Always refresh local-only recent session hints (including persona_mode="off")
 		// so h8s mcp can resolve local cwd/session hints even after outbox pruning.
 		if paths.CacheDir != "" {
-			ambientNativeKey := detectAmbientNativeKey(sessionKey, isSubagent, getenv)
+			ambientNativeKey := signals.NativeKey
+			if isSubagent || ambientNativeKey == sessionKey {
+				ambientNativeKey = ""
+			}
 			_ = outbox.UpsertRecentSession(paths.RecentSessionsLock(), paths.RecentSessionsFile(), outbox.RecentSession{
+				Generation:       generation,
 				NodeID:           node.NodeID,
 				NodeName:         node.NodeName,
 				SessionKey:       sessionKey,
 				Host:             opts.Host,
 				HostSessionID:    hostSessionID,
 				AmbientNativeKey: ambientNativeKey,
+				NativeConfirmed:  signals.NativeKey == sessionKey,
+				Resume:           !isSubagent && eventName == "SessionStart" && env.Source == "resume",
+				InstanceID:       signals.InstanceID,
 				Cwd:              cwd,
 				Scope:            scopeInfo.Scope,
 				Domain:           domain,
@@ -265,42 +292,40 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 	return out, nil
 }
 
-// detectAmbientNativeKey inspects the 3 official native CLI session env vars when a
-// top-level (!isSubagent) session hooks with a known stdin sessionKey. Only when a
-// single native session env var is present in the environment and differs from sessionKey
-// (meaning the host did not export its own competing native env var) is it recorded as
-// a leaked daemon/parent env var; nested multi-env CLIs already trigger multi-env ambiguity
-// in resolveNativeSessionKey without invalidating the still-running parent session.
-func detectAmbientNativeKey(sessionKey string, isSubagent bool, getenv func(string) string) string {
-	if isSubagent || sessionKey == "" {
-		return ""
+// A generation ends at its deterministic off receipt. Resume from the
+// local hint where possible. After eviction, the same IDs in outbox and
+// processed_ops reconstruct the sequence without relying on wall time.
+func bindingGeneration(ctx context.Context, r *spine.Reader, node, key, mode string, prev outbox.RecentSession) (int, bool, error) {
+	has := func(mode string, n int) (bool, error) {
+		return r.HasOpIDLockFree(ctx, outbox.BindingID(node, key, mode, n))
 	}
-	nativeEnvs := []struct {
-		env    string
-		prefix string
-	}{
-		{"CLAUDE_CODE_SESSION_ID", "claude-code:"},
-		{"CODEX_THREAD_ID", "codex:"},
-		{"ANTIGRAVITY_CONVERSATION_ID", "antigravity:"},
+	g := prev.Generation
+	for {
+		closed, err := has("off", g)
+		if err != nil {
+			return 0, false, err
+		}
+		if !closed {
+			break
+		}
+		g++
 	}
-	var matched string
-	nonEmptyCount := 0
-	for _, item := range nativeEnvs {
-		if id := strings.TrimSpace(getenv(item.env)); id != "" {
-			nonEmptyCount++
-			if nonEmptyCount > 1 {
-				return ""
-			}
-			cand := item.prefix + id
-			if guard.ValidateSessionKey(cand) == nil {
-				matched = cand
-			}
+	if mode != "off" {
+		seen, err := has(mode, g)
+		return g, seen, err
+	}
+	if g > 0 && (prev.SessionKey == "" || prev.PersonaMode == "off") {
+		// A repeated close stays in the last closed generation unless an
+		// active binding was published since then (e.g. after cache eviction).
+		opened, err := has("interactive", g)
+		if err == nil && !opened {
+			opened, err = has("worker", g)
+		}
+		if err != nil || !opened {
+			return g - 1, true, err
 		}
 	}
-	if matched != "" && matched != sessionKey {
-		return matched
-	}
-	return ""
+	return g, false, nil
 }
 
 func resolveHookCwd(cwdFlag string, env StdinEnvelope, getenv func(string) string) string {
@@ -384,15 +409,6 @@ func resolvePersonaMode(eventName string, subagentFlag bool, env StdinEnvelope, 
 		return "worker"
 	}
 	return "interactive"
-}
-
-func firstNonEmptyEnv(names []string, getenv func(string) string) string {
-	for _, name := range names {
-		if v := strings.TrimSpace(getenv(name)); v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func marshalHostEnvelope(host, eventName, contextText string) ([]byte, error) {

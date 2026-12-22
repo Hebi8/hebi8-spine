@@ -344,17 +344,23 @@ func (r *Reader) HasOpIDLockFree(ctx context.Context, opID string) (bool, error)
 // LoadState executes the strict 3-step lock-free linearizable read order and returns
 // the merged view over the 10 snapshot contract tables + un-reconciled outbox overlay.
 func (r *Reader) LoadState(ctx context.Context, nowMs int64) (*State, error) {
-	return r.loadState(ctx, nowMs, "")
+	return r.loadState(ctx, nowMs, "", nil)
 }
 
 // LoadOpeningState reads candidates for rendering one scope at nowMs.
 // It includes decisions from other scopes that can supersede notes, but only
 // the processed receipts needed to reconcile the local outbox.
 func (r *Reader) LoadOpeningState(ctx context.Context, nowMs int64, scope string) (*State, error) {
-	return r.loadState(ctx, nowMs, scope)
+	return r.loadState(ctx, nowMs, scope, nil)
 }
 
-func (r *Reader) loadState(ctx context.Context, nowMs int64, openingScope string) (*State, error) {
+// LoadOpeningStateWithReceipts additionally checks operation IDs that may
+// already have left the local queue, using the same snapshot as the view.
+func (r *Reader) LoadOpeningStateWithReceipts(ctx context.Context, nowMs int64, scope string, receiptIDs ...string) (*State, error) {
+	return r.loadState(ctx, nowMs, scope, receiptIDs)
+}
+
+func (r *Reader) loadState(ctx context.Context, nowMs int64, openingScope string, receiptIDs []string) (*State, error) {
 	if nowMs <= 0 {
 		nowMs = time.Now().UnixMilli()
 	}
@@ -380,7 +386,7 @@ func (r *Reader) loadState(ctx context.Context, nowMs int64, openingScope string
 	db := r.db
 	if db != nil {
 		st.HasSnapshot = true
-		err = querySnapshotTables(ctx, db, st, nowMs, openingScope, ops)
+		err = querySnapshotTables(ctx, db, st, nowMs, openingScope, ops, receiptIDs)
 	}
 	r.mu.RUnlock()
 	if err != nil {
@@ -420,7 +426,7 @@ func parseStringArrayJSON(raw string) []string {
 // OpeningTrunkWindowMs is the age limit for unpinned daily entries in an opening.
 const OpeningTrunkWindowMs = 10 * 86400000
 
-func querySnapshotTables(ctx context.Context, db *sql.DB, st *State, nowMs int64, openingScope string, ops []outbox.Op) error {
+func querySnapshotTables(ctx context.Context, db *sql.DB, st *State, nowMs int64, openingScope string, ops []outbox.Op, receiptIDs []string) error {
 	// 0. meta
 	{
 		rows, err := db.QueryContext(ctx, `SELECT k, v FROM meta`)
@@ -707,15 +713,18 @@ ORDER BY created_at DESC, id ASC`)
 		query := `SELECT op_id, kind, status, reason, processed_at FROM processed_ops`
 		var args []any
 		if openingScope != "" {
-			// Opening only needs receipts for the outbox read before the snapshot.
-			if len(ops) == 0 {
+			// Keep Web receipts and the projected view on the same snapshot inode.
+			if len(ops)+len(receiptIDs) == 0 {
 				return nil
 			}
-			ids := make([]string, len(ops))
-			for i := range ops {
-				ids[i] = ops[i].OpID
+			ids := make([]string, 0, len(ops)+len(receiptIDs))
+			for _, op := range ops {
+				ids = append(ids, op.OpID)
+				if op.Origin == outbox.OriginMCP && op.BoundCaller() {
+					ids = append(ids, op.ClosingID())
+				}
 			}
-			raw, err := json.Marshal(ids)
+			raw, err := json.Marshal(append(ids, receiptIDs...))
 			if err != nil {
 				return err
 			}
@@ -781,17 +790,38 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 		loc = cfg.Location()
 	}
 
+	// An off Hook can arrive after a pending write, and can itself be
+	// reconciled before compile has finished verifying the write.
+	binds := make(map[string]bool)
+	for _, op := range ops {
+		if op.Origin == outbox.OriginHook && op.Kind == outbox.KindSessionBind {
+			binds[op.OpID] = true
+		}
+	}
+
 	for _, op := range ops {
 		if _, reconciled := st.ProcessedOps[op.OpID]; reconciled {
 			continue
 		}
 		st.PendingOutboxCount++
 		pendingVerify := op.Origin == outbox.OriginMCP
+		// Unknown callers have no safe projection. A handoff is a replacement
+		// (including status=done), so also wait for its source receipt.
+		if pendingVerify {
+			if !op.BoundCaller() || op.Caller.PersonaMode != "interactive" || op.Kind == outbox.KindHandoff {
+				continue
+			}
+			off := op.ClosingID()
+			if binds[off] || st.ProcessedOps[off].Status == "applied" {
+				continue
+			}
+		}
 
+		mayProject := func(domain string) bool { return !pendingVerify || slices.Contains(op.Caller.VisibleDomains, domain) }
 		switch op.Kind {
 		case outbox.KindRule:
 			var p outbox.RulePayload
-			if err := json.Unmarshal(op.Payload, &p); err != nil || p.SlotKey == "" {
+			if err := json.Unmarshal(op.Payload, &p); err != nil || p.SlotKey == "" || !mayProject(p.Domain) {
 				continue
 			}
 			if p.ScopeFilter == "" {
@@ -802,15 +832,20 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 			}
 			if idx, ok := ruleIdx[p.SlotKey]; ok {
 				existing := st.SlotRules[idx]
+				if !mayProject(existing.Domain) {
+					continue
+				}
 				if pendingVerify && !existing.PendingVerify && existing.Active {
 					// Never overwrite an authoritative active rule with an unverified MCP proposal;
 					// preserve original authoritative text and attach pending edit hint.
-					if p.DecidedAt >= existing.DecidedAt {
+					if p.Domain == existing.Domain && p.DecidedAt >= existing.DecidedAt {
 						st.SlotRules[idx].PendingStatement = p.Statement
 					}
 				} else if p.DecidedAt > existing.DecidedAt || (p.DecidedAt == existing.DecidedAt && existing.Active) {
 					prev := existing.PreviousStatement
-					if p.Statement != existing.Statement {
+					if p.Domain != existing.Domain {
+						prev = ""
+					} else if p.Statement != existing.Statement {
 						prev = existing.Statement
 					}
 					st.SlotRules[idx] = SlotRule{
@@ -845,7 +880,7 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 
 		case outbox.KindNote:
 			var p outbox.NotePayload
-			if err := json.Unmarshal(op.Payload, &p); err != nil || p.Title == "" {
+			if err := json.Unmarshal(op.Payload, &p); err != nil || p.Title == "" || !mayProject(p.Domain) {
 				continue
 			}
 			occ := p.OccurredAt
@@ -935,7 +970,7 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 			}
 			if strings.HasPrefix(p.TargetID, "slot:") {
 				key := strings.TrimPrefix(p.TargetID, "slot:")
-				if idx, ok := ruleIdx[key]; ok && dec >= st.SlotRules[idx].DecidedAt {
+				if idx, ok := ruleIdx[key]; ok && dec >= st.SlotRules[idx].DecidedAt && mayProject(st.SlotRules[idx].Domain) {
 					if pendingVerify {
 						// Unverified MCP retract MUST NOT deactivate or hide an authoritative rule.
 						st.SlotRules[idx].PendingRetract = true
@@ -945,7 +980,7 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 						st.SlotRules[idx].AuthorityAnchor = p.AuthorityAnchor
 					}
 				}
-			} else if idx, ok := noteIdx[p.TargetID]; ok && !st.EventNotes[idx].Redacted {
+			} else if idx, ok := noteIdx[p.TargetID]; ok && !st.EventNotes[idx].Redacted && mayProject(st.EventNotes[idx].Domain) {
 				if pendingVerify {
 					// Unverified MCP retract MUST NOT hide an authoritative event_note.
 					st.EventNotes[idx].PendingRetract = true
@@ -961,7 +996,7 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 			if err := json.Unmarshal(op.Payload, &p); err != nil || p.TargetID == "" {
 				continue
 			}
-			if idx, ok := propIdx[p.TargetID]; ok && st.Proposals[idx].Status == "pending" && st.Proposals[idx].CreatedAt == p.ExpectedCreatedAt {
+			if idx, ok := propIdx[p.TargetID]; ok && mayProject(st.Proposals[idx].Domain) && st.Proposals[idx].Status == "pending" && st.Proposals[idx].CreatedAt == p.ExpectedCreatedAt {
 				if pendingVerify {
 					st.Proposals[idx].PendingVerify = true
 					st.Proposals[idx].ResolutionNote = p.Reason

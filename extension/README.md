@@ -18,7 +18,7 @@
 - `auto` 默认挂载无历史新会话的首轮开局，点右侧 × 可跳过本轮。`manual` 在菜单中点「本轮挂载」后生效，可在发送前取消。切换账号、路由或新会话会重置本轮选择。`off` 和后续回合仅归档。
 - 草稿保持原样，发送时才在提问前拼入开局。首轮发送时若账号尚未就绪，扩展最多等 500 毫秒。超时或连接失败时原消息照常发送。等待期间编辑草稿、切换账号或离开页面会取消本次挂载和发送。已发送的开局在用户气泡里折叠为一行，可随时展开。折叠只影响网页显示，平台收到的消息和本地原片都包含完整开局。
 - 场域留空使用 `workspace:general`。域留空时，开局可见集沿用 `scope_visibility`，编译归属按 `domain_routes` 和默认域解析。显式选域会把开局限制在该可见域，并固定网页便签的编译域。心核与跨场域印记仍遵循通用开局契约。工作台可预览关闭注入的账号，扩展不会取得该账号的开局原文。
-- 心核保存和提案审批先追加 `outbox.jsonl`。工作台立即显示待对账结果。单机用 `h8s compile --stage0-only` 落账，云边部署按已有 `h8s sync` 流程同步操作。
+- 心核保存和提案审批先追加 `outbox.jsonl`，成功响应 `status=queued` 和 `op_id` 只表示本机已排队。当前标签页的 `sessionStorage` 暂存操作 ID 和对象标签（心核文件名，或提案目标与同意、驳回动作）。刷新时按 ID 分别显示仍排队及已确认的操作。驳回决定已确认表示账本采纳了该决定。账本拒收操作会另行提示。断开配对会清空标签页的跟踪列表。单机用 `h8s compile --stage0-only` 落账，云边部署按已有 `h8s sync` 流程上传并拉取后续快照。Hub 接收入箱后仍需编译处理。
 
 已有 `config.json` 无须迁移。以下片段可合并到配置中。手动修改文件后重启服务，工作台内的修改即时生效。
 
@@ -48,7 +48,7 @@
 
 | 接口 | 输入与结果 |
 |---|---|
-| `GET /api/v1/state` | 有效账号路由、可选域、当前修订、待批提案、可编辑心核及配额 |
+| `GET /api/v1/state` | 有效账号路由、可选域、当前修订、待批提案、可编辑心核及配额。可重复传 `op_id`，`receipts` 仅返回所查 ID 在当前快照中的终态 `applied` 或 `rejected` |
 | `GET /api/v1/open` | 用 `provider` 与 `account_key` 选择账号，或传 `scope`、`domain` 自定义透镜。`mode` 可为 `interactive` 或 `worker`。`tier` 可为 `full`、`static` 或 `delta`，省略时随[本机同步标记](../docs/design/03-opening-and-interfaces.md#opening-tiers)自动选择完整或增量开场。返回 `xml`、`characters`、`estimated_tokens` 和 `snapshot_rev` |
 | `PUT /api/v1/accounts` | 每次提交一条完整账号规则。仅发现时传身份、标签及 `discovered: true`，保留已有设置 |
 | `POST /api/v1/webchats/sync` | `provider`、`account_key`、`account_label`、`conversation_id`、`title`、`model`、`updated_at_ms` 和 `messages`。每条含 `id` 或 `turn_key`，以及 `seq`、`role`、`text`、`time_ms`。全局序号另标 `global_seq: true`，省略时按局部序号合并 |

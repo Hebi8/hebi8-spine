@@ -32,7 +32,8 @@ type Options struct {
 	Cwd              string
 	DisableSpawnSync bool
 	Getenv           func(string) string
-	ParentCwdFn      func() string
+	ParentCwdFn      func() string // retained for callers, never used as identity
+	LauncherID       string
 	NowFn            func() time.Time
 }
 
@@ -80,32 +81,26 @@ type rpcError struct {
 
 // Server serves JSON-RPC 2.0 MCP over stdio, auto-supporting both Content-Length and JSONL framing.
 type Server struct {
-	paths       config.Paths
-	cfg         *config.Config
-	reader      *spine.Reader
-	opts        Options
-	node        config.NodeIdentity
-	cwd         string
-	scope       string
-	startedAtMs int64
-	getenv      func(string) string
-	parentCwdFn func() string
-	nowFn       func() time.Time
-
-	mu                sync.Mutex
-	establishedNative string
+	paths        config.Paths
+	cfg          *config.Config
+	reader       *spine.Reader
+	opts         Options
+	node         config.NodeIdentity
+	getenv       func(string) string
+	nowFn        func() time.Time
+	mu           sync.Mutex
+	pinned       string
+	pinnedHostID string
+	cwdScope     string
+	ceiling      []string
+	closed       *outbox.RecentSession
 }
 
-// NewServer constructs a local stdio MCP server and eagerly validates any active native
-// session binding so parent identity is established before later nested child CLIs start.
+// NewServer captures the launch configuration. Tool calls resolve Hook state lazily.
 func NewServer(paths config.Paths, cfg *config.Config, reader *spine.Reader, opts Options) *Server {
 	getenv := opts.Getenv
 	if getenv == nil {
 		getenv = os.Getenv
-	}
-	parentCwdFn := opts.ParentCwdFn
-	if parentCwdFn == nil {
-		parentCwdFn = defaultParentCwd
 	}
 	nowFn := opts.NowFn
 	if nowFn == nil {
@@ -116,48 +111,13 @@ func NewServer(paths config.Paths, cfg *config.Config, reader *spine.Reader, opt
 	userCfgDir, _ := os.UserConfigDir()
 	node := config.ResolveNodeIdentityWithEnv(cfg, getenv, home, userCfgDir)
 
-	cwd := strings.TrimSpace(opts.Cwd)
-	if cwd == "" {
-		cwd = strings.TrimSpace(getenv("CLAUDE_PROJECT_DIR"))
+	s := &Server{paths: paths, cfg: cfg, reader: reader, opts: opts, node: node, getenv: getenv, nowFn: nowFn}
+	// An operator-supplied working directory can restrict access, never identify a session.
+	if opts.Cwd != "" {
+		s.cwdScope = spine.ResolveScopeWithEnv(cfg, opts.Cwd, "", "", "", getenv).Scope
 	}
-	if cwd == "" {
-		cwd, _ = os.Getwd()
-	}
-	cwd = cleanDir(cwd)
-
-	explicitScope := strings.TrimSpace(opts.Scope)
-	envScope := strings.TrimSpace(getenv("H8S_SCOPE"))
-	scopeInfo := spine.ResolveScopeWithEnv(cfg, cwd, explicitScope, envScope, "", getenv)
-	scope := scopeInfo.Scope
-
-	startedAtMs := nowFn().UnixMilli()
-	if strings.TrimSpace(opts.Cwd) == "" && explicitScope == "" && envScope == "" && scope == "workspace:general" {
-		if ppidCwd := cleanDir(parentCwdFn()); ppidCwd != "" {
-			ppidScope := spine.ResolveScopeWithEnv(cfg, ppidCwd, "", "", "", getenv).Scope
-			if ppidScope != "workspace:general" {
-				cwd = ppidCwd
-				scope = ppidScope
-			} else if hasActiveWorkspaceCwd(paths, node.NodeID, ppidCwd, startedAtMs) {
-				cwd = ppidCwd
-			}
-		}
-	}
-
-	srv := &Server{
-		paths:       paths,
-		cfg:         cfg,
-		reader:      reader,
-		opts:        opts,
-		node:        node,
-		cwd:         cwd,
-		scope:       scope,
-		startedAtMs: startedAtMs,
-		getenv:      getenv,
-		parentCwdFn: parentCwdFn,
-		nowFn:       nowFn,
-	}
-	srv.primeNativeIdentity(startedAtMs)
-	return srv
+	s.captureLaunchLimit()
+	return s
 }
 
 // Serve loops over incoming JSON-RPC messages from in and writes responses to out until EOF or ctx cancellation.
@@ -265,7 +225,6 @@ func (s *Server) handleMessage(ctx context.Context, raw []byte) (rpcResponse, bo
 	isNotification := len(req.ID) == 0 || string(req.ID) == "null"
 	switch req.Method {
 	case "initialize":
-		s.primeNativeIdentity(s.nowFn().UnixMilli())
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -282,14 +241,12 @@ func (s *Server) handleMessage(ctx context.Context, raw []byte) (rpcResponse, bo
 		}, !isNotification
 
 	case "notifications/initialized", "initialized":
-		s.primeNativeIdentity(s.nowFn().UnixMilli())
 		return rpcResponse{}, false
 
 	case "ping":
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}, !isNotification
 
 	case "tools/list":
-		s.primeNativeIdentity(s.nowFn().UnixMilli())
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -310,7 +267,7 @@ func (s *Server) handleMessage(ctx context.Context, raw []byte) (rpcResponse, bo
 				Error:   &rpcError{Code: -32602, Message: "invalid tools/call params: " + err.Error()},
 			}, !isNotification
 		}
-		res, isErr := s.callTool(ctx, params.Name, params.Arguments)
+		res, isErr := s.callTool(ctx, params.Name, params.Arguments, req.ID)
 		textBytes, _ := json.Marshal(res)
 		return rpcResponse{
 			JSONRPC: "2.0",
@@ -335,7 +292,7 @@ func (s *Server) handleMessage(ctx context.Context, raw []byte) (rpcResponse, bo
 	}
 }
 
-func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage) (any, bool) {
+func (s *Server) callTool(ctx context.Context, name string, args, reqID json.RawMessage) (any, bool) {
 	switch name {
 	case "h8s_recall":
 		var p struct {
@@ -351,13 +308,17 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 			}
 		}
 		nowMs := s.nowFn().UnixMilli()
-		wsScope := s.scope
-		if strings.TrimSpace(p.Scope) == "" {
-			wsScope = s.resolveEffectiveWorkspaceScope(nowMs)
+		c, err := s.resolveCaller(nowMs)
+		if err == nil && !c.canRead {
+			err = errUnbound
+		}
+		if err != nil {
+			return map[string]string{"error": err.Error()}, true
 		}
 		res, err := s.reader.Recall(ctx, spine.RecallRequest{
 			Query:             p.Query,
-			WorkspaceScope:    wsScope,
+			WorkspaceScope:    c.Scope,
+			AllowedDomains:    c.VisibleDomains,
 			Scope:             p.Scope,
 			Domain:            p.Domain,
 			IncludeRetracted:  p.IncludeRetracted,
@@ -381,24 +342,20 @@ func (s *Server) callTool(ctx context.Context, name string, args json.RawMessage
 		}
 		nowMs := s.nowFn().UnixMilli()
 		req := callArgs.Request
-		explicitScope := strings.TrimSpace(req.Scope) != "" || strings.TrimSpace(s.opts.Scope) != "" || strings.TrimSpace(s.getenv("H8S_SCOPE")) != ""
-		explicitDomain := strings.TrimSpace(req.Domain) != "" || strings.TrimSpace(s.opts.Domain) != ""
-		req.ScopeInferred = !explicitScope
-		req.DomainInferred = !explicitDomain
-		sessionKey, defaultScope, err := s.resolveRecordSessionAndScope(callArgs.SessionKey, req.Scope, nowMs)
+		c, err := s.resolveCaller(nowMs)
+		if err == nil {
+			var id string
+			if json.Unmarshal(reqID, &id) == nil && c.key != "mcp:default" {
+				c.CallIDHash = outbox.CallIDHash(id)
+			}
+			err = c.prepareRecord(s, &req, callArgs.SessionKey)
+		}
 		if err != nil {
 			return map[string]string{"error": err.Error()}, true
 		}
 		req.Origin = outbox.OriginMCP
 		req.NodeID = s.node.NodeID
 		req.NodeName = s.node.NodeName
-		req.SessionKey = sessionKey
-		if strings.TrimSpace(req.Scope) == "" {
-			req.Scope = defaultScope
-		}
-		if req.Domain == "" && s.opts.Domain != "" {
-			req.Domain = s.opts.Domain
-		}
 		req.NowMs = nowMs
 
 		res, err := record.Execute(ctx, s.paths, s.cfg, s.reader, req)

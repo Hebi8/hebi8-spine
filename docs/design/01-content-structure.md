@@ -13,7 +13,7 @@
 1. **无锚点不落盘，定论必绑人类权威确认（对应 G2 / G3）**：
    - 写入 `spine.db` 任意业务表（`slot_rules`、`open_works`、`trunk_nodes`、`event_notes`、`marks`、`threads`、`proposals`）的记录必须携带至少 1 个合法结构化出处锚点（`Anchor`）；运营与账本表（`meta`、`session_bindings`、`episodes`、`processed_ops`、`tombstones`）豁免业务锚点；
    - 每张 `status_tag == 'decided'` 的 `event_notes` 及每条写入 `slot_rules` 的规则，必须单独绑定指向真实 `author_kind == 'human'` 消息（或终端直敲的 `cli://` 操作、Hub 6 小时内回绑真人的 MCP 操作、已批准的 `proposal`、或 `legacy://` 存量迁移）的 `authority_anchor`；
-   - `slot_rules` 的原话核验在写入/回绑期瞬时执行、不落库存储 `human_quote` 列；真人确认消息净长 `< 12` 字时 `event_notes.human_quote` 强制置空且 `anchors_json` 同时绑定「紧邻的前一条助手方案锚点 + 该真人确认锚点」；非空 `human_quote` 经 NFKC + 去全部空白归一化后若仍非 `clean_human_text` 子串，仅清空 `human_quote` 并记编译告警，保留 `decided` 不回滚、不降级。
+   - `slot_rules` 的原话核验在写入/回绑期瞬时执行、不落库存储 `human_quote` 列；定论的真人确认消息净长 `< 12` 字时 `event_notes.human_quote` 强制置空且 `anchors_json` 同时绑定「紧邻的前一条助手方案锚点 + 该真人确认锚点」；后台提取的非空 `human_quote` 经 NFKC + 去全部空白归一化后若仍非 `clean_human_text` 子串，仅清空 `human_quote` 并记编译告警，保留 `decided` 不回滚、不降级。
 2. **分层反腐化拦截，词边界凭据守卫（对应 G2）**：
    - 反腐化正则严格分层：语义化版本号、IP/端口与两级以上路径**仅拦截 `core_files`**（`self.md` / `counterpart.md`）；`slot_rules` 仅拦截凭据、混合十六进制提交 SHA 与瞬时工单状态词，合法放行 `intentional` 路径封条与 `lexicon` 词典语法；
    - 带 `\b` 词边界的凭据密钥拦截正则（Secret Guard）应用于**全库所有可写文本列**：显式 `h8s record` / `h8s_record` / `h8s core edit` 命中直接拒收，后台会话提取命中则原地替换为 `[REDACTED_SECRET]` 打码落库并记脱敏告警，不回滚隔离整条会话。
@@ -25,7 +25,7 @@
    - `event_notes` 与 `trunk_nodes` 均设行级 `redacted = 1` 形态 `CHECK`（同时覆盖 `INSERT` 与 `UPDATE`，包含锁死 `retracted_reason = ''`）、`BEFORE DELETE` 禁删触发器与 `BEFORE UPDATE` 不可变触发器；日常状态下锁死全部正文与结构列，消费遗忘事件将 `redacted` 从 `0` 置 `1` 时在同一 `UPDATE` 中把敏感文本原地覆写为 `'[redacted]'`（可选文本可置空）、清空 `authority_anchor = NULL` 与 `anchors_json = '[]'`，且 `old.redacted = 1 -> new.redacted = 0` 无条件拒绝；
    - `supersedes_id` 权威门禁：**只有有效（`retracted = 0 AND redacted = 0`）且 `status_tag == 'decided'` 的新卡**，才能在默认开场与 `h8s recall` 中遮蔽其指向的旧 `decided` 卡（`proposed_unconfirmed` / `implemented_unverified` 严禁遮蔽现行定论）。
 5. **现行槽位规则按 `decided_at > 0` 单调防倒灌、等时退役优先、同句重放幂等（对应 G2）**：
-   - `slot_rules` 以拍板消息真实时间 `decided_at` 为单调时钟，仅当 `excluded.decided_at > 0` 且满足单调条件（`excluded.decided_at > slot_rules.decided_at`，或同毫秒 `excluded.decided_at = slot_rules.decided_at AND slot_rules.active = 1`，保证同毫秒 `retract` 退役不被旧证据重放复活）时允许更新；仅当 `excluded.statement <> slot_rules.statement` 时才将旧 `statement` 移入 `previous_statement`，并刷新 `active = 1, domain, category, scope_filter`；
+   - `slot_rules` 以拍板消息真实时间 `decided_at` 为单调时钟，仅当 `excluded.decided_at > 0` 且满足单调条件（`excluded.decided_at > slot_rules.decided_at`，或同毫秒 `excluded.decided_at = slot_rules.decided_at AND slot_rules.active = 1`，保证同毫秒 `retract` 退役不被旧证据重放复活）时允许更新；仅同域且 `excluded.statement <> slot_rules.statement` 时将旧 `statement` 移入 `previous_statement`。换域时清空 `previous_statement`，并刷新 `active = 1, domain, category, scope_filter`；
    - 通过 `retract` 作用于 `slot:<slot_key>` 可将对应槽位 `active` 置 `0` 并刷新 `decided_at` 与 `authority_anchor`，打通红线/封条退役通道。
 6. **开放式 `domain` 域划分与可见集硬隔离，主干统一无主语纪实句式按域向内折叠（对应 G1 / G2）**：
    - `slot_rules`、`open_works`、`trunk_nodes`、`event_notes`、`threads`、`proposals` 六张业务表全部携带显式非空 `domain` 列（SQLite DDL 仅约束 `length(trim(domain)) > 0` 且不设盲目默认值，严禁在 DDL 硬编码固定二元枚举；合法域集合 `domains` 如初始 `["work", "life"]`、确定性路由 `domain_routes`、`default_domain` 与场域可见集 `scope_visibility` 统一由 `config.json` 与 Go 单写者校验，后续扩充私人工程、生活、兴趣等细分域时**零建表迁移成本**）；进入受限场域（如 `repo:*` 默认仅允许 `["work"]`）时，`h8s open`（含全局 `*` 规则与本地 `outbox` 叠加项）及默认 `h8s recall` 全表硬过滤可见 `domains`，彻底杜绝非本域内容串味；
@@ -45,7 +45,7 @@
 | 锚点类型 | 语法格式 | 示例 | 用途与直达方式 |
 |---|---|---|---|
 | **原片消息锚点（首选）** | `h8c://<node>/<session_key>#id<msg_id>`（可选带源修订号 `@r<rev>`） | `h8c://desk/claude-code:9cfd2ab1#id14`<br/>`h8c://desk/codex:3503b3@r53#id14` | 精确指向某次会话的 1-based `Message.ID`；直达：`h8c show <node>/<session_key> --around <msg_id> [--rev <rev>]` |
-| **MCP 实时会话锚点（待回绑）** | `h8c://<node>/<session_key>@t<unix_ms>` | `h8c://laptop-pro/antigravity:551e70@t1796382000000` | 会话进行中调用 MCP `h8s_record` 时生成（当轮 `#id<msg_id>` 尚未入 `h8c`）；本地开场叠标 `[待核]`，自 Hub 入箱时刻起 6 小时内回绑人类 `#id<msg_id>` |
+| **MCP 实时会话锚点（待回绑）** | `h8c://<node>/<session_key>@t<unix_ms>` | `h8c://laptop-pro/antigravity:551e70@t1796382000000` | 会话进行中调用 MCP `h8s_record` 时生成（当轮 `#id<msg_id>` 尚未入 `h8c`）；自首次入箱起 6 小时内核对原始工具调用。交接使用调用消息锚点，其他操作使用合规的真人消息锚点 |
 | **CLI 人工操作锚点** | `cli://<node>@t<unix_ms>` | `cli://laptop-pro@t1796382000000` | 真人在终端直接执行 `h8s record` / `h8s core edit` 时生成，天然具备人类权威 |
 | **通用会话流锚点** | `jsonl://<locator>#L<line>` | `jsonl://local/2026-12-04-a1.jsonl#L42` | 兼容非 `h8c` 的自定义 JSONL 会话源（1-based 行号） |
 | **代码提交锚点** | `git://<repo_slug>@<commit_sha7..40>` | `git://acme/sync-bus@59398ea` | 佐证工程改动落地提交（**不可**单独充当 `decided` 的 `authority_anchor`） |
@@ -55,7 +55,7 @@
 Go 写入层通用格式与按协议分流强校验正则（全部采用 Go 标准库 RE2 语法，不匹配即拒收）：
 - 通用包络：`^[a-z][a-z0-9+.-]*://[^\s\[\],]+$`
 - `h8c://` 原片消息锚点：`^h8c://[^/\s]+/[^:\s]+:[^@#\s]+(@r[1-9][0-9]*)?#id[1-9][0-9]*$`（严格拒绝 `#id0` 与旧式 `@g<gen>`）
-- `h8c://` MCP 实时待回绑锚点（仅允许出现在 `outbox.jsonl` 及非权威即时交接 `open_works.anchor` 中；所有 MCP `rule | note | retract | proposal` 写入主库前必须在 Hub 回绑改写为 `#id<msg_id>`）：`^h8c://[^/\s]+/[^:\s]+:[^@#\s]+@t[1-9][0-9]*$`
+- `h8c://` MCP 实时待回绑锚点（仅用于排队与回执。包括交接在内的新操作都须在写入主库前回绑为 `#id<msg_id>`，历史交接不批量改写）：`^h8c://[^/\s]+/[^:\s]+:[^@#\s]+@t[1-9][0-9]*$`
 - `cli://` 终端人工锚点：`^cli://[^/@\s]+@t[1-9][0-9]*$`
 - `git://`：`^git://[^@\s]+@[0-9a-f]{7,40}$`
 - `note://`：`^note://n_[0-9]{8}_[a-z0-9]+$`
@@ -127,6 +127,7 @@ Go 写入层通用格式与按协议分流强校验正则（全部采用 Go 标�
 解决 **G1 / G2 / G3**。全局基础行为守则留在各宿主 CLI 原生全局规则文件，不在 `h8s open` 重复注入。
 1. **`slot_rules` 表（活跃 `<= 80` 条，含显式 `domain` 列）**：四类 `category`：`redline`（红线）、`intentional`（刻意保留例外封条）、`lexicon`（私人简称词典，`<简称>=<展开词1>|<展开词2>`）、`preference`（跨会话稳定偏好）。
    - 携带显式非空 `domain` 列，受场域 `scope_visibility` 约束（例如 `domain = 'life'` 的全局 `*` 偏好在只允许 `work` 的 `repo:*` 代码仓自动隐身）；主权威列命名为 **`authority_anchor`**，写入/回绑期瞬时核验人类原话，不落库存储 `human_quote` 列；
+   - 同域正文变化时在原事务内将域和上一版正文的 SHA-256 摘要写到 `meta['slot_history:' + slot_key]`。换域或擦除时清除摘要，原句重放不补签。旧快照没有上一版的域，不能凭当前域推断。受限召回在搜索和返回结果前剔除未经同域核实的旧值，全域人工查询保留审阅入口。旧库内容不批量清除，表结构不变。
    - `redline + intentional` 按「单次开场生效集（可见 `domains` 下的 `scope_filter = '*'` + 目标 `scope`）」校验 `<= 250 tokens`，在 `h8s open` 享有最高优先级永不退让裁剪；
    - 支持经 `retract(target_id="slot:<slot_key>")` 置 `active = 0`（刷新 `decided_at` 与 `authority_anchor`）主动退役旧红线释放预算；后台 `extract_episode` 只允许更新已有 `redline / intentional` 槽位，禁止静默新建。
 2. **`open_works` 表（进行中交接与活跃主线）**：
@@ -195,6 +196,7 @@ Go 写入层通用格式与按协议分流强校验正则（全部采用 Go 标�
 
 ~/.cache/hebi8-spine/                  # $H8S_CACHE_DIR（所有运行会话的本地毫秒级只读数据源，严格仅 snapshot.db + outbox.jsonl 两层）
   snapshot.db                          # 0600: 经 os.CreateTemp + 校验 + os.Rename 原子替换的只读快照（mode=ro&immutable=1）
+  recent_sessions.json                 # 本机 Hook 关联，最多 64 项，不进入快照和远端收件箱
   sync.lock                            # flock(LOCK_EX|LOCK_NB) 防止多终端并发 sync 竞态
   sync.state.json                      # {"schema_version":1,"epoch":"...","rev":24,"sha256":"...","last_synced_at":1796382300000,"last_attempted_at":1796382300000}
 ```
