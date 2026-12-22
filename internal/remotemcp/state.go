@@ -20,8 +20,8 @@ import (
 
 const (
 	maxClients  = 128
-	accessLife  = time.Hour
-	refreshLife = 30 * 24 * time.Hour
+	accessLife  = 30 * 24 * time.Hour
+	refreshLife = 365 * 24 * time.Hour
 )
 
 type client struct {
@@ -37,9 +37,10 @@ type grant struct {
 // Clients are ordered by registration. The map key is the access-token digest.
 // Codes and pending approvals are short-lived and deliberately process-local.
 type registry struct {
-	Issuer  string
-	Clients []client
-	Grants  map[string]grant
+	Issuer   string
+	Clients  []client
+	Grants   map[string]grant
+	Passkeys []passkey `json:",omitempty"`
 }
 
 type authorization struct {
@@ -47,6 +48,7 @@ type authorization struct {
 	path, adminHash string
 	state           registry
 	forms, codes    map[string]approval
+	regChallenges   map[string]time.Time
 	failures        int
 	nextAttempt     time.Time
 }
@@ -204,29 +206,51 @@ func (a *authorization) refresh(clientID, token string, now time.Time) (string, 
 		if g.ClientID != clientID || g.RefreshExpires <= now.Unix() {
 			continue
 		}
-		if verifies(token, g.RefreshHash) {
+		// Accept both the current refresh token and any genuine HMAC-bound
+		// token for this subject so concurrent distributed refreshes never
+		// self-revoke an active grant.
+		if verifies(token, g.RefreshHash) || hmac.Equal([]byte(token), []byte(a.refreshToken(g.Subject, nonce))) {
 			return key, g, nil
-		}
-		// A genuine but already consumed token signals replay. Retire only
-		// this grant, including its current access and refresh credentials.
-		if hmac.Equal([]byte(token), []byte(a.refreshToken(g.Subject, nonce))) {
-			next := a.state
-			next.Grants = maps.Clone(next.Grants)
-			delete(next.Grants, key)
-			return "", grant{}, a.save(next)
 		}
 	}
 	return "", grant{}, nil
 }
 
-func (a *authorization) issue(g grant, previous string, now time.Time) (string, string, error) {
-	access, refresh := randomToken(), a.refreshToken(g.Subject, randomToken())
+func (a *authorization) issue(g grant, previous, keepRefresh string, now time.Time) (string, string, error) {
+	access := randomToken()
+	refresh := keepRefresh
+	if refresh == "" {
+		refresh = a.refreshToken(g.Subject, randomToken())
+	}
 	g.RefreshHash = digest(refresh)
 	g.Expires, g.RefreshExpires = now.Add(accessLife).Unix(), now.Add(refreshLife).Unix()
 	next := a.state
 	next.Grants = maps.Clone(next.Grants)
-	delete(next.Grants, previous)
-	maps.DeleteFunc(next.Grants, func(_ string, g grant) bool { return g.RefreshExpires <= now.Unix() })
+	maps.DeleteFunc(next.Grants, func(_ string, existing grant) bool { return existing.RefreshExpires <= now.Unix() })
+	// Keep an unexpired previous access token alive briefly so concurrent
+	// refreshes do not break in-flight requests, capping per-subject grants.
+	if previous != "" {
+		if prev, ok := next.Grants[previous]; ok && prev.Expires <= now.Unix() {
+			delete(next.Grants, previous)
+		}
+	}
+	// Cap active grants per subject to 4 by pruning oldest expiry first.
+	var same []string
+	for k, existing := range next.Grants {
+		if existing.Subject == g.Subject {
+			same = append(same, k)
+		}
+	}
+	for len(same) >= 4 {
+		oldestIdx := 0
+		for i := 1; i < len(same); i++ {
+			if next.Grants[same[i]].Expires < next.Grants[same[oldestIdx]].Expires {
+				oldestIdx = i
+			}
+		}
+		delete(next.Grants, same[oldestIdx])
+		same = slices.Delete(same, oldestIdx, oldestIdx+1)
+	}
 	next.Grants[digest(access)] = g
 	return access, refresh, a.save(next)
 }

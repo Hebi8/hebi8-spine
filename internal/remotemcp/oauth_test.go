@@ -316,24 +316,25 @@ func TestOAuthRotationAndRestart(t *testing.T) {
 			}
 			refresh := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {old.Refresh}, "domain": {"all"}}
 			pair := f.exchange(t, c, refresh, 200)
-			if g, ok := f.auth.access(pair.Access); !ok || g.Domain != "life" || g.Subject != before.Subject || old.Refresh == pair.Refresh {
-				t.Fatal("rotation lost grant")
+			if g, ok := f.auth.access(pair.Access); !ok || g.Domain != "life" || g.Subject != before.Subject || pair.Refresh != old.Refresh {
+				t.Fatal("refresh lost grant")
 			}
-			if _, ok := f.auth.access(old.Access); ok {
-				t.Fatal("previous bearer still active")
-			}
+			// Forged refresh token must be rejected without revoking the grant.
 			refresh.Set("refresh_token", old.Refresh+"x")
 			f.exchange(t, c, refresh, 400)
 			if _, ok := f.auth.access(pair.Access); !ok {
 				t.Fatal("forgery revoked a valid grant")
 			}
+			// Concurrent/retried refresh with the same valid refresh token must succeed
+			// without revoking the active grant.
 			refresh.Set("refresh_token", old.Refresh)
-			f.exchange(t, c, refresh, 400)
-			if _, ok := f.auth.access(pair.Access); ok {
-				t.Fatal("replayed refresh left grant active")
+			pair2 := f.exchange(t, c, refresh, 200)
+			if _, ok := f.auth.access(pair2.Access); !ok {
+				t.Fatal("concurrent refresh did not issue valid access token")
 			}
-			refresh.Set("refresh_token", pair.Refresh)
-			f.exchange(t, c, refresh, 400)
+			if _, ok := f.auth.access(pair.Access); !ok {
+				t.Fatal("concurrent refresh revoked unexpired sibling access token")
+			}
 		})
 	}
 }

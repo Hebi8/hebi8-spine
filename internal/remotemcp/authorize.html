@@ -13,18 +13,29 @@ h1 { font-size:1.55rem; margin:2rem 0 .4rem; letter-spacing:.02em; overflow-wrap
 p { color:#bcbec4; margin:.45rem 0 }
 code { display:block; font-size:.82rem; padding:10px 0 20px; border-bottom:1px solid #ffffff20; overflow-wrap:anywhere; direction:ltr; unicode-bidi:isolate }
 label { display:block; margin-top:1.3rem }
-input,select,button { width:100%; box-sizing:border-box; font:inherit; border:1px solid #ffffff24; border-radius:8px; background:#232429; padding:10px 12px; margin-top:6px }
+input,select,button { width:100%; box-sizing:border-box; font:inherit; border:1px solid #ffffff24; border-radius:8px; background:#232429; color:#f1f0eb; padding:10px 12px; margin-top:6px }
 :focus-visible { outline:2px solid #c1d8ce; outline-offset:2px }
-button { margin-top:1.8rem; cursor:pointer; font-weight:600; background:#e9e9e6; color:#212224 }
+button { margin-top:1.4rem; cursor:pointer; font-weight:600; background:#e9e9e6; color:#212224 }
 button:hover { background:white }
+button.secondary { background:#232429; color:#f1f0eb }
+button.secondary:hover { background:#2e3038 }
+details { margin-top:1.4rem }
+summary { cursor:pointer; color:#b8bdc6; font-size:.9rem }
+.foot { margin-top:1.4rem; font-size:.85rem; color:#9da3ae }
+.foot a { color:#abc2b6 }
+#pk-err { color:#f09494; font-size:.9rem; margin-top:.6rem }
 </style>
 <header>Spine <small>只读 MCP</small></header>
 <h1>允许 <bdi>{{.Name}}</bdi> 读取快照？</h1>
 <p>客户端可获取开局上下文、检索记录并续期。请核对回调地址后再授权。</p>
 {{if .H8C}}<p lang="en">All-domain access also lets this client list, search and read raw h8c transcripts across all nodes.</p>
 {{end}}<code>{{.Redirect}}</code>
-<form method="post" action="/oauth/authorize">
+<form id="auth-form" method="post" action="/oauth/authorize">
   <input type="hidden" name="csrf" value="{{.CSRF}}">
+  <input type="hidden" name="passkey_id" id="pk_id">
+  <input type="hidden" name="passkey_client_data" id="pk_cd">
+  <input type="hidden" name="passkey_auth_data" id="pk_ad">
+  <input type="hidden" name="passkey_sig" id="pk_sig">
   <label>可见域
     <select name="domain">
       <option value="all">全部域</option>
@@ -32,9 +43,64 @@ button:hover { background:white }
       <option value="life">仅 life</option>
     </select>
   </label>
+{{if .HasPasskey}}
+  <button type="button" id="pk-btn">使用 Passkey / Touch ID 授权</button>
+  <p id="pk-err"></p>
+  <details>
+    <summary>改用管理员密钥授权</summary>
+    <label>管理员密钥
+      <input type="password" name="admin_key" autocomplete="off">
+    </label>
+    <button type="submit" class="secondary">用密钥允许只读访问</button>
+  </details>
+{{else}}
   <label>管理员密钥
     <input type="password" name="admin_key" autocomplete="off" required>
   </label>
   <button type="submit">允许只读访问</button>
+{{end}}
 </form>
+<p class="foot"><a href="/oauth/passkey" target="_blank" rel="noopener">管理 / 绑定本机 Passkey</a></p>
+{{if .HasPasskey}}
+<script>
+const challenge = {{.CSRF}};
+const rpId = {{.RPID}};
+const allowIds = {{.PasskeyIDs}};
+const b64uToBuf = s => {
+  const b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - s.length % 4) % 4));
+  return Uint8Array.from(b, c => c.charCodeAt(0));
+};
+const bufToB64u = buf => {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+const errEl = document.getElementById('pk-err');
+const pkBtn = document.getElementById('pk-btn');
+pkBtn.addEventListener('click', async () => {
+  errEl.textContent = '';
+  pkBtn.disabled = true;
+  try {
+    const assertion = await navigator.credentials.get({
+      publicKey: {
+        challenge: b64uToBuf(challenge),
+        rpId,
+        allowCredentials: allowIds.map(id => ({ type: 'public-key', id: b64uToBuf(id) })),
+        userVerification: 'required',
+        timeout: 60000
+      }
+    });
+    document.getElementById('pk_id').value = bufToB64u(assertion.rawId);
+    document.getElementById('pk_cd').value = bufToB64u(assertion.response.clientDataJSON);
+    document.getElementById('pk_ad').value = bufToB64u(assertion.response.authenticatorData);
+    document.getElementById('pk_sig').value = bufToB64u(assertion.response.signature);
+    document.getElementById('auth-form').submit();
+  } catch (e) {
+    errEl.textContent = 'Passkey 验证取消或失败：' + (e.message || e);
+    pkBtn.disabled = false;
+  }
+});
+</script>
+{{end}}
 </html>

@@ -93,7 +93,7 @@ func (a *authorization) resourceOK(values url.Values) bool {
 
 func (s *server) start(w http.ResponseWriter, r *http.Request) {
 	a := s.auth
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("X-Frame-Options", "DENY")
 	q, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
@@ -125,6 +125,8 @@ func (s *server) start(w http.ResponseWriter, r *http.Request) {
 	}
 	a.forms[csrf] = form
 	secure := strings.HasPrefix(a.state.Issuer, "https://")
+	pkIDs := a.passkeyIDs()
+	rpID := a.rpID()
 	a.mu.Unlock()
 
 	http.SetCookie(w, &http.Cookie{Name: "h8s-approval", Value: csrf, HttpOnly: true, Secure: secure,
@@ -135,9 +137,10 @@ func (s *server) start(w http.ResponseWriter, r *http.Request) {
 		name = "MCP 客户端"
 	}
 	_ = consent.Execute(w, struct {
-		Name, Redirect, CSRF string
-		H8C                  bool
-	}{name, form.redirect, csrf, s.h8c != nil})
+		Name, Redirect, CSRF, RPID string
+		H8C, HasPasskey            bool
+		PasskeyIDs                 []string
+	}{name, form.redirect, csrf, rpID, s.h8c != nil, len(pkIDs) > 0, pkIDs})
 }
 
 func (a *authorization) approve(w http.ResponseWriter, r *http.Request) {
@@ -171,7 +174,19 @@ func (a *authorization) approve(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, 429, "slow_down")
 		return
 	}
-	if !verifies(strings.TrimSpace(r.PostForm.Get("admin_key")), a.adminHash) {
+	var approved bool
+	if pkID := strings.TrimSpace(r.PostForm.Get("passkey_id")); pkID != "" {
+		approved = a.verifyPasskeyAssertion(
+			cookie.Value,
+			pkID,
+			r.PostForm.Get("passkey_client_data"),
+			r.PostForm.Get("passkey_auth_data"),
+			r.PostForm.Get("passkey_sig"),
+		)
+	} else {
+		approved = verifies(strings.TrimSpace(r.PostForm.Get("admin_key")), a.adminHash)
+	}
+	if !approved {
 		a.nextAttempt = now.Add(time.Second << min(a.failures, 5))
 		a.failures++
 		oauthError(w, 403, "access_denied")
@@ -229,7 +244,7 @@ func (a *authorization) token(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now()
 	var g grant
-	var previous, code string
+	var previous, code, keepRefresh string
 	switch f.Get("grant_type") {
 	case "authorization_code":
 		code = digest(f.Get("code"))
@@ -243,7 +258,8 @@ func (a *authorization) token(w http.ResponseWriter, r *http.Request) {
 		g = grant{Subject: randomToken(), ClientID: c.ID, Domain: form.domain}
 	case "refresh_token":
 		var err error
-		previous, g, err = a.refresh(c.ID, f.Get("refresh_token"), now)
+		incoming := f.Get("refresh_token")
+		previous, g, err = a.refresh(c.ID, incoming, now)
 		if err != nil {
 			oauthError(w, 500, "server_error")
 			return
@@ -252,11 +268,12 @@ func (a *authorization) token(w http.ResponseWriter, r *http.Request) {
 			oauthError(w, 400, "invalid_grant")
 			return
 		}
+		keepRefresh = incoming
 	default:
 		oauthError(w, 400, "unsupported_grant_type")
 		return
 	}
-	access, refresh, err := a.issue(g, previous, now)
+	access, refresh, err := a.issue(g, previous, keepRefresh, now)
 	if err != nil {
 		oauthError(w, 500, "server_error")
 		return

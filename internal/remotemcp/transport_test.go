@@ -100,7 +100,7 @@ func TestMCPTransportAndTools(t *testing.T) {
 		}
 	}
 	updated := f.exchange(t, c, map[string][]string{"grant_type": {"refresh_token"}, "refresh_token": {first.Refresh}}, 200)
-	f.request(t, "POST", "/mcp", ping, h, 401)
+	f.request(t, "POST", "/mcp", ping, h, 200)
 	h["Authorization"] = "Bearer " + updated.Access
 	f.request(t, "POST", "/mcp", ping, h, 200)
 	f.request(t, "DELETE", "/mcp", "", h, 204)

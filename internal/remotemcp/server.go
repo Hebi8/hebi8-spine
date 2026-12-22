@@ -105,6 +105,8 @@ func newServer(opts Options) (*server, error) {
 	s.mux.HandleFunc("POST /oauth/register", auth.register)
 	s.mux.HandleFunc("GET /oauth/authorize", s.start)
 	s.mux.HandleFunc("POST /oauth/authorize", auth.approve)
+	s.mux.HandleFunc("GET /oauth/passkey", s.passkeySetupPage)
+	s.mux.HandleFunc("POST /oauth/passkey", auth.registerPasskey)
 	s.mux.HandleFunc("POST /oauth/token", auth.token)
 	s.mux.HandleFunc("/mcp", s.mcp)
 	s.mux.HandleFunc("/mcp/{$}", s.mcp)
