@@ -4,22 +4,29 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
   test:
+    name: Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: true
       - name: Run quality gates
         run: |
           bash scripts/check-privacy.sh
           test -z "$(gofmt -l .)"
           go vet ./...
-          CGO_ENABLED=0 go test ./...
+          CGO_ENABLED=0 go build ./...
           go test -race ./...
