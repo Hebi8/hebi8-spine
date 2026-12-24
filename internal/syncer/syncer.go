@@ -359,7 +359,34 @@ func ShouldSpawnBackgroundSync(paths config.Paths, cfg *config.Config, envSyncUR
 	if nowMs-st.LastAttemptedAt < SyncBackoffIntervalMs {
 		return false
 	}
+	if fi, err := os.Stat(paths.OutboxFile()); err == nil && fi.Size() > 0 {
+		return true
+	}
 	return nowMs-st.LastSyncedAt > SyncStaleIntervalMs
+}
+
+// MaybeSpawnRemoteReadSync spawns a detached `--remote-only` background sync on short-lived CLI read entrypoints
+// only when configured for a remote Hub transport (http or ssh).
+func MaybeSpawnRemoteReadSync(paths config.Paths, cfg *config.Config, envSyncURL string, nowMs int64) {
+	transport := cfg.EffectiveSyncTransport(envSyncURL)
+	if transport != config.SyncTransportHTTP && transport != config.SyncTransportSSH {
+		return
+	}
+	if ShouldSpawnBackgroundSync(paths, cfg, envSyncURL, false, nowMs) {
+		_ = startBackgroundSync(false, "sync", "--quiet", "--remote-only")
+	}
+}
+
+// MaybeSpawnRemoteReadSyncReaped spawns a detached, asynchronously reaped `--remote-only` background sync
+// for long-lived server read entrypoints (like `h8s mcp`) so zombie children never accumulate.
+func MaybeSpawnRemoteReadSyncReaped(paths config.Paths, cfg *config.Config, envSyncURL string, nowMs int64) {
+	transport := cfg.EffectiveSyncTransport(envSyncURL)
+	if transport != config.SyncTransportHTTP && transport != config.SyncTransportSSH {
+		return
+	}
+	if ShouldSpawnBackgroundSync(paths, cfg, envSyncURL, false, nowMs) {
+		_ = SpawnRemoteBackgroundSyncReaped()
+	}
 }
 
 // SpawnBackgroundSync detaches a background `h8s sync --quiet` process for short-lived CLI commands.

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
@@ -201,4 +203,100 @@ func TestWebChatVirtualWindows(t *testing.T) {
 	// Once the whole transcript is loaded, its relative order supersedes
 	// the provisional append order of disjoint local windows.
 	syncWindow("jkabcdefghi", "jkabcdefghi", false)
+}
+
+func TestH8CReaderWebChatRouting(t *testing.T) {
+	sock := filepath.Join(t.TempDir(), "control.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	sessions := []map[string]any{
+		{
+			"node_id":      "n1",
+			"node":         "desk",
+			"key":          "webchat:gemini:c_1",
+			"app":          "gemini",
+			"project":      "workspace:general",
+			"project_path": "gemini:acc1",
+			"messages":     2,
+		},
+		{
+			"node_id":      "n1",
+			"node":         "desk",
+			"key":          "webchat:gemini:c_legacy",
+			"project":      "repo:webchat-work",
+			"project_path": "repo:webchat-work",
+			"messages":     1,
+		},
+		{
+			"node_id":      "n1",
+			"node":         "desk",
+			"key":          "webchat:chatgpt:c_unique",
+			"project":      "workspace:general",
+			"project_path": "",
+			"messages":     1,
+		},
+		{
+			"node_id":      "n1",
+			"node":         "desk",
+			"key":          "claude-code:normal",
+			"project":      "repo:acme/app",
+			"project_path": "/work/app",
+			"messages":     1,
+		},
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/sessions", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"sessions": sessions})
+	})
+	mux.HandleFunc("/v1/sessions/messages", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"rev":      7,
+			"session":  sessions[0],
+			"messages": []map[string]any{{"id": 1, "seq": 0, "role": "user", "text": "hello", "time": 100}},
+			"next":     0,
+		})
+	})
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.WebAccounts = []config.WebAccount{
+		{Provider: "gemini", AccountKey: "gemini:acc1", Domain: "work", Scope: "workspace:general", CompilePolicy: "archive_only"},
+		{Provider: "chatgpt", AccountKey: "only", Domain: "life", Scope: "craft:notes", CompilePolicy: "compile"},
+	}
+
+	r := source.NewH8CReader(sock).WithWebRoutes(cfg)
+	cands, err := r.ScanCandidates(t.Context(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cands) != 4 {
+		t.Fatalf("got %d candidates, want 4", len(cands))
+	}
+	if w := cands[0].Web; w == nil || !w.ArchiveOnly || w.Domain != "work" || w.Scope != "workspace:general" || w.ExplicitScope || !w.ExplicitDomain {
+		t.Fatalf("c_1 web lens = %+v", w)
+	}
+	if w := cands[1].Web; w == nil || !w.ArchiveOnly || w.Scope != "workspace:general" || w.ExplicitScope || w.Domain != "work" || !w.ExplicitDomain {
+		t.Fatalf("c_legacy web lens = %+v", w)
+	}
+	if w := cands[2].Web; w == nil || w.ArchiveOnly || w.Scope != "craft:notes" || !w.ExplicitScope || w.Domain != "life" || !w.ExplicitDomain {
+		t.Fatalf("c_unique web lens = %+v", w)
+	}
+	if cands[3].Web != nil {
+		t.Fatalf("normal session should have nil WebLens, got %+v", cands[3].Web)
+	}
+
+	batch, err := r.LoadMessages(t.Context(), cands[0].Ref, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if batch.Session == nil || batch.Session.Web == nil || !batch.Session.Web.ArchiveOnly || batch.Session.Web.Domain != "work" {
+		t.Fatalf("LoadMessages batch.Session.Web = %+v", batch.Session)
+	}
 }

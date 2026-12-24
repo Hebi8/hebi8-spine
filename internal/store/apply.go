@@ -135,6 +135,11 @@ func ApplySingleOp(ctx context.Context, tx *sql.Tx, cfg *config.Config, op outbo
 		if err := json.Unmarshal(op.Payload, &p); err != nil {
 			return fmt.Errorf("decode rule payload: %w", err)
 		}
+		if tombstoned, err := isAnyAnchorTombstonedTx(ctx, tx, p.AuthorityAnchor); err != nil {
+			return err
+		} else if tombstoned {
+			return fmt.Errorf("tombstoned_source_anchor")
+		}
 		if p.DecidedAt <= 0 {
 			p.DecidedAt = op.CreatedAt
 		}
@@ -160,6 +165,11 @@ func ApplySingleOp(ctx context.Context, tx *sql.Tx, cfg *config.Config, op outbo
 		var p outbox.NotePayload
 		if err := json.Unmarshal(op.Payload, &p); err != nil {
 			return fmt.Errorf("decode note payload: %w", err)
+		}
+		if tombstoned, err := isAnyAnchorTombstonedTx(ctx, tx, append([]string{p.AuthorityAnchor}, p.Anchors...)...); err != nil {
+			return err
+		} else if tombstoned {
+			return fmt.Errorf("tombstoned_source_anchor")
 		}
 		if p.OccurredAt <= 0 {
 			p.OccurredAt = op.CreatedAt
@@ -272,6 +282,41 @@ func ApplySingleOp(ctx context.Context, tx *sql.Tx, cfg *config.Config, op outbo
 	default:
 		return fmt.Errorf("unsupported outbox op kind %q", op.Kind)
 	}
+}
+
+func isAnyAnchorTombstonedTx(ctx context.Context, tx *sql.Tx, anchors ...string) (bool, error) {
+	var h8cAnchors []string
+	for _, a := range anchors {
+		a = strings.TrimSpace(a)
+		if strings.HasPrefix(a, "h8c://") {
+			h8cAnchors = append(h8cAnchors, a)
+		}
+	}
+	if len(h8cAnchors) == 0 {
+		return false, nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT source_anchor FROM tombstones`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var prefix string
+		if err := rows.Scan(&prefix); err != nil {
+			return false, err
+		}
+		prefix = strings.TrimSpace(prefix)
+		if prefix == "" {
+			continue
+		}
+		ps := []string{prefix}
+		for _, a := range h8cAnchors {
+			if anchorMatchesSources(a, ps) {
+				return true, nil
+			}
+		}
+	}
+	return false, rows.Err()
 }
 
 // ApplySessionBindWithLateCorrection applies session_bind monotonically on bound_at and performs
@@ -533,7 +578,8 @@ func RetractUnreferencedSessionNotes(ctx context.Context, tx *sql.Tx, prefixes [
 	rows, err := tx.QueryContext(ctx, `
 SELECT id, anchors_json, COALESCE(authority_anchor, '')
 FROM event_notes
-WHERE retracted = 0 AND redacted = 0;`)
+WHERE retracted = 0 AND redacted = 0
+  AND COALESCE(authority_anchor, '') NOT LIKE 'cli://%';`)
 	if err != nil {
 		return err
 	}
@@ -544,10 +590,23 @@ WHERE retracted = 0 AND redacted = 0;`)
 			rows.Close()
 			return err
 		}
+		if strings.HasPrefix(auth, "cli://") {
+			continue
+		}
+		var anchors []string
+		_ = json.Unmarshal([]byte(anchorsStr), &anchors)
+		isCLI := false
+		for _, a := range anchors {
+			if strings.HasPrefix(strings.TrimSpace(a), "cli://") {
+				isCLI = true
+				break
+			}
+		}
+		if isCLI {
+			continue
+		}
 		hit := anchorMatchesSources(auth, prefixes)
 		if !hit {
-			var anchors []string
-			_ = json.Unmarshal([]byte(anchorsStr), &anchors)
 			for _, a := range anchors {
 				if anchorMatchesSources(a, prefixes) {
 					hit = true

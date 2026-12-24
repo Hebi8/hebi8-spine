@@ -29,6 +29,7 @@ type Request struct {
 	// Shared optional overrides
 	Scope      string `json:"scope,omitempty"`
 	Domain     string `json:"domain,omitempty"`
+	Anchor     string `json:"anchor,omitempty"`
 	HumanQuote string `json:"human_quote,omitempty"`
 
 	// rule fields
@@ -97,10 +98,23 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 	}
 
 	var anchor string
+	var cliAnchor string
+	var customAnchor string
 	allowPendingMCP := false
 	switch req.Origin {
 	case outbox.OriginCLI:
-		anchor = fmt.Sprintf("cli://%s@t%d", nodeAnchor, req.NowMs)
+		cliAnchor = fmt.Sprintf("cli://%s@t%d", nodeAnchor, req.NowMs)
+		anchor = cliAnchor
+		if ca := strings.TrimSpace(req.Anchor); ca != "" {
+			if req.Action != outbox.KindNote && req.Action != outbox.KindRule {
+				return Result{}, fmt.Errorf("--anchor override is only supported for note and rule actions (got %q)", req.Action)
+			}
+			if err := guard.ValidateAuthorityAnchor(ca, false); err != nil {
+				return Result{}, fmt.Errorf("invalid cli anchor: %w", err)
+			}
+			customAnchor = ca
+			anchor = ca
+		}
 	case outbox.OriginMCP:
 		req.SessionKey = strings.TrimSpace(req.SessionKey)
 		if err := guard.ValidateSessionKey(req.SessionKey); err != nil {
@@ -272,8 +286,20 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 		if err := guard.ValidateAnchor(anchor, allowPendingMCP); err != nil {
 			return Result{}, err
 		}
+		noteAnchors := []string{anchor}
 		authAnchor := ""
-		if statusTag == "decided" {
+		if req.Origin == outbox.OriginCLI && customAnchor != "" {
+			noteAnchors = []string{customAnchor}
+			if cliAnchor != "" && cliAnchor != customAnchor {
+				noteAnchors = append(noteAnchors, cliAnchor)
+			}
+			if statusTag == "decided" {
+				if err := guard.ValidateAuthorityAnchor(cliAnchor, false); err != nil {
+					return Result{}, err
+				}
+				authAnchor = cliAnchor
+			}
+		} else if statusTag == "decided" {
 			if err := guard.ValidateAuthorityAnchor(anchor, allowPendingMCP); err != nil {
 				return Result{}, err
 			}
@@ -301,7 +327,7 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 			HumanQuote:      req.HumanQuote,
 			Premise:         req.Premise,
 			PainSummary:     req.PainSummary,
-			Anchors:         []string{anchor},
+			Anchors:         noteAnchors,
 			AuthorityAnchor: authAnchor,
 			SupersedesID:    strings.TrimSpace(req.SupersedesID),
 		})

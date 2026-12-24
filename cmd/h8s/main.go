@@ -407,8 +407,11 @@ func runOpen(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	default:
 		return fmt.Errorf("invalid --format %q (expected xml|json)", *formatFlag)
 	}
-	if err == nil && *mark {
-		return rendered.StaticSync.Save(paths.SnapshotDB())
+	if err == nil {
+		syncer.MaybeSpawnRemoteReadSync(paths, cfg, os.Getenv("H8S_SYNC_URL"), now.UnixMilli())
+		if *mark {
+			return rendered.StaticSync.Save(paths.SnapshotDB())
+		}
 	}
 	return err
 }
@@ -478,6 +481,7 @@ func runRecall(ctx context.Context, paths config.Paths, args []string, stdout io
 	reader := spine.NewReader(paths, cfg)
 	defer reader.Close()
 
+	nowMs := time.Now().UnixMilli()
 	res, err := reader.Recall(ctx, spine.RecallRequest{
 		Query:             query,
 		WorkspaceScope:    wsScope,
@@ -485,11 +489,12 @@ func runRecall(ctx context.Context, paths config.Paths, args []string, stdout io
 		Domain:            *domainFlag,
 		IncludeSuperseded: *includeSuperseded,
 		IncludeRetracted:  *includeRetracted,
-		NowMs:             time.Now().UnixMilli(),
+		NowMs:             nowMs,
 	})
 	if err != nil {
 		return err
 	}
+	syncer.MaybeSpawnRemoteReadSync(paths, cfg, os.Getenv("H8S_SYNC_URL"), nowMs)
 
 	if *jsonOut {
 		enc := json.NewEncoder(stdout)
@@ -544,6 +549,7 @@ func runRecord(ctx context.Context, paths config.Paths, args []string, stdout io
 
 	scopeFlag := fs.String("scope", "", "target scope")
 	domainFlag := fs.String("domain", "", "target domain")
+	anchorFlag := fs.String("anchor", "", "explicit concrete authority anchor override for note|rule (e.g. h8c://<node>/<session_key>#id<N>)")
 	cwdFlag := fs.String("cwd", "", "workspace directory")
 	humanQuote := fs.String("human-quote", "", "verbatim human quote")
 	applyNow := fs.Bool("apply", false, "run sync now and report any installed terminal receipt")
@@ -611,6 +617,7 @@ func runRecord(ctx context.Context, paths config.Paths, args []string, stdout io
 		Domain:            *domainFlag,
 		ScopeInferred:     !explicitScope,
 		DomainInferred:    !explicitDomain,
+		Anchor:            *anchorFlag,
 		HumanQuote:        *humanQuote,
 		SlotKey:           *slotKey,
 		Category:          *category,

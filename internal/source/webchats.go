@@ -25,8 +25,11 @@ type WebChat struct {
 }
 
 type WebLens struct {
-	Scope, Domain string
-	Revision      int64
+	Scope, Domain  string
+	Revision       int64
+	ArchiveOnly    bool
+	ExplicitScope  bool
+	ExplicitDomain bool
 }
 
 type WebChatMeta struct {

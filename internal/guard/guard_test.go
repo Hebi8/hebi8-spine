@@ -79,10 +79,23 @@ func TestAnchorValidation(t *testing.T) {
 		"note://bad_id",
 		"http://example.com/foo",
 		"h8c://desk/claude-code:9cfd2ab1 #id14",
+		"h8c://desk/webchat:gemini:../evil#id14",
+		"h8c://desk/webchat:gemini:..@r2#id1",
+		"h8c://desk/webchat:gemini:c_123\x00#id14",
+		"legacy://archive@v1/../file#L1",
 	}
 	for _, a := range invalid {
 		if err := ValidateAnchor(a, true); err == nil {
 			t.Errorf("ValidateAnchor(%q, true) should have failed", a)
+		}
+	}
+	for _, a := range []string{
+		"h8c://desk/webchat:gemini:c_5f4a4c8864be4461e0#id14",
+		"h8c://desk/webchat:gemini:c_123@r2#id14",
+		"legacy://foo..bar.jsonl#L1",
+	} {
+		if err := ValidateAuthorityAnchor(a, false); err != nil {
+			t.Errorf("ValidateAuthorityAnchor(%q, false) unexpected error: %v", a, err)
 		}
 	}
 }

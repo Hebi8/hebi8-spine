@@ -270,7 +270,13 @@ func (r *JSONLReader) readFile(relPath, fullPath string) (SessionCandidate, []Ra
 						if err != nil {
 							return SessionCandidate{}, nil, err
 						}
-						web = &WebLens{Scope: scope, Domain: domain, Revision: info.ModTime().UnixNano()}
+						web = &WebLens{
+							Scope:          scope,
+							Domain:         domain,
+							Revision:       info.ModTime().UnixNano(),
+							ExplicitScope:  scope != "" && scope != "workspace:general",
+							ExplicitDomain: strings.TrimSpace(route.Domain) != "",
+						}
 					}
 					app = rec.Provider
 					if rec.UpdatedAtMs >= updatedMs {

@@ -328,6 +328,9 @@ func (s *Server) callTool(ctx context.Context, name string, args, reqID json.Raw
 		if err != nil {
 			return map[string]string{"error": err.Error()}, true
 		}
+		if !s.opts.DisableSpawnSync {
+			syncer.MaybeSpawnRemoteReadSyncReaped(s.paths, s.cfg, s.getenv("H8S_SYNC_URL"), nowMs)
+		}
 		return res, false
 
 	case "h8s_record":

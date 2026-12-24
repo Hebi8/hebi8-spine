@@ -30,6 +30,7 @@ const (
 type H8CReader struct {
 	sockPath string
 	client   *http.Client
+	cfg      *config.Config
 }
 
 // NewH8CReader constructs a pure-Go Unix Domain Socket adapter for h8c control.sock.
@@ -57,6 +58,17 @@ func NewH8CReader(sockPath string) *H8CReader {
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
+}
+
+// WithWebRoutes attaches optional web_accounts routing configuration so webchat:*
+// sessions read from h8c resolve Scope, Domain, ExplicitScope, and ArchiveOnly.
+func (r *H8CReader) WithWebRoutes(cfg *config.Config) *H8CReader {
+	if r == nil {
+		return nil
+	}
+	cp := *r
+	cp.cfg = cfg
+	return &cp
 }
 
 // SockPath returns the resolved Unix Domain Socket path.
@@ -153,7 +165,7 @@ func (r *H8CReader) ScanCandidates(ctx context.Context, sinceUnixMs int64) ([]Se
 			return nil, fmt.Errorf("decode h8c /v1/sessions: %w", err)
 		}
 		for _, e := range listing.Sessions {
-			out = append(out, entryToCandidate(e))
+			out = append(out, entryToCandidateWithConfig(e, r.cfg))
 		}
 		if listing.Next == "" {
 			break
@@ -231,7 +243,7 @@ func (r *H8CReader) LoadMessages(ctx context.Context, ref SessionRef, afterMsgID
 			if page == 0 {
 				firstRev = rd.Rev
 				if rd.Session.Key != "" || rd.Session.NodeID != "" || rd.Session.Node != "" {
-					c := entryToCandidate(rd.Session)
+					c := entryToCandidateWithConfig(rd.Session, r.cfg)
 					sessCand = &c
 				}
 			} else if rd.Rev != firstRev {
@@ -390,6 +402,10 @@ func (r *H8CReader) get(ctx context.Context, pathAndQuery string) ([]byte, int, 
 }
 
 func entryToCandidate(e h8cEntry) SessionCandidate {
+	return entryToCandidateWithConfig(e, nil)
+}
+
+func entryToCandidateWithConfig(e h8cEntry, cfg *config.Config) SessionCandidate {
 	createdMs := parseRFC3339Ms(e.CreatedAt)
 	updatedMs := parseRFC3339Ms(e.UpdatedAt)
 	nodeName := strings.TrimSpace(e.Node)
@@ -418,6 +434,85 @@ func entryToCandidate(e h8cEntry) SessionCandidate {
 		UpdatedAtMs:  updatedMs,
 		MessageCount: e.Messages,
 		Files:        e.Files,
+		Web:          resolveH8CWebLens(cfg, e),
+	}
+}
+
+func resolveH8CWebLens(cfg *config.Config, e h8cEntry) *WebLens {
+	key := strings.TrimSpace(e.Key)
+	if !strings.HasPrefix(key, "webchat:") {
+		return nil
+	}
+	provider := strings.ToLower(strings.TrimSpace(e.App))
+	if provider == "" {
+		rawProv, _, _ := strings.Cut(strings.TrimPrefix(key, "webchat:"), ":")
+		provider = strings.ToLower(strings.TrimSpace(rawProv))
+	}
+	proj := strings.TrimSpace(e.Project)
+	accountKey := strings.TrimSpace(e.ProjectPath)
+	if strings.HasPrefix(accountKey, "/") {
+		accountKey = ""
+	} else if accountKey == proj && accountKey != "" {
+		explicit := false
+		if cfg != nil {
+			for _, a := range cfg.WebAccounts {
+				if a.Provider == provider && a.AccountKey == accountKey {
+					explicit = true
+					break
+				}
+			}
+		}
+		if !explicit {
+			accountKey = ""
+		}
+	}
+	var route config.WebAccount
+	if cfg != nil {
+		if accountKey != "" {
+			route = cfg.WebRoute(provider, accountKey)
+		} else {
+			var unique string
+			count := 0
+			for _, a := range cfg.WebAccounts {
+				if a.Provider == provider && a.AccountKey != "" && a.AccountKey != "*" {
+					unique = a.AccountKey
+					count++
+				}
+			}
+			if count == 1 {
+				route = cfg.WebRoute(provider, unique)
+			} else {
+				route = cfg.WebRoute(provider, "")
+			}
+		}
+	}
+	policy := strings.ToLower(strings.TrimSpace(route.CompilePolicy))
+	archiveOnly := policy == "archive_only" || policy == "skip" || policy == "ignore"
+	legacyWork := false
+	if proj == "repo:webchat-work" {
+		proj = ""
+		legacyWork = true
+	}
+	scope, explicitScope := "workspace:general", false
+	if proj != "" && proj != "workspace:general" {
+		scope, explicitScope = proj, true
+	} else if rs := strings.TrimSpace(route.Scope); rs != "" && rs != "workspace:general" {
+		scope, explicitScope = rs, true
+	}
+	domain, explicitDomain := "", false
+	if rd := strings.TrimSpace(route.Domain); rd != "" && (cfg == nil || cfg.HasDomain(rd)) {
+		domain, explicitDomain = rd, true
+	} else if legacyWork && (cfg == nil || cfg.HasDomain("work")) {
+		domain, explicitDomain = "work", true
+	} else if cfg != nil {
+		domain, _ = cfg.ResolveDomain(scope, "")
+	}
+	return &WebLens{
+		Scope:          scope,
+		Domain:         domain,
+		ArchiveOnly:    archiveOnly,
+		ExplicitScope:  explicitScope,
+		ExplicitDomain: explicitDomain,
 	}
 }
 

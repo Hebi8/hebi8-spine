@@ -1,9 +1,15 @@
 package compile_test
 
 import (
+	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Hebi8/hebi8-spine/internal/compile"
 	"github.com/Hebi8/hebi8-spine/internal/config"
@@ -118,5 +124,77 @@ func TestWebChatIncrementalCompile(t *testing.T) {
 	syncChat()
 	if res := run(); res.EpisodesScanned != 1 || res.EpisodesSkipped != 1 || count != 2 {
 		t.Fatal(res)
+	}
+}
+
+func TestH8CWebChatArchiveOnlyAndIncremental(t *testing.T) {
+	paths, cfg := setupTestEnv(t)
+	const now int64 = 1796400000000
+	sock := filepath.Join(t.TempDir(), "control.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	updated := time.UnixMilli(now - 3600000).UTC().Format(time.RFC3339)
+	sess := map[string]any{
+		"node_id":      "n1",
+		"node":         "desk",
+		"key":          "webchat:gemini:c_h8c",
+		"app":          "gemini",
+		"project":      "workspace:general",
+		"project_path": "u0",
+		"updated_at":   updated,
+		"created_at":   updated,
+		"messages":     1,
+	}
+	var loadCalls atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/sessions", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"sessions": []map[string]any{sess}})
+	})
+	mux.HandleFunc("/v1/sessions/messages", func(w http.ResponseWriter, r *http.Request) {
+		loadCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"rev":     1,
+			"session": sess,
+			"messages": []map[string]any{
+				{"id": 1, "seq": 0, "role": "user", "text": "看看", "time": now - 3600000},
+			},
+			"next": 0,
+		})
+	})
+	mux.HandleFunc("/v1/sessions/purged", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"sessions": []any{}})
+	})
+	srv := &http.Server{Handler: mux}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	reader := source.NewH8CReader(sock)
+
+	// (a) archive_only: visible in ScanCandidates for Stage 0, skipped before LoadMessages / Stage 1 episodes.
+	cfg.WebAccounts = []config.WebAccount{
+		{Provider: "gemini", AccountKey: "u0", Domain: "work", Scope: "workspace:general", CompilePolicy: "archive_only"},
+	}
+	cands, err := reader.WithWebRoutes(cfg).ScanCandidates(t.Context(), 0)
+	if err != nil || len(cands) != 1 || cands[0].Web == nil || !cands[0].Web.ArchiveOnly {
+		t.Fatalf("expected 1 archive_only candidate, got %+v err=%v", cands, err)
+	}
+	res, err := compile.Run(t.Context(), paths, cfg, compile.Options{Reader: reader, Generator: &fakeGenerator{}, NowMs: now})
+	if err != nil || res.EpisodesScanned != 0 || res.EpisodesCompiled != 0 || loadCalls.Load() != 0 {
+		t.Fatalf("archive_only run: res=%+v loads=%d err=%v", res, loadCalls.Load(), err)
+	}
+
+	// (b) compile: run 1 loads once and settles watermark; run 2 makes 0 redundant LoadMessages calls.
+	cfg.WebAccounts[0].CompilePolicy = "compile"
+	res, err = compile.Run(t.Context(), paths, cfg, compile.Options{Reader: reader, Generator: &fakeGenerator{}, NowMs: now})
+	if err != nil || res.EpisodesScanned != 1 || loadCalls.Load() != 1 {
+		t.Fatalf("compile run 1: res=%+v loads=%d err=%v", res, loadCalls.Load(), err)
+	}
+	res, err = compile.Run(t.Context(), paths, cfg, compile.Options{Reader: reader, Generator: &fakeGenerator{}, NowMs: now})
+	if err != nil || res.EpisodesScanned != 0 || loadCalls.Load() != 1 {
+		t.Fatalf("compile run 2: res=%+v loads=%d err=%v", res, loadCalls.Load(), err)
 	}
 }

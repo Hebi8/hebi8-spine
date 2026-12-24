@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // AnchorKind classifies validated provenance URI anchors.
@@ -32,21 +33,50 @@ var (
 	reSessionKey     = regexp.MustCompile(`^[^/:\s\[\],@#]+:[^/@#\s\[\],]+$`)
 )
 
-// ValidateSessionKey validates a session key in <agent>:<id> format without
-// whitespace or URI delimiter characters (/, @, #, [, ], ,). Placeholder keys
-// such as "mcp:default" are syntactically valid pending back-binding.
+func hasControlOrTraversal(s string) bool {
+	if strings.ContainsFunc(s, unicode.IsControl) {
+		return true
+	}
+	target := s
+	if _, rest, ok := strings.Cut(target, "://"); ok {
+		target = rest
+	}
+	if before, _, ok := strings.Cut(target, "#"); ok {
+		target = before
+	}
+	if slash := strings.LastIndexByte(target, '/'); slash >= 0 {
+		if at := strings.IndexByte(target[slash+1:], '@'); at >= 0 {
+			target = target[:slash+1+at]
+		}
+	} else if before, _, ok := strings.Cut(target, "@"); ok {
+		target = before
+	}
+	for _, seg := range strings.FieldsFunc(target, func(r rune) bool {
+		return r == '/' || r == '\\' || r == ':'
+	}) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateSessionKey validates a session key in <agent>:<id> format (including
+// multi-colon keys like webchat:<provider>:<convID>) without whitespace,
+// control characters, path traversal (".."), or URI delimiters (/, @, #, [, ], ,).
+// Placeholder keys such as "mcp:default" are syntactically valid pending back-binding.
 func ValidateSessionKey(sessionKey string) error {
 	trimmed := strings.TrimSpace(sessionKey)
-	if !reSessionKey.MatchString(trimmed) {
-		return fmt.Errorf("invalid session_key %q (expected <agent>:<id> without whitespace or URI delimiters)", sessionKey)
+	if hasControlOrTraversal(trimmed) || !reSessionKey.MatchString(trimmed) {
+		return fmt.Errorf("invalid session_key %q (expected <agent>:<id> without whitespace, control chars, '..', or URI delimiters)", sessionKey)
 	}
 	return nil
 }
 
 // ClassifyAnchor validates an anchor URI against all protocol RE2 regexes from doc 01 §II.
-// It strictly rejects #id0, legacy @g<gen>, malformed schemes, and whitespace.
+// It strictly rejects #id0, legacy @g<gen>, malformed schemes, control chars, '..', and whitespace.
 func ClassifyAnchor(anchor string) (AnchorKind, error) {
-	if !reAnchorEnvelope.MatchString(anchor) {
+	if hasControlOrTraversal(anchor) || !reAnchorEnvelope.MatchString(anchor) {
 		return "", fmt.Errorf("invalid anchor format %q", anchor)
 	}
 	scheme, _, _ := strings.Cut(anchor, "://")

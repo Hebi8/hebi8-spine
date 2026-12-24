@@ -498,3 +498,67 @@ VALUES ('h8c', 'nloc', 'claude-code:local-rebind', 0, 1, 1, 2, ?, 1, 'ph1', 'wor
 		t.Fatalf("expected persona_mode=interactive preserved against stale off bind, got %q", pm)
 	}
 }
+
+func TestShouldSpawnBackgroundSync(t *testing.T) {
+	paths := makePaths(t, "should-spawn")
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.Topology = config.TopologyHubEdge
+	cfg.Sync.Transport = config.SyncTransportHTTP
+
+	nowMs := int64(1_700_000_000_000)
+
+	// No sync state yet -> should spawn
+	if !syncer.ShouldSpawnBackgroundSync(paths, cfg, "", false, nowMs) {
+		t.Fatalf("expected spawn when sync.state.json missing")
+	}
+
+	// Fresh sync, empty outbox -> should not spawn
+	if err := syncer.WriteState(paths.SyncStateFile(), syncer.SyncState{
+		LastSyncedAt:    nowMs - 60_000,
+		LastAttemptedAt: nowMs - syncer.SyncBackoffIntervalMs - 1_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if syncer.ShouldSpawnBackgroundSync(paths, cfg, "", false, nowMs) {
+		t.Fatalf("expected no spawn when fresh and outbox empty")
+	}
+
+	// Stale (>5m) and past backoff -> should spawn
+	if err := syncer.WriteState(paths.SyncStateFile(), syncer.SyncState{
+		LastSyncedAt:    nowMs - syncer.SyncStaleIntervalMs - 1_000,
+		LastAttemptedAt: nowMs - syncer.SyncBackoffIntervalMs - 1_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !syncer.ShouldSpawnBackgroundSync(paths, cfg, "", false, nowMs) {
+		t.Fatalf("expected spawn when LastSyncedAt > 5m old")
+	}
+
+	// Within backoff -> must NOT spawn even when stale or outbox non-empty
+	if err := os.MkdirAll(filepath.Dir(paths.OutboxFile()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.OutboxFile(), []byte(`{"op_id":"op1"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syncer.WriteState(paths.SyncStateFile(), syncer.SyncState{
+		LastSyncedAt:    nowMs - syncer.SyncStaleIntervalMs - 1_000,
+		LastAttemptedAt: nowMs - 30_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if syncer.ShouldSpawnBackgroundSync(paths, cfg, "", false, nowMs) {
+		t.Fatalf("expected backoff to suppress spawn even with stale state and non-empty outbox")
+	}
+
+	// Fresh sync, past backoff, non-empty outbox -> should spawn
+	if err := syncer.WriteState(paths.SyncStateFile(), syncer.SyncState{
+		LastSyncedAt:    nowMs - 60_000,
+		LastAttemptedAt: nowMs - syncer.SyncBackoffIntervalMs - 1_000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !syncer.ShouldSpawnBackgroundSync(paths, cfg, "", false, nowMs) {
+		t.Fatalf("expected spawn when outbox.jsonl is non-empty and past backoff")
+	}
+}

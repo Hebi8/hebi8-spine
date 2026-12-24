@@ -40,6 +40,7 @@ type prevEpisodeState struct {
 	PrefixHash  string
 	Status      string
 	RetryCount  int
+	Scope       string
 }
 
 type firstEpisodeState struct {
@@ -146,6 +147,13 @@ func runStage1(
 				continue
 			}
 
+			// Archive-only WebChat sessions stay visible in ScanCandidates for Stage 0 MCP
+			// authority back-binding, but are skipped before Stage 1 compilation so later
+			// re-promotion to policy=compile compiles cleanly with hasPrev=false.
+			if cand.Web != nil && cand.Web.ArchiveOnly {
+				continue
+			}
+
 			// Enforce quiet window unless --ignore-quiet-window or quiet_window_min == 0.
 			if quietWindowMs > 0 && cand.UpdatedAtMs > 0 && nowMs-cand.UpdatedAtMs < quietWindowMs {
 				continue
@@ -164,7 +172,7 @@ func runStage1(
 				// can share its last timestamp with a suffix deferred by rate limiting.
 				wm, hasWM := watermarks.Get(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey)
 				if hasWM && cand.UpdatedAtMs <= wm.UpdatedAtMs && cand.MessageCount == wm.MessageCount &&
-					(cand.Web == nil || cand.Web.Revision == prev.ContentRev) {
+					(reader.SourceID() != "jsonl" || cand.Web == nil || cand.Web.Revision == prev.ContentRev) {
 					continue
 				}
 			}
@@ -333,7 +341,8 @@ func processCandidateSession(
 	if err != nil {
 		return false, err
 	}
-	if cand.Web != nil {
+	hasDBBinding := hasBinding
+	if cand.Web != nil && !hasDBBinding {
 		binding = sessionBindingRow{Scope: cand.Web.Scope, Domain: cand.Web.Domain, PersonaMode: "interactive"}
 		hasBinding = true
 	}
@@ -526,8 +535,9 @@ func processCandidateSession(
 		// Normal incremental fetch for compiled, skipped_quiet, or quarantined (resuming after quarantined.LastSeq).
 		after := prev.LastMsgID
 		// A backfill may amend a streamed answer and add turns in one batch.
-		// Verify the prefix of this local file even on a nonempty suffix.
-		if cand.Web != nil {
+		// Verify the prefix of this local JSONL file even on a nonempty suffix.
+		isJSONLWeb := reader.SourceID() == "jsonl" && cand.Web != nil
+		if isJSONLWeb {
 			after = 0
 		}
 		batch, err := reader.LoadMessages(ctx, cand.Ref, after, 0)
@@ -542,7 +552,7 @@ func processCandidateSession(
 		}
 
 		var pendingRaw []source.RawMessage
-		needFallback := cand.Web != nil || len(batch.Messages) == 0 || batch.Messages[0].Seq <= prev.LastSeq
+		needFallback := isJSONLWeb || len(batch.Messages) == 0 || batch.Messages[0].Seq <= prev.LastSeq
 		if needFallback {
 			fullBatch := batch
 			if after > 0 {
@@ -660,6 +670,14 @@ func processCandidateSession(
 	curPriorRaw := priorRaw
 	allSettled := true
 	anyChanged := false
+	lastConcreteScope := ""
+	if hasPrev && !sourceRewritten {
+		if prev.Scope != "" && prev.Scope != "workspace:general" {
+			lastConcreteScope = prev.Scope
+		} else if hasFirst && firstEp.Scope != "" && firstEp.Scope != "workspace:general" {
+			lastConcreteScope = firstEp.Scope
+		}
+	}
 
 	for idx, ch := range chunks {
 		if ctx.Err() != nil {
@@ -671,14 +689,36 @@ func processCandidateSession(
 		chunkSourceRewritten := sourceRewritten && idx == 0
 
 		chunkScopeHint := firstExtractedScope(ch.Cleaned)
-		if chunkScopeHint == "" {
-			chunkScopeHint = extractedScope
+		if chunkScopeHint == "" || chunkScopeHint == "workspace:general" {
+			if extractedScope != "" && extractedScope != "workspace:general" {
+				chunkScopeHint = extractedScope
+			} else if chunkScopeHint == "" {
+				chunkScopeHint = extractedScope
+			}
+		}
+		if (chunkScopeHint == "" || chunkScopeHint == "workspace:general") && cand.Web != nil && !hasDBBinding && !cand.Web.ExplicitScope && lastConcreteScope != "" {
+			chunkScopeHint = lastConcreteScope
 		}
 		envChunk := envelope.SessionResult{
 			ExtractedScope: chunkScopeHint,
 			Messages:       ch.Cleaned,
 		}
 		scope, domain, mode := resolveEpisodeAttribution(cfg, cand, binding, hasBinding, envChunk)
+		if cand.Web != nil && !hasDBBinding {
+			if !cand.Web.ExplicitScope && (scope == "" || scope == "workspace:general") && envChunk.ExtractedScope != "" {
+				if !cand.Web.ExplicitDomain || cfg.IsDomainVisible(envChunk.ExtractedScope, cand.Web.Domain) {
+					scope = envChunk.ExtractedScope
+				}
+			}
+			if !cand.Web.ExplicitDomain {
+				domain = resolveVisibleDomain(cfg, scope, "")
+			} else {
+				domain = resolveVisibleDomain(cfg, scope, domain)
+			}
+		}
+		if scope != "" && scope != "workspace:general" {
+			lastConcreteScope = scope
+		}
 
 		firstSeq := ch.Raw[0].Seq
 		lastSeq := ch.Raw[len(ch.Raw)-1].Seq
@@ -908,7 +948,7 @@ func applyExtractedEpisode(
 	visibleDomains := cfg.VisibleDomains(scope)
 	clampDomain := func(dom string) string {
 		if cand.Web != nil {
-			return sessionDomain
+			return resolveVisibleDomain(cfg, scope, sessionDomain)
 		}
 		dom = strings.TrimSpace(dom)
 		if dom != "" && cfg.HasDomain(dom) && slices.Contains(visibleDomains, dom) {
@@ -1474,12 +1514,19 @@ func maxMessageTime(msgs []source.RawMessage) int64 {
 }
 
 func firstExtractedScope(cleaned []envelope.CleanedMessage) string {
+	fallback := ""
 	for _, cm := range cleaned {
-		if cm.ExtractedScope != "" {
+		if cm.ExtractedScope == "" {
+			continue
+		}
+		if cm.ExtractedScope != "workspace:general" {
 			return cm.ExtractedScope
 		}
+		if fallback == "" {
+			fallback = cm.ExtractedScope
+		}
 	}
-	return ""
+	return fallback
 }
 
 func inheritedSkipAttribution(
@@ -1639,6 +1686,23 @@ func chainPrefixHash(prevHash string, msgs []source.RawMessage) string {
 	return cur
 }
 
+func resolveVisibleDomain(cfg *config.Config, scope, preferred string) string {
+	preferred = strings.TrimSpace(preferred)
+	if preferred != "" && cfg.HasDomain(preferred) && cfg.IsDomainVisible(scope, preferred) {
+		return preferred
+	}
+	d, _ := cfg.ResolveDomain(scope, "")
+	if d != "" && cfg.IsDomainVisible(scope, d) {
+		return d
+	}
+	for _, cand := range cfg.Domains {
+		if cfg.IsDomainVisible(scope, cand) {
+			return cand
+		}
+	}
+	return d
+}
+
 func resolveEpisodeAttribution(
 	cfg *config.Config,
 	cand source.SessionCandidate,
@@ -1648,11 +1712,8 @@ func resolveEpisodeAttribution(
 ) (scope, domain, mode string) {
 	if hasBinding {
 		scope = binding.Scope
-		domain = binding.Domain
+		domain = resolveVisibleDomain(cfg, scope, binding.Domain)
 		mode = binding.PersonaMode
-		if !cfg.HasDomain(domain) {
-			domain, _ = cfg.ResolveDomain(scope, "")
-		}
 		if envRes.SkipQuiet {
 			if envRes.SkipReason == "persona_mode_off" {
 				mode = "off"
@@ -1669,7 +1730,7 @@ func resolveEpisodeAttribution(
 	if scope == "workspace:general" && rawHint != "" {
 		scope = rawHint
 	}
-	domain, _ = cfg.ResolveDomain(scope, "")
+	domain = resolveVisibleDomain(cfg, scope, "")
 
 	// Step 1 session-level skips explicitly stamp mode = "off" or "automated" so subsequent
 	// incremental segments inherit skipped_quiet cleanly (B1).
@@ -1745,13 +1806,13 @@ LIMIT 1;`, sourceID, nodeID, sessionKey).Scan(&st.FirstSeq, &st.Mode, &st.Status
 func loadLatestEpisode(ctx context.Context, db *sql.DB, sourceID, nodeID, sessionKey string) (prevEpisodeState, bool, error) {
 	var st prevEpisodeState
 	err := db.QueryRowContext(ctx, `
-SELECT first_seq, last_seq, first_msg_id, last_msg_id, last_msg_time, content_rev, prefix_hash, status, retry_count
+SELECT first_seq, last_seq, first_msg_id, last_msg_id, last_msg_time, content_rev, prefix_hash, status, retry_count, scope
 FROM episodes
 WHERE source_id = ? AND node_id = ? AND session_key = ?
 ORDER BY last_seq DESC
 LIMIT 1;`, sourceID, nodeID, sessionKey).Scan(
 		&st.FirstSeq, &st.LastSeq, &st.FirstMsgID, &st.LastMsgID,
-		&st.LastMsgTime, &st.ContentRev, &st.PrefixHash, &st.Status, &st.RetryCount,
+		&st.LastMsgTime, &st.ContentRev, &st.PrefixHash, &st.Status, &st.RetryCount, &st.Scope,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return prevEpisodeState{}, false, nil

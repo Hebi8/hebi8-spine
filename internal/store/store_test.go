@@ -15,6 +15,7 @@ import (
 	"github.com/klauspost/compress/zstd"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
+	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/schema"
 	"github.com/Hebi8/hebi8-spine/internal/store"
 )
@@ -737,4 +738,78 @@ func TestRedactionCascadeAndZeroPlaintextSnapshotExport(t *testing.T) {
 			t.Errorf("exported snapshot.db leaked forbidden bytes for %q!", needle)
 		}
 	}
+}
+
+func TestTombstoneRejectionAndCLINoteProtection(t *testing.T) {
+	paths := newTestPaths(t)
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	ctx := t.Context()
+	w, err := store.OpenWriter(ctx, paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.Close()
+	if err := w.Init(ctx, cfg, "", 100); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := w.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO tombstones (source_anchor, reason, created_at) VALUES (?, ?, ?)`,
+		"h8c://desk/webchat:gemini:gone", "forget", 100); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tombstoned h8c anchor rejected for rule and note ops.
+	ruleRaw, _ := json.Marshal(outbox.RulePayload{
+		SlotKey: "s.rule", Domain: "work", Category: "workflow", Statement: "bad",
+		AuthorityAnchor: "h8c://desk/webchat:gemini:gone#id1", DecidedAt: 200,
+	})
+	if err := store.ApplySingleOp(ctx, tx, cfg, outbox.Op{OpID: "op-r", Kind: outbox.KindRule, Payload: ruleRaw, CreatedAt: 200}, 200); err == nil || !strings.Contains(err.Error(), "tombstoned_source_anchor") {
+		t.Fatalf("expected tombstoned_source_anchor for rule, got %v", err)
+	}
+	noteRaw, _ := json.Marshal(outbox.NotePayload{
+		Scope: "workspace:general", Domain: "work", Kind: "observation", StatusTag: "observation",
+		Title: "bad", Anchors: []string{"h8c://desk/webchat:gemini:gone#id2"}, OccurredAt: 200,
+	})
+	if err := store.ApplySingleOp(ctx, tx, cfg, outbox.Op{OpID: "op-n", Kind: outbox.KindNote, Payload: noteRaw, CreatedAt: 200}, 200); err == nil || !strings.Contains(err.Error(), "tombstoned_source_anchor") {
+		t.Fatalf("expected tombstoned_source_anchor for note, got %v", err)
+	}
+
+	// Seed 3 active notes referencing h8c://desk/webchat:gemini:live:
+	// 1. decided CLI note (cli:// in authority_anchor)
+	// 2. observation CLI note (authority_anchor="", cli:// in anchors_json)
+	// 3. normal session note (no cli://)
+	prefix := "h8c://desk/webchat:gemini:live"
+	_, err = tx.ExecContext(ctx, `
+INSERT INTO event_notes (id, scope, domain, actor_kind, kind, status_tag, title, decision, anchors_json, authority_anchor, occurred_at, day_local, sealed_at, retracted, redacted)
+VALUES
+ ('n_cli_decided', 'workspace:general', 'work', 'human', 'decision', 'decided', 'CLI Decided', 'd', '["h8c://desk/webchat:gemini:live#id1","cli://desk@t100"]', 'cli://desk@t100', 100, '2026-12-24', 100, 0, 0),
+ ('n_cli_obs', 'workspace:general', 'work', 'human', 'exploration', 'proposed_unconfirmed', 'CLI Obs', 'd', '["h8c://desk/webchat:gemini:live#id2","cli://desk@t200"]', '', 200, '2026-12-24', 200, 0, 0),
+ ('n_sess', 'workspace:general', 'work', 'human', 'exploration', 'proposed_unconfirmed', 'Session Note', 'd', '["h8c://desk/webchat:gemini:live#id3"]', '', 300, '2026-12-24', 300, 0, 0);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RetractUnreferencedSessionNotes(ctx, tx, []string{prefix}, "rewrite"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(id string, wantRetracted int) {
+		t.Helper()
+		var got int
+		if err := w.DB().QueryRowContext(ctx, `SELECT retracted FROM event_notes WHERE id = ?`, id).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != wantRetracted {
+			t.Fatalf("note %s retracted=%d, want %d", id, got, wantRetracted)
+		}
+	}
+	check("n_cli_decided", 0)
+	check("n_cli_obs", 0)
+	check("n_sess", 1)
 }
