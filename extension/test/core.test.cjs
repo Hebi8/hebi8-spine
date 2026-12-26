@@ -1,5 +1,7 @@
 "use strict";
 
+globalThis.crypto ??= require("node:crypto").webcrypto;
+
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const {setTimeout: wait} = require("node:timers/promises");
@@ -13,6 +15,12 @@ test("pairing accepts only a bare, literal loopback endpoint", () => {
   for (const host of ["localhost:42", "127.0.0.1:0", "127.0.0.1:42/path", "example.org", "127.0.0.1:42@localhost", "127.0.0.1:70000"]) {
     assert.throws(() => Spine.endpoint("http://" + host));
   }
+});
+
+test("message rejects cleanly when extension background returns empty response", async t => {
+  global.chrome = {runtime: {sendMessage: async () => undefined}};
+  t.after(() => { delete global.chrome; });
+  await assert.rejects(() => Spine.message("ping"), /extension background did not respond/);
 });
 
 test("profile controls identify accounts without emitting raw addresses", async () => {

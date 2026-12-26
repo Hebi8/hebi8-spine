@@ -142,6 +142,15 @@ func (s *server) passkeySetupPage(w http.ResponseWriter, r *http.Request) {
 			delete(a.regChallenges, k)
 		}
 	}
+	for len(a.regChallenges) >= 256 {
+		var oldest string
+		for k, exp := range a.regChallenges {
+			if oldest == "" || exp.Before(a.regChallenges[oldest]) {
+				oldest = k
+			}
+		}
+		delete(a.regChallenges, oldest)
+	}
 	a.regChallenges[challenge] = now.Add(10 * time.Minute)
 	count := len(a.state.Passkeys)
 	rpID := a.rpID()

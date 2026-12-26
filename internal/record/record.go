@@ -2,6 +2,8 @@ package record
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -138,10 +140,6 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 		return Result{}, fmt.Errorf("domain %q is not in configured domains %v", domain, cfg.Domains)
 	}
 
-	if err := guard.ValidateNoSecrets("human_quote", req.HumanQuote); err != nil {
-		return Result{}, err
-	}
-
 	op := outbox.Op{
 		V:          outbox.EnvelopeVersion,
 		Caller:     req.Caller,
@@ -154,35 +152,38 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 		HumanQuote: req.HumanQuote,
 	}
 
+	var errs []string
+	addErr := func(err error) {
+		if err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+
 	switch req.Action {
 	case outbox.KindRule:
 		req.SlotKey = strings.TrimSpace(req.SlotKey)
 		if req.SlotKey == "" {
-			return Result{}, fmt.Errorf("rule action requires slot_key")
+			addErr(fmt.Errorf("rule action requires slot_key"))
 		}
 		switch req.Category {
 		case "redline", "intentional", "lexicon", "preference":
 		default:
-			return Result{}, fmt.Errorf("rule category must be one of redline|intentional|lexicon|preference (got %q)", req.Category)
+			addErr(fmt.Errorf("rule category must be one of redline|intentional|lexicon|preference (got %q)", req.Category))
 		}
 		if strings.TrimSpace(req.Statement) == "" {
-			return Result{}, fmt.Errorf("rule action requires non-empty statement")
+			addErr(fmt.Errorf("rule action requires non-empty statement"))
 		}
 		scopeFilter := strings.TrimSpace(req.ScopeFilter)
 		if scopeFilter == "" {
 			scopeFilter = "*"
 		}
-		if err := guard.ValidateAuthorityAnchor(anchor, allowPendingMCP); err != nil {
-			return Result{}, err
-		}
-		if err := guard.ValidateRuneCount("slot_rules.statement", req.Statement, cfg.Quotas.SlotStatementMaxRunes); err != nil {
-			return Result{}, err
-		}
-		if err := guard.ValidateRuneCount("slot_rules.premise", req.Premise, cfg.Quotas.SlotPremiseMaxRunes); err != nil {
-			return Result{}, err
-		}
-		if err := guard.ValidateSlotRuleAntiStaleness(req.Category, req.Statement, req.Premise); err != nil {
-			return Result{}, err
+		addErr(guard.ValidateAuthorityAnchor(anchor, allowPendingMCP))
+		addErr(guard.ValidateRuneCount("slot_rules.statement", req.Statement, cfg.Quotas.SlotStatementMaxRunes))
+		addErr(guard.ValidateRuneCount("slot_rules.premise", req.Premise, cfg.Quotas.SlotPremiseMaxRunes))
+		addErr(guard.ValidateNoSecrets("human_quote", req.HumanQuote))
+		addErr(guard.ValidateSlotRuleAntiStaleness(req.Category, req.Statement, req.Premise))
+		if len(errs) > 0 {
+			return Result{}, errors.New(strings.Join(errs, "; "))
 		}
 
 		// Load current read state (snapshot + outbox) to enforce active count and redline 250-token budget.
@@ -233,7 +234,7 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 
 	case outbox.KindNote:
 		if strings.TrimSpace(req.Title) == "" || strings.TrimSpace(req.Decision) == "" {
-			return Result{}, fmt.Errorf("note action requires non-empty title and decision")
+			addErr(fmt.Errorf("note action requires non-empty title and decision"))
 		}
 		kind := strings.TrimSpace(req.Kind)
 		if kind == "" {
@@ -242,7 +243,7 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 		switch kind {
 		case "decision", "pitfall", "exploration", "milestone":
 		default:
-			return Result{}, fmt.Errorf("invalid note kind %q", kind)
+			addErr(fmt.Errorf("invalid note kind %q", kind))
 		}
 		statusTag := strings.TrimSpace(req.StatusTag)
 		if statusTag == "" {
@@ -251,41 +252,27 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 		switch statusTag {
 		case "decided", "implemented_unverified", "proposed_unconfirmed", "abandoned_dead_end", "paused_by_context":
 		default:
-			return Result{}, fmt.Errorf("invalid note status_tag %q", statusTag)
+			addErr(fmt.Errorf("invalid note status_tag %q", statusTag))
 		}
-		if err := guard.ValidateRuneCount("event_notes.title", req.Title, cfg.Quotas.NoteTitleMaxRunes); err != nil {
-			return Result{}, err
-		}
-		if err := guard.ValidateRuneCount("event_notes.decision", req.Decision, cfg.Quotas.NoteDecisionMaxRunes); err != nil {
-			return Result{}, err
-		}
-		if err := guard.ValidateRuneCount("event_notes.tech_why", req.TechWhy, cfg.Quotas.NoteTechWhyMaxRunes); err != nil {
-			return Result{}, err
-		}
-		if err := guard.ValidateRuneCount("event_notes.human_quote", req.HumanQuote, cfg.Quotas.NoteHumanQuoteMaxRunes); err != nil {
-			return Result{}, err
-		}
-		if err := guard.ValidateRuneCount("event_notes.premise", req.Premise, cfg.Quotas.NotePremiseMaxRunes); err != nil {
-			return Result{}, err
-		}
-		if err := guard.ValidateRuneCount("event_notes.pain_summary", req.PainSummary, cfg.Quotas.NotePainSummaryMaxRunes); err != nil {
-			return Result{}, err
-		}
-		for f, v := range map[string]string{
-			"title":        req.Title,
-			"decision":     req.Decision,
-			"tech_why":     req.TechWhy,
-			"human_quote":  req.HumanQuote,
-			"premise":      req.Premise,
-			"pain_summary": req.PainSummary,
+		addErr(guard.ValidateRuneCount("event_notes.title", req.Title, cfg.Quotas.NoteTitleMaxRunes))
+		addErr(guard.ValidateRuneCount("event_notes.decision", req.Decision, cfg.Quotas.NoteDecisionMaxRunes))
+		addErr(guard.ValidateRuneCount("event_notes.tech_why", req.TechWhy, cfg.Quotas.NoteTechWhyMaxRunes))
+		addErr(guard.ValidateRuneCount("event_notes.human_quote", req.HumanQuote, cfg.Quotas.NoteHumanQuoteMaxRunes))
+		addErr(guard.ValidateRuneCount("event_notes.premise", req.Premise, cfg.Quotas.NotePremiseMaxRunes))
+		addErr(guard.ValidateRuneCount("event_notes.pain_summary", req.PainSummary, cfg.Quotas.NotePainSummaryMaxRunes))
+		for _, fv := range []struct {
+			field, val string
+		}{
+			{"title", req.Title},
+			{"decision", req.Decision},
+			{"tech_why", req.TechWhy},
+			{"human_quote", req.HumanQuote},
+			{"premise", req.Premise},
+			{"pain_summary", req.PainSummary},
 		} {
-			if err := guard.ValidateNoSecrets("event_notes."+f, v); err != nil {
-				return Result{}, err
-			}
+			addErr(guard.ValidateNoSecrets("event_notes."+fv.field, fv.val))
 		}
-		if err := guard.ValidateAnchor(anchor, allowPendingMCP); err != nil {
-			return Result{}, err
-		}
+		addErr(guard.ValidateAnchor(anchor, allowPendingMCP))
 		noteAnchors := []string{anchor}
 		authAnchor := ""
 		if req.Origin == outbox.OriginCLI && customAnchor != "" {
@@ -294,16 +281,15 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 				noteAnchors = append(noteAnchors, cliAnchor)
 			}
 			if statusTag == "decided" {
-				if err := guard.ValidateAuthorityAnchor(cliAnchor, false); err != nil {
-					return Result{}, err
-				}
+				addErr(guard.ValidateAuthorityAnchor(cliAnchor, false))
 				authAnchor = cliAnchor
 			}
 		} else if statusTag == "decided" {
-			if err := guard.ValidateAuthorityAnchor(anchor, allowPendingMCP); err != nil {
-				return Result{}, err
-			}
+			addErr(guard.ValidateAuthorityAnchor(anchor, allowPendingMCP))
 			authAnchor = anchor
+		}
+		if len(errs) > 0 {
+			return Result{}, errors.New(strings.Join(errs, "; "))
 		}
 		actorKind := "human"
 		if req.Origin == outbox.OriginMCP {
@@ -339,32 +325,26 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 	case outbox.KindHandoff:
 		req.WorkKey = strings.TrimSpace(req.WorkKey)
 		if req.WorkKey == "" {
-			return Result{}, fmt.Errorf("handoff action requires work_key")
+			addErr(fmt.Errorf("handoff action requires work_key"))
 		}
 		if strings.TrimSpace(req.Summary) == "" {
-			return Result{}, fmt.Errorf("handoff action requires non-empty summary")
+			addErr(fmt.Errorf("handoff action requires non-empty summary"))
 		}
 		status := strings.TrimSpace(req.Status)
 		if status == "" {
 			status = "open"
 		}
 		if status != "open" && status != "done" {
-			return Result{}, fmt.Errorf("handoff status must be open|done (got %q)", status)
+			addErr(fmt.Errorf("handoff status must be open|done (got %q)", status))
 		}
-		if err := guard.ValidateRuneCount("open_works.summary", req.Summary, cfg.Quotas.OpenWorkSummaryMaxRunes); err != nil {
-			return Result{}, err
-		}
-		if err := guard.ValidateRuneCount("open_works.next_step", req.NextStep, cfg.Quotas.OpenWorkNextStepMaxRunes); err != nil {
-			return Result{}, err
-		}
-		if err := guard.ValidateNoSecrets("open_works.summary", req.Summary); err != nil {
-			return Result{}, err
-		}
-		if err := guard.ValidateNoSecrets("open_works.next_step", req.NextStep); err != nil {
-			return Result{}, err
-		}
-		if err := guard.ValidateAnchor(anchor, true); err != nil {
-			return Result{}, err
+		addErr(guard.ValidateRuneCount("open_works.summary", req.Summary, cfg.Quotas.OpenWorkSummaryMaxRunes))
+		addErr(guard.ValidateRuneCount("open_works.next_step", req.NextStep, cfg.Quotas.OpenWorkNextStepMaxRunes))
+		addErr(guard.ValidateNoSecrets("open_works.summary", req.Summary))
+		addErr(guard.ValidateNoSecrets("open_works.next_step", req.NextStep))
+		addErr(guard.ValidateNoSecrets("human_quote", req.HumanQuote))
+		addErr(guard.ValidateAnchor(anchor, true))
+		if len(errs) > 0 {
+			return Result{}, errors.New(strings.Join(errs, "; "))
 		}
 		actor := strings.TrimSpace(req.Actor)
 		if actor == "" {
@@ -395,16 +375,14 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 	case outbox.KindRetract:
 		req.TargetID = strings.TrimSpace(req.TargetID)
 		if req.TargetID == "" {
-			return Result{}, fmt.Errorf("retract action requires target_id (note ID or slot:<slot_key>)")
+			addErr(fmt.Errorf("retract action requires target_id (note ID or slot:<slot_key>)"))
 		}
-		if err := guard.ValidateAuthorityAnchor(anchor, allowPendingMCP); err != nil {
-			return Result{}, err
-		}
-		if err := guard.ValidateRuneCount("retract.reason", req.Reason, cfg.Quotas.NoteRetractedReasonMaxRunes); err != nil {
-			return Result{}, err
-		}
-		if err := guard.ValidateNoSecrets("retract.reason", req.Reason); err != nil {
-			return Result{}, err
+		addErr(guard.ValidateAuthorityAnchor(anchor, allowPendingMCP))
+		addErr(guard.ValidateRuneCount("retract.reason", req.Reason, cfg.Quotas.NoteRetractedReasonMaxRunes))
+		addErr(guard.ValidateNoSecrets("retract.reason", req.Reason))
+		addErr(guard.ValidateNoSecrets("human_quote", req.HumanQuote))
+		if len(errs) > 0 {
+			return Result{}, errors.New(strings.Join(errs, "; "))
 		}
 		payload, err := outbox.MarshalPayload(outbox.RetractPayload{
 			TargetID:        req.TargetID,
@@ -420,23 +398,81 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 	case outbox.KindProposal:
 		req.TargetID = strings.TrimSpace(req.TargetID)
 		if req.TargetID == "" {
-			return Result{}, fmt.Errorf("proposal action requires target_id")
+			addErr(fmt.Errorf("proposal action requires target_id"))
 		}
 		if req.Verdict != "approve" && req.Verdict != "reject" {
-			return Result{}, fmt.Errorf("proposal action requires verdict approve|reject (got %q)", req.Verdict)
+			addErr(fmt.Errorf("proposal action requires verdict approve|reject (got %q)", req.Verdict))
 		}
 		if req.ExpectedCreatedAt <= 0 {
-			return Result{}, fmt.Errorf("proposal action requires expected_created_at > 0")
+			addErr(fmt.Errorf("proposal action requires expected_created_at > 0"))
 		}
-		if err := guard.ValidateAuthorityAnchor(anchor, allowPendingMCP); err != nil {
-			return Result{}, err
+		addErr(guard.ValidateAuthorityAnchor(anchor, allowPendingMCP))
+		addErr(guard.ValidateRuneCount("proposals.resolution_note", req.Reason, cfg.Quotas.ProposalResolutionMaxRunes))
+		addErr(guard.ValidateNoSecrets("proposals.resolution_note", req.Reason))
+		addErr(guard.ValidateNoSecrets("human_quote", req.HumanQuote))
+		if len(errs) > 0 {
+			return Result{}, errors.New(strings.Join(errs, "; "))
 		}
-		if err := guard.ValidateRuneCount("proposals.resolution_note", req.Reason, cfg.Quotas.ProposalResolutionMaxRunes); err != nil {
-			return Result{}, err
+
+		// Foreground pre-check for proposal approval when the proposal is visible in local snapshot state.
+		if req.Verdict == "approve" && reader != nil {
+			st, err := reader.LoadState(ctx, req.NowMs)
+			if err != nil {
+				return Result{}, fmt.Errorf("load state for proposal check: %w", err)
+			}
+			var prop *spine.Proposal
+			for i := range st.Proposals {
+				if st.Proposals[i].ID == req.TargetID {
+					prop = &st.Proposals[i]
+					break
+				}
+			}
+			if prop != nil {
+				if prop.Status != "pending" {
+					return Result{}, fmt.Errorf("proposal %q is no longer pending (status=%s)", req.TargetID, prop.Status)
+				}
+				if prop.CreatedAt != req.ExpectedCreatedAt {
+					return Result{}, fmt.Errorf("proposal %q created_at mismatch: expected %d, actual %d", req.TargetID, req.ExpectedCreatedAt, prop.CreatedAt)
+				}
+				if prop.Kind == "rule_add" || prop.Kind == "rule_update" {
+					var rp struct {
+						Category    string `json:"category"`
+						ScopeFilter string `json:"scope_filter"`
+						Statement   string `json:"statement"`
+						Premise     string `json:"premise"`
+					}
+					if err := json.Unmarshal([]byte(prop.PayloadJSON), &rp); err != nil {
+						return Result{}, fmt.Errorf("decode proposal payload for %q: %w", req.TargetID, err)
+					}
+					scopeFilter := strings.TrimSpace(rp.ScopeFilter)
+					if scopeFilter == "" {
+						scopeFilter = "*"
+					}
+					activeRules := st.ActiveRedlineRules(req.Origin == outbox.OriginMCP)
+					alreadyActive := false
+					for _, r := range activeRules {
+						if r.SlotKey == prop.TargetKey {
+							alreadyActive = true
+							break
+						}
+					}
+					if !alreadyActive && cfg.Quotas.SlotActiveMaxCount > 0 && len(activeRules)+1 > cfg.Quotas.SlotActiveMaxCount {
+						return Result{}, fmt.Errorf("slot_rules active count quota exceeded: %d > max %d", len(activeRules)+1, cfg.Quotas.SlotActiveMaxCount)
+					}
+					if _, err := guard.ValidateRedlineBudget(cfg, activeRules, guard.RedlineRule{
+						SlotKey:     prop.TargetKey,
+						Domain:      prop.Domain,
+						Category:    rp.Category,
+						ScopeFilter: scopeFilter,
+						Statement:   rp.Statement,
+						Active:      true,
+					}); err != nil {
+						return Result{}, err
+					}
+				}
+			}
 		}
-		if err := guard.ValidateNoSecrets("proposals.resolution_note", req.Reason); err != nil {
-			return Result{}, err
-		}
+
 		payload, err := outbox.MarshalPayload(outbox.ProposalPayload{
 			TargetID:          req.TargetID,
 			Verdict:           req.Verdict,

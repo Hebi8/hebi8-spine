@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -13,6 +16,17 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/guard"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 )
+
+var reOpIDToken = regexp.MustCompile(`^op_[0-9a-f]{16,64}$`)
+
+// OpReceipt reports the reconciliation status of an explicitly queried op_id.
+type OpReceipt struct {
+	OpID        string `json:"op_id"`
+	Kind        string `json:"kind"`
+	Status      string `json:"status"`
+	Reason      string `json:"reason,omitempty"`
+	ProcessedAt int64  `json:"processed_at,omitempty"`
+}
 
 // RecallRequest specifies parameters for zero-FTS5 read-only recall (doc 03 §IV.1 / §IV.3).
 type RecallRequest struct {
@@ -26,16 +40,19 @@ type RecallRequest struct {
 	NowMs             int64    `json:"-"`
 }
 
-// RecallResult contains matched active rules, open works, marks, and event notes.
+// RecallResult contains matched active rules, open works, trunk nodes, marks, event notes, and optional op receipts.
 type RecallResult struct {
-	Query          string      `json:"query,omitempty"`
-	VisibleDomains []string    `json:"visible_domains"`
-	ExpandedTerms  [][]string  `json:"expanded_terms,omitempty"`
-	Rules          []SlotRule  `json:"rules"`
-	OpenWorks      []OpenWork  `json:"open_works"`
-	Marks          []Mark      `json:"marks"`
-	Notes          []EventNote `json:"notes"`
-	SnapshotRev    int64       `json:"snapshot_rev"`
+	Query            string      `json:"query,omitempty"`
+	VisibleDomains   []string    `json:"visible_domains"`
+	ExpandedTerms    [][]string  `json:"expanded_terms,omitempty"`
+	Rules            []SlotRule  `json:"rules"`
+	OpenWorks        []OpenWork  `json:"open_works"`
+	Trunk            []TrunkNode `json:"trunk,omitempty"`
+	Marks            []Mark      `json:"marks"`
+	Notes            []EventNote `json:"notes"`
+	Receipts         []OpReceipt `json:"receipts,omitempty"`
+	RelaxedMinGroups int         `json:"relaxed_min_groups,omitempty"`
+	SnapshotRev      int64       `json:"snapshot_rev"`
 }
 
 // Recall performs pure read-only, zero-FTS5 substring search across snapshot.db + outbox.jsonl
@@ -69,11 +86,12 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 		}
 	}
 
-	// Step 3: Query snapshot.db (lexicon + processed_ops + supersedes + parameterized LIKE/instr search).
+	// Step 3: Query snapshot.db (lexicon + trunk + processed_ops + supersedes + parameterized LIKE/instr search).
 	st := &State{
 		CoreFiles:    make(map[string]CoreFile),
 		ProcessedOps: make(map[string]outbox.ProcessedEntry),
 	}
+	queriedOpIDs := extractQueriedOpIDs(req.Query)
 
 	// Keep the lexicon, supersession graph and text matches on one inode.
 	r.mu.RLock()
@@ -82,7 +100,7 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 	if db != nil {
 		st.HasSnapshot = true
 		restricted := r.cfg != nil && slices.ContainsFunc(r.cfg.Domains, func(d string) bool { return !domainMatches(d, visibleDomains) })
-		err = r.querySnapshotForRecall(ctx, db, st, nowMs, restricted)
+		err = r.querySnapshotForRecall(ctx, db, st, nowMs, restricted, queriedOpIDs)
 	}
 	if err != nil {
 		return RecallResult{}, err
@@ -150,6 +168,102 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 		}
 	}
 
+	var matchedTrunk []TrunkNode
+	for _, tn := range st.TrunkNodes {
+		if tn.Redacted || tn.SupersededBy != "" {
+			continue
+		}
+		if !domainMatches(tn.Domain, visibleDomains) {
+			continue
+		}
+		if len(termGroups) == 0 || matchTermGroups(trunkHaystack(tn), termGroups) {
+			matchedTrunk = append(matchedTrunk, tn)
+		}
+	}
+
+	// Graceful relaxation for 3+ term queries when strict AND yields zero notes and zero trunk hits.
+	var relaxedMinGroups int
+	if len(termGroups) >= 3 && len(matchedNotes) == 0 && len(matchedTrunk) == 0 {
+		minGroups := max(2, len(termGroups)-1)
+
+		type scoredNote struct {
+			note EventNote
+			hits int
+		}
+		var noteCands []scoredNote
+		for _, n := range st.EventNotes {
+			if n.Redacted {
+				continue
+			}
+			if !req.IncludeRetracted && n.Retracted {
+				continue
+			}
+			if !req.IncludeSuperseded && superseded[n.ID] {
+				continue
+			}
+			if !domainMatches(n.Domain, visibleDomains) {
+				continue
+			}
+			if req.Scope != "" && n.Scope != req.Scope {
+				continue
+			}
+			if hits := countMatchedTermGroups(noteHaystack(n), termGroups); hits >= minGroups {
+				noteCands = append(noteCands, scoredNote{note: n, hits: hits})
+			}
+		}
+		sort.SliceStable(noteCands, func(i, j int) bool {
+			if noteCands[i].hits != noteCands[j].hits {
+				return noteCands[i].hits > noteCands[j].hits
+			}
+			if noteCands[i].note.OccurredAt != noteCands[j].note.OccurredAt {
+				return noteCands[i].note.OccurredAt > noteCands[j].note.OccurredAt
+			}
+			return noteCands[i].note.ID < noteCands[j].note.ID
+		})
+		if len(noteCands) > 12 {
+			noteCands = noteCands[:12]
+		}
+		for _, sc := range noteCands {
+			matchedNotes = append(matchedNotes, sc.note)
+		}
+
+		type scoredTrunk struct {
+			node TrunkNode
+			hits int
+		}
+		var trunkCands []scoredTrunk
+		for _, tn := range st.TrunkNodes {
+			if tn.Redacted || tn.SupersededBy != "" {
+				continue
+			}
+			if !domainMatches(tn.Domain, visibleDomains) {
+				continue
+			}
+			if hits := countMatchedTermGroups(trunkHaystack(tn), termGroups); hits >= minGroups {
+				trunkCands = append(trunkCands, scoredTrunk{node: tn, hits: hits})
+			}
+		}
+		sort.SliceStable(trunkCands, func(i, j int) bool {
+			if trunkCands[i].hits != trunkCands[j].hits {
+				return trunkCands[i].hits > trunkCands[j].hits
+			}
+			if trunkCands[i].node.OccurredAt != trunkCands[j].node.OccurredAt {
+				return trunkCands[i].node.OccurredAt > trunkCands[j].node.OccurredAt
+			}
+			return trunkCands[i].node.ID < trunkCands[j].node.ID
+		})
+		if len(trunkCands) > 8 {
+			trunkCands = trunkCands[:8]
+		}
+		for _, sc := range trunkCands {
+			matchedTrunk = append(matchedTrunk, sc.node)
+		}
+
+		if len(matchedNotes) > 0 || len(matchedTrunk) > 0 {
+			relaxedMinGroups = minGroups
+		}
+	}
+
 	var matchedRules []SlotRule
 	for _, sr := range st.SlotRules {
 		if !sr.Active {
@@ -193,15 +307,43 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 		}
 	}
 
+	// Exact op_id receipt lookup (only for explicitly named op_id tokens; never enumerate processed_ops).
+	var receipts []OpReceipt
+	for _, opID := range queriedOpIDs {
+		if e, ok := st.ProcessedOps[opID]; ok {
+			receipts = append(receipts, OpReceipt{
+				OpID:        e.OpID,
+				Kind:        e.Kind,
+				Status:      e.Status,
+				Reason:      e.Reason,
+				ProcessedAt: e.ProcessedAt,
+			})
+			continue
+		}
+		for _, op := range ops {
+			if op.OpID == opID {
+				receipts = append(receipts, OpReceipt{
+					OpID:   op.OpID,
+					Kind:   op.Kind,
+					Status: "queued",
+				})
+				break
+			}
+		}
+	}
+
 	return RecallResult{
-		Query:          req.Query,
-		VisibleDomains: visibleDomains,
-		ExpandedTerms:  termGroups,
-		Rules:          nonNilSlice(matchedRules),
-		OpenWorks:      nonNilSlice(matchedWorks),
-		Marks:          nonNilSlice(matchedMarks),
-		Notes:          nonNilSlice(matchedNotes),
-		SnapshotRev:    st.Rev,
+		Query:            req.Query,
+		VisibleDomains:   visibleDomains,
+		ExpandedTerms:    termGroups,
+		Rules:            nonNilSlice(matchedRules),
+		OpenWorks:        nonNilSlice(matchedWorks),
+		Trunk:            matchedTrunk,
+		Marks:            nonNilSlice(matchedMarks),
+		Notes:            nonNilSlice(matchedNotes),
+		Receipts:         receipts,
+		RelaxedMinGroups: relaxedMinGroups,
+		SnapshotRev:      st.Rev,
 	}, nil
 }
 
@@ -228,7 +370,7 @@ func (r *Reader) resolveRecallDomains(req RecallRequest) []string {
 }
 
 // querySnapshotForRecall queries only the subset of the 10 snapshot contract tables needed for recall.
-func (r *Reader) querySnapshotForRecall(ctx context.Context, db *sql.DB, st *State, nowMs int64, restricted bool) error {
+func (r *Reader) querySnapshotForRecall(ctx context.Context, db *sql.DB, st *State, nowMs int64, restricted bool, queriedOpIDs []string) error {
 	// meta rev
 	var revStr string
 	if err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT v FROM meta WHERE k = 'rev'), '0')`).Scan(&revStr); err == nil {
@@ -274,6 +416,39 @@ FROM open_works ORDER BY updated_at DESC, work_key ASC`); err == nil {
 			st.OpenWorks = append(st.OpenWorks, ow)
 		}
 		rows.Close()
+	} else {
+		return err
+	}
+	// trunk_nodes (active and folded early trunk nodes remain searchable; exclude redacted and superseded)
+	if rows, err := db.QueryContext(ctx, `
+SELECT id, level, kind, domain, day_local, occurred_at, covers_from, covers_to,
+       summary_text, anchors_json, covered_ids_json, pinned,
+       COALESCE(folded_into, ''), COALESCE(superseded_by, ''), redacted, author_model, created_at
+FROM trunk_nodes
+WHERE redacted = 0 AND COALESCE(superseded_by, '') = ''
+ORDER BY occurred_at DESC, id ASC`); err == nil {
+		for rows.Next() {
+			var tn TrunkNode
+			var anchorsStr, coveredStr string
+			var pinnedInt, redactedInt int
+			if err := rows.Scan(
+				&tn.ID, &tn.Level, &tn.Kind, &tn.Domain, &tn.DayLocal, &tn.OccurredAt,
+				&tn.CoversFrom, &tn.CoversTo, &tn.SummaryText, &anchorsStr, &coveredStr,
+				&pinnedInt, &tn.FoldedInto, &tn.SupersededBy, &redactedInt, &tn.AuthorModel, &tn.CreatedAt,
+			); err != nil {
+				rows.Close()
+				return err
+			}
+			tn.Pinned = pinnedInt == 1
+			tn.Redacted = redactedInt == 1
+			tn.Anchors = parseStringArrayJSON(anchorsStr)
+			tn.CoveredIDs = parseStringArrayJSON(coveredStr)
+			st.TrunkNodes = append(st.TrunkNodes, tn)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
 	} else {
 		return err
 	}
@@ -330,8 +505,21 @@ FROM marks ORDER BY last_hit_at DESC, trigger_key ASC`); err == nil {
 	} else {
 		return err
 	}
-	// A snapshot-only reader has no receipts to reconcile.
+	// A snapshot-only reader has no outbox to reconcile; only look up explicitly queried op_ids when unrestricted.
 	if r.outboxPath == "" {
+		if restricted || len(queriedOpIDs) == 0 {
+			return nil
+		}
+		for _, opID := range queriedOpIDs {
+			var e outbox.ProcessedEntry
+			err := db.QueryRowContext(ctx, `SELECT op_id, kind, status, reason, processed_at FROM processed_ops WHERE op_id = ?`, opID).
+				Scan(&e.OpID, &e.Kind, &e.Status, &e.Reason, &e.ProcessedAt)
+			if err == nil {
+				st.ProcessedOps[e.OpID] = e
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
 		return nil
 	}
 	// processed_ops
@@ -373,7 +561,7 @@ func queryMatchingNoteIDsSQL(ctx context.Context, db *sql.DB, termGroups [][]str
 		where = append(where, "domain IN ("+strings.Join(ph, ",")+")")
 	}
 
-	hayExpr := "lower(title || ' ' || decision || ' ' || tech_why || ' ' || human_quote || ' ' || premise || ' ' || pain_summary || ' ' || scope || ' ' || id)"
+	hayExpr := "lower(title || ' ' || decision || ' ' || tech_why || ' ' || human_quote || ' ' || premise || ' ' || pain_summary || ' ' || scope || ' ' || id || ' ' || day_local)"
 	for _, group := range termGroups {
 		var orParts []string
 		for _, term := range group {
@@ -401,6 +589,16 @@ func queryMatchingNoteIDsSQL(ctx context.Context, db *sql.DB, termGroups [][]str
 	return matched, rows.Err()
 }
 
+func extractQueriedOpIDs(query string) []string {
+	var out []string
+	for _, tok := range strings.Fields(strings.TrimSpace(query)) {
+		if reOpIDToken.MatchString(tok) && !slices.Contains(out, tok) {
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
 func buildLexiconMap(rules []SlotRule, visibleDomains []string) map[string][]string {
 	lex := make(map[string][]string)
 	for _, r := range rules {
@@ -411,14 +609,32 @@ func buildLexiconMap(rules []SlotRule, visibleDomains []string) map[string][]str
 		if !ok {
 			continue
 		}
-		key := strings.ToLower(strings.TrimSpace(lhs))
-		if key == "" {
+		var terms []string
+		addTerm := func(raw string) {
+			t := strings.TrimSpace(raw)
+			if t == "" {
+				return
+			}
+			if !slices.ContainsFunc(terms, func(existing string) bool { return strings.EqualFold(existing, t) }) {
+				terms = append(terms, t)
+			}
+		}
+		addTerm(lhs)
+		for _, part := range strings.Split(rhs, "|") {
+			addTerm(part)
+		}
+		if len(terms) < 2 {
 			continue
 		}
-		for _, part := range strings.Split(rhs, "|") {
-			exp := strings.TrimSpace(part)
-			if exp != "" && !slices.Contains(lex[key], exp) {
-				lex[key] = append(lex[key], exp)
+		for _, t := range terms {
+			key := strings.ToLower(t)
+			for _, other := range terms {
+				if strings.EqualFold(other, t) {
+					continue
+				}
+				if !slices.ContainsFunc(lex[key], func(existing string) bool { return strings.EqualFold(existing, other) }) {
+					lex[key] = append(lex[key], other)
+				}
 			}
 		}
 	}
@@ -430,24 +646,31 @@ func buildExpandedTermGroups(query string, lex map[string][]string) [][]string {
 	if len(tokens) == 0 {
 		return nil
 	}
+	lexKeys := make([]string, 0, len(lex))
+	for k := range lex {
+		lexKeys = append(lexKeys, k)
+	}
+	sort.Strings(lexKeys)
+
 	groups := make([][]string, 0, len(tokens))
 	for _, tok := range tokens {
 		group := []string{tok}
+		appendUnique := func(e string) {
+			if !slices.ContainsFunc(group, func(existing string) bool { return strings.EqualFold(existing, e) }) {
+				group = append(group, e)
+			}
+		}
 		lowerTok := strings.ToLower(tok)
 		if exps, ok := lex[lowerTok]; ok {
 			for _, e := range exps {
-				if !slices.Contains(group, e) {
-					group = append(group, e)
-				}
+				appendUnique(e)
 			}
 		}
-		// Also expand if a lexicon short key appears inside a compound query token (e.g. CJK without spaces).
-		for k, exps := range lex {
+		// Also expand if a lexicon key appears inside a compound query token (e.g. CJK without spaces).
+		for _, k := range lexKeys {
 			if k != lowerTok && len([]rune(k)) >= 2 && strings.Contains(lowerTok, k) {
-				for _, e := range exps {
-					if !slices.Contains(group, e) {
-						group = append(group, e)
-					}
+				for _, e := range lex[k] {
+					appendUnique(e)
 				}
 			}
 		}
@@ -456,25 +679,30 @@ func buildExpandedTermGroups(query string, lex map[string][]string) [][]string {
 	return groups
 }
 
-func matchTermGroups(haystack string, groups [][]string) bool {
+func countMatchedTermGroups(haystack string, groups [][]string) int {
 	lowerHay := strings.ToLower(haystack)
+	hits := 0
 	for _, group := range groups {
-		hit := false
 		for _, term := range group {
 			if strings.Contains(lowerHay, strings.ToLower(term)) {
-				hit = true
+				hits++
 				break
 			}
 		}
-		if !hit {
-			return false
-		}
 	}
-	return true
+	return hits
+}
+
+func matchTermGroups(haystack string, groups [][]string) bool {
+	return countMatchedTermGroups(haystack, groups) == len(groups)
 }
 
 func noteHaystack(n EventNote) string {
-	return strings.Join([]string{n.ID, n.Scope, n.Title, n.Decision, n.TechWhy, n.HumanQuote, n.Premise, n.PainSummary}, " ")
+	return strings.Join([]string{n.ID, n.DayLocal, n.Scope, n.Title, n.Decision, n.TechWhy, n.HumanQuote, n.Premise, n.PainSummary}, " ")
+}
+
+func trunkHaystack(t TrunkNode) string {
+	return strings.Join([]string{t.ID, t.DayLocal, t.CoversFrom, t.CoversTo, t.SummaryText}, " ")
 }
 
 func ruleHaystack(r SlotRule) string {

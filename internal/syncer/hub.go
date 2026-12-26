@@ -68,7 +68,8 @@ func HandleSyncRequest(ctx context.Context, paths config.Paths, req SyncRequest,
 	var meta store.SnapshotMeta
 	var zstBytes []byte
 	var err error
-	for attempt := 0; attempt < 2; attempt++ {
+	matched := false
+	for attempt := 0; attempt < 3; attempt++ {
 		var ok bool
 		meta, ok, err = readLatestSnapshotMeta(paths.LatestSnapshotMeta())
 		if err != nil {
@@ -96,9 +97,13 @@ func HandleSyncRequest(ctx context.Context, paths config.Paths, req SyncRequest,
 		}
 		// Re-check meta to ensure latest.db.zst and latest.meta.json come from the same export.
 		metaAfter, okAfter, errAfter := readLatestSnapshotMeta(paths.LatestSnapshotMeta())
-		if errAfter == nil && okAfter && metaAfter.SHA256 == meta.SHA256 && metaAfter.Rev == meta.Rev {
+		if errAfter == nil && okAfter && metaAfter.SHA256 == meta.SHA256 && metaAfter.Rev == meta.Rev && metaAfter.Epoch == meta.Epoch {
+			matched = true
 			break
 		}
+	}
+	if !matched {
+		return SyncResponse{}, fmt.Errorf("snapshot metadata changed concurrently during sync read")
 	}
 
 	return SyncResponse{

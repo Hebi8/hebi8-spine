@@ -927,7 +927,7 @@ func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
 
 		case outbox.KindHandoff:
 			var p outbox.HandoffPayload
-			if err := json.Unmarshal(op.Payload, &p); err != nil || p.WorkKey == "" {
+			if err := json.Unmarshal(op.Payload, &p); err != nil || p.WorkKey == "" || !mayProject(p.Domain) {
 				continue
 			}
 			upd := p.UpdatedAt

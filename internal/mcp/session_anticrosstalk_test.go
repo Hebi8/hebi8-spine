@@ -742,15 +742,42 @@ func TestRecordToolSchemaIncludesRuneCapsWithin450TokenBudget(t *testing.T) {
 	if toks := guard.EstimateTokens(string(raw)); toks >= 450 {
 		t.Fatalf("expected MCP tool definitions < 450 tokens, got %d", toks)
 	}
-	var recordDesc string
+	var recordTool mcp.ToolDefinition
 	for _, td := range tools {
 		if td.Name == "h8s_record" {
-			recordDesc = td.Description
+			recordTool = td
 		}
 	}
-	for _, want := range []string{"statement<=140", "premise<=90", "title<=60", "decision<=180", "human_quote<=90", "summary<=160", "next_step<=140", "reason<=120"} {
-		if !strings.Contains(recordDesc, want) {
-			t.Fatalf("missing rune cap %q in h8s_record description %q", want, recordDesc)
+	for _, want := range []string{"premise<=90", "pending_verify", "op_id", "h8s_recall"} {
+		if !strings.Contains(recordTool.Description, want) {
+			t.Fatalf("missing %q in h8s_record description %q", want, recordTool.Description)
+		}
+	}
+	var schema struct {
+		Properties map[string]struct {
+			Type      string `json:"type"`
+			MaxLength int    `json:"maxLength"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(recordTool.InputSchema, &schema); err != nil {
+		t.Fatalf("unmarshal h8s_record inputSchema: %v", err)
+	}
+	wantCaps := map[string]int{
+		"statement":    140,
+		"premise":      100,
+		"title":        60,
+		"decision":     180,
+		"tech_why":     180,
+		"human_quote":  90,
+		"pain_summary": 120,
+		"summary":      160,
+		"next_step":    140,
+		"reason":       120,
+	}
+	for field, capVal := range wantCaps {
+		prop, ok := schema.Properties[field]
+		if !ok || prop.Type != "string" || prop.MaxLength != capVal {
+			t.Fatalf("h8s_record schema property %q = %+v, want string with maxLength=%d", field, prop, capVal)
 		}
 	}
 }

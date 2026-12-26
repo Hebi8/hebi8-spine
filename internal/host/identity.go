@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
@@ -72,4 +73,25 @@ func Launcher() string {
 		return ""
 	}
 	return fmt.Sprintf("process:%d:%s", pid, start)
+}
+
+// LauncherAlive reports whether a process-based launcher instance ID still refers
+// to the same live OS process (matching both PID and kernel start time to prevent
+// PID reuse). Non-"process:" IDs return true so synthetic/nonce instance isolation
+// semantics remain unchanged.
+func LauncherAlive(instanceID string) bool {
+	rest, ok := strings.CutPrefix(instanceID, "process:")
+	if !ok {
+		return true
+	}
+	pidStr, start, ok := strings.Cut(rest, ":")
+	if !ok || start == "" {
+		return false
+	}
+	pid, err := strconv.Atoi(pidStr)
+	if err != nil || pid <= 1 {
+		return false
+	}
+	_, _, curStart := process(pid)
+	return curStart != "" && curStart == start
 }

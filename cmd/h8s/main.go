@@ -369,11 +369,12 @@ func runOpen(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	if err != nil {
 		return err
 	}
+	lens := *cfg
 	if explicitDomain != "" {
-		cfg.ScopeVisibility = map[string][]string{scopeInfo.Scope: {domain}}
+		lens.ScopeVisibility = map[string][]string{scopeInfo.Scope: {domain}}
 	}
 
-	reader := spine.NewReader(paths, cfg)
+	reader := spine.NewReader(paths, &lens)
 	defer reader.Close()
 
 	now := time.Now()
@@ -382,7 +383,7 @@ func runOpen(ctx context.Context, paths config.Paths, args []string, stdout io.W
 		return err
 	}
 
-	node := config.ResolveNodeIdentity(cfg)
+	node := config.ResolveNodeIdentity(&lens)
 	opts := opening.Options{
 		Tier:         *tier,
 		Mode:         mode,
@@ -391,11 +392,11 @@ func runOpen(ctx context.Context, paths config.Paths, args []string, stdout io.W
 		StackTokens:  scopeInfo.StackTokens,
 		MatchedFiles: scopeInfo.MatchedFiles,
 		NodeName:     node.NodeName,
-		OnlineStatus: syncer.OnlineStatus(paths, cfg, now.UnixMilli()),
+		OnlineStatus: syncer.OnlineStatus(paths, &lens, now.UnixMilli()),
 		Now:          now,
 	}
 	opts.LoadStaticSync(paths.SnapshotDB(), st)
-	rendered := opening.Render(cfg, st, opts)
+	rendered := opening.Render(&lens, st, opts)
 
 	switch *formatFlag {
 	case "xml":
@@ -519,6 +520,12 @@ func runRecall(ctx context.Context, paths config.Paths, args []string, stdout io
 			fmt.Fprintf(stdout, "- [%s · %s · %s] %s | next: %s [%s]\n", w.WorkKey, w.Scope, w.Domain, w.Summary, w.NextStep, w.Anchor)
 		}
 	}
+	if len(res.Trunk) > 0 {
+		fmt.Fprintln(stdout, "\n[trunk_nodes]")
+		for _, t := range res.Trunk {
+			fmt.Fprintf(stdout, "- [%s · %s · %s] %s [%s]\n", t.ID, t.DayLocal, t.Domain, t.SummaryText, strings.Join(t.Anchors, ", "))
+		}
+	}
 	if len(res.Marks) > 0 {
 		fmt.Fprintln(stdout, "\n[marks]")
 		for _, m := range res.Marks {
@@ -531,7 +538,17 @@ func runRecall(ctx context.Context, paths config.Paths, args []string, stdout io
 			fmt.Fprintf(stdout, "- [%s · %s · %s · %s] %s: %s [%s]\n", n.ID, n.DayLocal, n.StatusTag, n.Domain, n.Title, n.Decision, strings.Join(n.Anchors, ", "))
 		}
 	}
-	if len(res.Rules)+len(res.OpenWorks)+len(res.Marks)+len(res.Notes) == 0 {
+	if len(res.Receipts) > 0 {
+		fmt.Fprintln(stdout, "\n[receipts]")
+		for _, rc := range res.Receipts {
+			reason := ""
+			if rc.Reason != "" {
+				reason = " (" + rc.Reason + ")"
+			}
+			fmt.Fprintf(stdout, "- [%s · %s] status=%s%s\n", rc.OpID, rc.Kind, rc.Status, reason)
+		}
+	}
+	if len(res.Rules)+len(res.OpenWorks)+len(res.Trunk)+len(res.Marks)+len(res.Notes)+len(res.Receipts) == 0 {
 		fmt.Fprintln(stdout, "(no matches)")
 	}
 	return nil

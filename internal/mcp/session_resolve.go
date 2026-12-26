@@ -169,6 +169,28 @@ func (s *Server) selectBinding(entries map[string]outbox.RecentSession, sig host
 	if b := entries[envKey]; b.PersonaMode == "off" {
 		return b, nil
 	}
+	// Dead-process CLI resume recovery: when the current launcher process has no
+	// conflicting binding of its own, allow re-adopting a confirmed native session
+	// whose previous process-based launcher has exited and was never observed as an
+	// ambient leaked variable on another session.
+	if sig.InstanceID != "" && instanceCount == 0 && sig.NativeKey != "" && !sig.Ambiguous &&
+		(envKey == "" || envKey == sig.NativeKey) &&
+		native.SessionKey == sig.NativeKey && native.NativeConfirmed &&
+		native.PersonaMode != "off" && native.ReplacedBy == "" &&
+		(sig.SessionID == "" || native.HostSessionID == "" || sig.SessionID == native.HostSessionID) &&
+		(mode == "" || (mode == "worker") == (native.PersonaMode == "worker")) &&
+		strings.HasPrefix(native.InstanceID, "process:") && !host.LauncherAlive(native.InstanceID) {
+		ambientLeaked := false
+		for _, b := range entries {
+			if b.AmbientNativeKey == sig.NativeKey {
+				ambientLeaked = true
+				break
+			}
+		}
+		if !ambientLeaked {
+			return native, nil
+		}
+	}
 	return outbox.RecentSession{}, nil
 }
 
@@ -297,6 +319,17 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 	s.ceiling = c.VisibleDomains
 	if len(c.VisibleDomains) == 0 {
 		return c, fmt.Errorf("no visible domains for this caller")
+	}
+	if b.SessionKey != "" && s.paths.CacheDir != "" {
+		migrated := s.opts.SessionKey == "" && sig.InstanceID != "" && b.InstanceID != sig.InstanceID
+		if migrated || nowMs-b.UpdatedAt >= 60_000 {
+			refreshed := b
+			refreshed.UpdatedAt = max(nowMs, b.UpdatedAt)
+			if migrated {
+				refreshed.InstanceID = sig.InstanceID
+			}
+			_ = outbox.UpsertRecentSession(s.paths.RecentSessionsLock(), s.paths.RecentSessionsFile(), refreshed)
+		}
 	}
 	return c, nil
 }

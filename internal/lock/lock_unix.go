@@ -5,7 +5,6 @@ package lock
 import (
 	"errors"
 	"os"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -29,16 +28,4 @@ func wouldBlock(err error) bool {
 
 func unlockFile(f *os.File) error {
 	return unix.Flock(int(f.Fd()), unix.LOCK_UN)
-}
-
-// FileIdentity extracts the POSIX (dev, ino) tuple from os.FileInfo.
-func FileIdentity(info os.FileInfo) (dev uint64, ino uint64, ok bool) {
-	if info == nil {
-		return 0, 0, false
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || st == nil {
-		return 0, 0, false
-	}
-	return uint64(st.Dev), uint64(st.Ino), true
 }

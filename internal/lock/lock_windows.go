@@ -22,6 +22,3 @@ func wouldBlock(err error) bool {
 func unlockFile(f *os.File) error {
 	return windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &windows.Overlapped{})
 }
-
-// Stat lacks a stable file index on Windows. Reopen the snapshot on each read.
-func FileIdentity(os.FileInfo) (uint64, uint64, bool) { return 0, 0, false }

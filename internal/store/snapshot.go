@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -305,18 +304,4 @@ func atomicWriteFile(dir, pattern, dst string, data []byte) error {
 	}
 	cleanup = false
 	return nil
-}
-
-// CopyFileAtomic copies src into dst atomically using os.CreateTemp + fsync + os.Rename.
-func CopyFileAtomic(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	data, err := io.ReadAll(in)
-	if err != nil {
-		return err
-	}
-	return atomicWriteFile(filepath.Dir(dst), "copy-*.tmp", dst, data)
 }

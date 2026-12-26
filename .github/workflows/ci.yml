@@ -23,6 +23,9 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
       - name: Run quality gates
         run: |
           bash scripts/check-privacy.sh
@@ -30,3 +33,6 @@ jobs:
           go vet ./...
           CGO_ENABLED=0 go build ./...
           go test -race ./...
+          node --test extension/test/core.test.cjs
+          python3 extension/package.py "${RUNNER_TEMP:-/tmp}/spine-chromium.zip"
+          python3 extension/package.py --firefox "${RUNNER_TEMP:-/tmp}/spine-firefox.zip"

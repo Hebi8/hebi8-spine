@@ -71,9 +71,6 @@ func (r *H8CReader) WithWebRoutes(cfg *config.Config) *H8CReader {
 	return &cp
 }
 
-// SockPath returns the resolved Unix Domain Socket path.
-func (r *H8CReader) SockPath() string { return r.sockPath }
-
 // SourceID returns "h8c".
 func (r *H8CReader) SourceID() string { return "h8c" }
 
@@ -399,10 +396,6 @@ func (r *H8CReader) get(ctx context.Context, pathAndQuery string) ([]byte, int, 
 		return nil, resp.StatusCode, ErrSessionIncomplete
 	}
 	return body, resp.StatusCode, nil
-}
-
-func entryToCandidate(e h8cEntry) SessionCandidate {
-	return entryToCandidateWithConfig(e, nil)
 }
 
 func entryToCandidateWithConfig(e h8cEntry, cfg *config.Config) SessionCandidate {

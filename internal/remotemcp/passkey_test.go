@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPasskeyRegistrationAndApproval(t *testing.T) {
@@ -120,5 +121,31 @@ func TestPasskeyRegistrationAndApproval(t *testing.T) {
 	f.ServeHTTP(rec, req)
 	if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "code=") {
 		t.Fatalf("Passkey approve = %d loc=%q body=%s", rec.Code, rec.Header().Get("Location"), rec.Body.String())
+	}
+}
+
+func TestPasskeyRegChallengesBoundedAt256(t *testing.T) {
+	f := setup(t)
+	now := time.Now()
+	f.auth.mu.Lock()
+	f.auth.regChallenges = make(map[string]time.Time, 256)
+	f.auth.regChallenges["earliest-expiring"] = now.Add(time.Minute)
+	for i := 1; i < 256; i++ {
+		f.auth.regChallenges[string(rune('a'+i%26))+time.Duration(i).String()] = now.Add(5*time.Minute + time.Duration(i)*time.Second)
+	}
+	f.auth.mu.Unlock()
+
+	rec := httptest.NewRecorder()
+	f.ServeHTTP(rec, httptest.NewRequest("GET", "/oauth/passkey", nil))
+	if rec.Code != 200 {
+		t.Fatalf("GET /oauth/passkey = %d", rec.Code)
+	}
+	f.auth.mu.Lock()
+	defer f.auth.mu.Unlock()
+	if len(f.auth.regChallenges) != 256 {
+		t.Fatalf("regChallenges len = %d, want 256", len(f.auth.regChallenges))
+	}
+	if _, exists := f.auth.regChallenges["earliest-expiring"]; exists {
+		t.Fatalf("expected earliest-expiring challenge to be evicted")
 	}
 }

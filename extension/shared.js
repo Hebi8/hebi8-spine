@@ -22,6 +22,7 @@ globalThis.Spine = (() => {
   async function message(type, data = {}) {
     const api = globalThis.browser || chrome;
     const result = await api.runtime.sendMessage({type, ...data});
+    if (!result) throw new Error("extension background did not respond");
     if (result.error) throw new Error(result.error);
     return result.value;
   }

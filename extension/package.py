@@ -40,5 +40,7 @@ assets["manifest.json"] = json.dumps(manifest, ensure_ascii=False, indent=2).enc
 args.output.parent.mkdir(parents=True, exist_ok=True)
 with ZipFile(args.output, "w") as archive:
     for name, data in assets.items():
-        archive.writestr(ZipInfo(name), data, compress_type=ZIP_DEFLATED)
+        info = ZipInfo(name)
+        info.external_attr = 0o644 << 16
+        archive.writestr(info, data, compress_type=ZIP_DEFLATED)
 print(args.output)

@@ -260,20 +260,6 @@ func ReadAll(outboxPath string) ([]Op, error) {
 	return ops, nil
 }
 
-// ContainsOpID performs a lock-free check for opID in outbox.jsonl.
-func ContainsOpID(outboxPath, opID string) (bool, error) {
-	ops, err := ReadAll(outboxPath)
-	if err != nil {
-		return false, err
-	}
-	for _, op := range ops {
-		if op.OpID == opID {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 // Append acquires exclusive flock on lockPath BEFORE opening outboxPath (O_APPEND|O_CREATE|O_WRONLY, 0600),
 // preventing writes to orphaned inodes replaced by Prune.
 // Fsync is invoked ONLY when doFsync is true (explicit record / core_edit); session_bind passes false.

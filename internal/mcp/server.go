@@ -57,7 +57,7 @@ func ToolDefinitions() []ToolDefinition {
 	return []ToolDefinition{
 		{
 			Name:        "h8s_recall",
-			Description: "Read-only local snapshot+outbox lookup (rules, open_works, marks, notes), domain-isolated + lexicon.",
+			Description: "Read-only lookup (rules/works/trunk/marks/notes/op_id); domain+lexicon.",
 			Annotations: &ToolAnnotations{
 				ReadOnlyHint:    true,
 				DestructiveHint: false,
@@ -67,13 +67,13 @@ func ToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "h8s_record",
-			Description: "Record rule, note, handoff, retract (id/slot:<k>), or proposal (approve|reject+expected_created_at). Caps: statement<=140,premise<=90(note<=100),title<=60,decision<=180,tech_why<=180,human_quote<=90,summary<=160,next_step<=140,reason<=120.",
+			Description: "Record rule/note/handoff/retract(id|slot:<k>)/proposal. Rule premise<=90; check pending_verify op_id via h8s_recall.",
 			Annotations: &ToolAnnotations{
 				ReadOnlyHint:    false,
 				DestructiveHint: false,
 				OpenWorldHint:   false,
 			},
-			InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["rule","note","handoff","retract","proposal"]},"session_key":{"type":"string"},"scope":{"type":"string"},"domain":{"type":"string"},"slot_key":{"type":"string"},"category":{"type":"string","enum":["redline","intentional","lexicon","preference"]},"scope_filter":{"type":"string"},"statement":{"type":"string"},"premise":{"type":"string"},"kind":{"type":"string"},"status_tag":{"type":"string"},"title":{"type":"string"},"decision":{"type":"string"},"tech_why":{"type":"string"},"human_quote":{"type":"string"},"supersedes_id":{"type":"string"},"work_key":{"type":"string"},"summary":{"type":"string"},"next_step":{"type":"string"},"status":{"type":"string","enum":["open","done"]},"target_id":{"type":"string"},"verdict":{"type":"string","enum":["approve","reject"]},"expected_created_at":{"type":"integer"},"reason":{"type":"string"}}}`),
+			InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["rule","note","handoff","retract","proposal"]},"session_key":{"type":"string"},"scope":{"type":"string"},"domain":{"type":"string"},"slot_key":{"type":"string"},"category":{"type":"string","enum":["redline","intentional","lexicon","preference"]},"scope_filter":{"type":"string"},"statement":{"type":"string","maxLength":140},"premise":{"type":"string","maxLength":100},"kind":{"type":"string"},"status_tag":{"type":"string"},"title":{"type":"string","maxLength":60},"decision":{"type":"string","maxLength":180},"tech_why":{"type":"string","maxLength":180},"human_quote":{"type":"string","maxLength":90},"pain_summary":{"type":"string","maxLength":120},"supersedes_id":{"type":"string"},"work_key":{"type":"string"},"summary":{"type":"string","maxLength":160},"next_step":{"type":"string","maxLength":140},"status":{"type":"string","enum":["open","done"]},"target_id":{"type":"string"},"verdict":{"type":"string","enum":["approve","reject"]},"expected_created_at":{"type":"integer"},"reason":{"type":"string","maxLength":120}}}`),
 		},
 	}
 }
@@ -360,6 +360,9 @@ func (s *Server) callTool(ctx context.Context, name string, args, reqID json.Raw
 			if err := json.Unmarshal(args, &callArgs); err != nil {
 				return map[string]string{"error": "invalid h8s_record arguments: " + err.Error()}, true
 			}
+		}
+		if strings.TrimSpace(callArgs.Anchor) != "" {
+			return map[string]string{"error": "anchor override is only supported by CLI h8s record"}, true
 		}
 		nowMs := s.nowFn().UnixMilli()
 		req := callArgs.Request
