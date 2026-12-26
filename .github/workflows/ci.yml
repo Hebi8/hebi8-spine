@@ -29,6 +29,7 @@ jobs:
       - name: Run quality gates
         run: |
           bash scripts/check-privacy.sh
+          bash scripts/check-test-health.sh
           test -z "$(gofmt -l .)"
           go vet ./...
           CGO_ENABLED=0 go build ./...

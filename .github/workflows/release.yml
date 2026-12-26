@@ -33,6 +33,7 @@ jobs:
             exit 1
           fi
           bash scripts/check-privacy.sh
+          bash scripts/check-test-health.sh
           test -z "$(gofmt -l .)"
 
       - name: Check verified CI run for this SHA
