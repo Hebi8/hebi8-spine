@@ -605,7 +605,7 @@ func processCandidateSession(
 						return changed, herr
 					}
 				} else {
-					rewritePlan = newPartialRewriteCleanup(reader.SourceID(), fork)
+					rewritePlan = newPartialRewriteCleanup(cfg, reader.SourceID(), cand.App, personaMode, fork)
 					if len(fork.TailMsgs) == 0 {
 						if dryRun {
 							return false, nil
@@ -1891,7 +1891,9 @@ type rewriteCleanup struct {
 	intactMsgIDs    map[int64]bool
 	tailAnchors     map[string]bool
 	tailMsgIDs      map[int64]bool
+	intactEpisodes  []storedEpisodeSegment
 	droppedEpisodes []storedEpisodeSegment
+	intactCleaned   []envelope.CleanedMessage
 }
 
 func loadSessionEpisodes(ctx context.Context, db *sql.DB, sourceID, nodeID, sessionKey string) ([]storedEpisodeSegment, error) {
@@ -1971,7 +1973,7 @@ func locateEpisodePrefixFork(eps []storedEpisodeSegment, allMsgs []source.RawMes
 	return out
 }
 
-func newPartialRewriteCleanup(sourceID string, fork prefixForkResult) *rewriteCleanup {
+func newPartialRewriteCleanup(cfg *config.Config, sourceID, app, personaMode string, fork prefixForkResult) *rewriteCleanup {
 	intactAnchors := make(map[string]bool, len(fork.IntactMsgs))
 	intactMsgIDs := make(map[int64]bool, len(fork.IntactMsgs))
 	for _, m := range fork.IntactMsgs {
@@ -1992,6 +1994,14 @@ func newPartialRewriteCleanup(sourceID string, fork prefixForkResult) *rewriteCl
 			tailMsgIDs[m.ID] = true
 		}
 	}
+	var intactCleaned []envelope.CleanedMessage
+	if cfg != nil && len(fork.IntactMsgs) > 0 {
+		intactCleaned = envelope.ProcessSession(fork.IntactMsgs, cfg, envelope.SessionOptions{
+			SessionApp:     app,
+			PersonaMode:    personaMode,
+			IsContinuation: false,
+		}).Messages
+	}
 	return &rewriteCleanup{
 		full:            false,
 		sourceID:        sourceID,
@@ -2000,7 +2010,9 @@ func newPartialRewriteCleanup(sourceID string, fork prefixForkResult) *rewriteCl
 		intactMsgIDs:    intactMsgIDs,
 		tailAnchors:     tailAnchors,
 		tailMsgIDs:      tailMsgIDs,
+		intactEpisodes:  fork.IntactEps,
 		droppedEpisodes: fork.DroppedEps,
+		intactCleaned:   intactCleaned,
 	}
 }
 
@@ -2009,11 +2021,11 @@ func newPartialRewriteCleanup(sourceID string, fork prefixForkResult) *rewriteCl
 //   - For JSONL transcripts, physical #L line anchors never move across history
 //     backfills while logical message IDs are renumbered by seq; compare only
 //     exact physical anchors against the intact prefix set.
-//   - For H8C transcripts, positively match dropped tail episode ID ranges or
-//     current rewritten tail messages so intact-prefix notes (including dual-anchor
-//     confirmations citing PRIOR_CONTEXT anchors from earlier rowid generations)
-//     are never falsely retracted.
-func (c *rewriteCleanup) isStaleSessionAnchor(anchor string) bool {
+//   - For H8C transcripts, match current intact/tail sets and stored episode ID
+//     intervals first; for cross-generation historical anchors (such as Stage 0
+//     receipts bound during the quiet window before a rowid shift), verify
+//     occurred_at + human_quote against the Merkle-verified intact prefix.
+func (c *rewriteCleanup) isStaleSessionAnchor(anchor string, isAuthority bool, occurredAt int64, humanQuote string) bool {
 	if c.sourceID == "jsonl" || strings.HasPrefix(anchor, "jsonl://") {
 		return !c.intactAnchors[anchor]
 	}
@@ -2035,6 +2047,54 @@ func (c *rewriteCleanup) isStaleSessionAnchor(anchor string) bool {
 	}
 	for _, ep := range c.droppedEpisodes {
 		if id >= ep.FirstMsgID && id <= ep.LastMsgID {
+			return true
+		}
+	}
+	for _, ep := range c.intactEpisodes {
+		if id >= ep.FirstMsgID && id <= ep.LastMsgID && c.hasIntactTimestamp(isAuthority, occurredAt) {
+			return false
+		}
+	}
+	return !c.matchesIntactMessage(isAuthority, occurredAt, humanQuote)
+}
+
+func (c *rewriteCleanup) hasIntactTimestamp(isAuthority bool, occurredAt int64) bool {
+	if occurredAt <= 0 {
+		return true
+	}
+	for _, cm := range c.intactCleaned {
+		if isAuthority && cm.AuthorKind != envelope.AuthorHuman {
+			continue
+		}
+		if cm.Raw.Time == occurredAt {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *rewriteCleanup) matchesIntactMessage(isAuthority bool, occurredAt int64, humanQuote string) bool {
+	normQuote := guard.NormalizeQuote(humanQuote)
+	for _, cm := range c.intactCleaned {
+		if isAuthority && cm.AuthorKind != envelope.AuthorHuman {
+			continue
+		}
+		if occurredAt > 0 && cm.Raw.Time != occurredAt {
+			continue
+		}
+		if normQuote != "" {
+			if strings.Contains(guard.NormalizeQuote(cm.CleanText), normQuote) {
+				return true
+			}
+			continue
+		}
+		if isAuthority {
+			if occurredAt > 0 && utf8.RuneCountInString(strings.TrimSpace(cm.CleanText)) < 12 {
+				return true
+			}
+			continue
+		}
+		if occurredAt > 0 {
 			return true
 		}
 	}
@@ -2105,7 +2165,7 @@ func retractUnreferencedTailNotes(ctx context.Context, tx *sql.Tx, prefixes []st
 		return nil
 	}
 	rows, err := tx.QueryContext(ctx, `
-SELECT id, anchors_json, COALESCE(authority_anchor, '')
+SELECT id, occurred_at, COALESCE(human_quote, ''), anchors_json, COALESCE(authority_anchor, '')
 FROM event_notes
 WHERE retracted = 0 AND redacted = 0
   AND COALESCE(authority_anchor, '') NOT LIKE 'cli://%';`)
@@ -2115,8 +2175,9 @@ WHERE retracted = 0 AND redacted = 0
 	var matchedIDs []string
 	matchedSet := make(map[string]bool)
 	for rows.Next() {
-		var id, anchorsStr, auth string
-		if err := rows.Scan(&id, &anchorsStr, &auth); err != nil {
+		var id, humanQuote, anchorsStr, auth string
+		var occurredAt int64
+		if err := rows.Scan(&id, &occurredAt, &humanQuote, &anchorsStr, &auth); err != nil {
 			rows.Close()
 			return err
 		}
@@ -2137,13 +2198,12 @@ WHERE retracted = 0 AND redacted = 0
 		}
 		hasStaleSessionAnchor := false
 		auth = strings.TrimSpace(auth)
-		if anchorMatchesSessionPrefixes(auth, prefixes) && cleanup.isStaleSessionAnchor(auth) {
-			hasStaleSessionAnchor = true
-		}
-		if !hasStaleSessionAnchor {
+		if anchorMatchesSessionPrefixes(auth, prefixes) {
+			hasStaleSessionAnchor = cleanup.isStaleSessionAnchor(auth, true, occurredAt, humanQuote)
+		} else {
 			for _, a := range anchors {
 				a = strings.TrimSpace(a)
-				if anchorMatchesSessionPrefixes(a, prefixes) && cleanup.isStaleSessionAnchor(a) {
+				if anchorMatchesSessionPrefixes(a, prefixes) && cleanup.isStaleSessionAnchor(a, false, occurredAt, humanQuote) {
 					hasStaleSessionAnchor = true
 					break
 				}

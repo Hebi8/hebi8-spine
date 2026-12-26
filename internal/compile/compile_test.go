@@ -3085,3 +3085,152 @@ func TestStage1MerklePrefixForkPreservesShiftedDualAnchor(t *testing.T) {
 	})
 	_ = res4
 }
+
+func TestStage1MerklePrefixForkRetractsShiftedQuietWindowStage0Note(t *testing.T) {
+	ctx := context.Background()
+	paths, cfg := setupTestEnv(t)
+	cfg.Source.QuietWindowMin = 45
+	cfg.EnableSelfIteration = false
+
+	t0 := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC).UnixMilli()
+	const (
+		key         = "claude-code:quiet-shift-stage0"
+		prefixQuote = "前缀正式拍板保留单写者快照主线"
+		tailQuote   = "尾段临时开关稍后会在静默窗口后被撤掉"
+	)
+
+	fs := newFakeSource()
+	fs.messages["n41/"+key] = []source.RawMessage{
+		{ID: 1, Seq: 0, Role: "user", Time: t0, Text: prefixQuote + "，请立即写入账本。", Anchor: "h8c://desk/" + key + "#id1"},
+	}
+	fs.candidates = []source.SessionCandidate{{
+		Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n41", NodeName: "desk", SessionKey: key},
+		UpdatedAtMs: t0, MessageCount: 1,
+	}}
+
+	enqueueStage0Note := func(label, title, quote string, atMs int64) {
+		t.Helper()
+		pendingAnchor := fmt.Sprintf("h8c://desk/%s@t%d", key, atMs)
+		payload, err := outbox.MarshalPayload(outbox.NotePayload{
+			OccurredAt: atMs, Scope: "repo:acme/sync-bus", Domain: "work", Kind: "decision", StatusTag: "decided",
+			ActorKind: "main_agent", Title: title, Decision: quote, HumanQuote: quote,
+			Anchors: []string{pendingAnchor}, AuthorityAnchor: pendingAnchor,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		op := outbox.Op{
+			V: 1, OpID: fixtureID(label), Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			NodeID: "n41", SessionKey: key, CreatedAt: atMs, HumanQuote: quote, Payload: payload,
+		}
+		if _, err := outbox.WriteInboxOp(paths.InboxDir(), op, atMs); err != nil {
+			t.Fatal(err)
+		}
+		addRecordCall(t, paths, fs, label, key)
+	}
+
+	// Queue Stage 0 prefix note at seq 0..1 (id 1..2), then run after 45m quiet window so Stage 1 records ep0 (id 1..2).
+	enqueueStage0Note("op_quiet_prefix", "前缀静默窗拍板", prefixQuote, t0+1000)
+	fs.candidates[0].UpdatedAtMs = t0 + 1000
+
+	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
+		if req.TaskName == "fold_trunk" {
+			return llm.Response{
+				ModelID: "fake-llm",
+				RawJSON: []byte(`{"nodes":[{"summary_text":"按日折叠主干摘要","anchors":[],"covered_ids":[]}]}`),
+			}, nil
+		}
+		return llm.Response{ModelID: "fake-llm", RawJSON: []byte(`{"notes":[],"rule_updates":[],"marks":[]}`)}, nil
+	}}
+
+	res1, err := compile.Run(ctx, paths, cfg, compile.Options{NowMs: t0 + 50*60*1000, Reader: fs, Generator: gen})
+	if err != nil || res1.Stage0Applied != 1 || res1.EpisodesCompiled != 1 || res1.TrunkL0Folded != 1 {
+		t.Fatalf("run 1: res=%+v err=%v", res1, err)
+	}
+	var day1L0ID string
+	withWriter(t, paths, func(w *store.Writer) {
+		if err := w.DB().QueryRowContext(ctx, `SELECT id FROM trunk_nodes WHERE level=0 AND day_local='2026-12-12' AND superseded_by IS NULL`).Scan(&day1L0ID); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// Next day inside the 45-minute quiet window: append seq 2 (id3 human) + seq 3 (id4 receipt); Stage 0 binds #id3 immediately while Stage 1 skips.
+	tTail := t0 + 24*60*60*1000
+	fs.messages["n41/"+key] = append(fs.messages["n41/"+key],
+		source.RawMessage{ID: 3, Seq: 2, Role: "user", Time: tTail, Text: tailQuote + "，先记一笔。", Anchor: "h8c://desk/" + key + "#id3"},
+	)
+	enqueueStage0Note("op_quiet_tail", "尾段静默窗拍板", tailQuote, tTail+1000)
+	fs.candidates[0].UpdatedAtMs = tTail + 1000
+
+	res2, err := compile.Run(ctx, paths, cfg, compile.Options{NowMs: tTail + 5*60*1000, Reader: fs, Generator: gen})
+	if err != nil || res2.Stage0Applied != 1 || res2.EpisodesCompiled != 0 {
+		t.Fatalf("run 2 (inside quiet window): res=%+v err=%v", res2, err)
+	}
+
+	// Before quiet window ends, H8C shifts all rowids +10 (id1..4 -> id11..14), then quiet window expires so Stage 1 only records ep1 at id13..14.
+	shifted := make([]source.RawMessage, len(fs.messages["n41/"+key]))
+	for i, m := range fs.messages["n41/"+key] {
+		m.ID += 10
+		m.Anchor = fmt.Sprintf("h8c://desk/%s#id%d", key, m.ID)
+		shifted[i] = m
+	}
+	fs.messages["n41/"+key] = shifted
+
+	res3, err := compile.Run(ctx, paths, cfg, compile.Options{NowMs: tTail + 50*60*1000, Reader: fs, Generator: gen})
+	if err != nil || res3.EpisodesCompiled != 1 {
+		t.Fatalf("run 3 (after shift +10 and quiet window): res=%+v err=%v", res3, err)
+	}
+
+	// Shift rowids +10 again (id21..24) AND rewrite only tail seq 2..3 into silent automated messages.
+	rewritten := make([]source.RawMessage, 4)
+	for i := 0; i < 2; i++ {
+		m := shifted[i]
+		m.ID += 10
+		m.Anchor = fmt.Sprintf("h8c://desk/%s#id%d", key, m.ID)
+		rewritten[i] = m
+	}
+	rewritten[2] = source.RawMessage{ID: 23, Seq: 2, Role: "user", Time: tTail + 60*60*1000, Text: "[AgentRelay] silent tick 1", Anchor: "h8c://desk/" + key + "#id23"}
+	rewritten[3] = source.RawMessage{ID: 24, Seq: 3, Role: "assistant", Time: tTail + 60*60*1000 + 500, Text: "ok", Anchor: "h8c://desk/" + key + "#id24"}
+	fs.messages["n41/"+key] = rewritten
+	fs.candidates[0].UpdatedAtMs = tTail + 60*60*1000 + 500
+
+	res4, err := compile.Run(ctx, paths, cfg, compile.Options{NowMs: tTail + 120*60*1000, Reader: fs, Generator: gen})
+	if err != nil {
+		t.Fatalf("run 4 (rewrite tail after shifts): %v", err)
+	}
+	if res4.EpisodesCompiled != 0 || res4.LLMCalls != 0 {
+		t.Fatalf("expected 0 compiled episodes and 0 LLMCalls on silent tail rewrite, got compiled=%d llm=%d", res4.EpisodesCompiled, res4.LLMCalls)
+	}
+	if log := compileLog(t, paths); !strings.Contains(log, `"intact_last_seq":1`) {
+		t.Fatalf("expected intact_last_seq=1 in compile log:\n%s", log)
+	}
+
+	withWriter(t, paths, func(w *store.Writer) {
+		db := w.DB()
+		var prefixRetracted, tailRetracted int
+		var tailReason, curDay1L0ID string
+		if err := db.QueryRowContext(ctx, `SELECT retracted FROM event_notes WHERE title='前缀静默窗拍板'`).Scan(&prefixRetracted); err != nil || prefixRetracted != 0 {
+			t.Fatalf("intact prefix Stage 0 note retracted=%d err=%v", prefixRetracted, err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT id FROM trunk_nodes WHERE level=0 AND day_local='2026-12-12' AND superseded_by IS NULL`).Scan(&curDay1L0ID); err != nil || curDay1L0ID != day1L0ID {
+			t.Fatalf("Day 1 L0 was lost or refolded: got %q want %q err=%v", curDay1L0ID, day1L0ID, err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT retracted, retracted_reason FROM event_notes WHERE title='尾段静默窗拍板'`).Scan(&tailRetracted, &tailReason); err != nil || tailRetracted != 1 || tailReason != "source_rewritten" {
+			t.Fatalf("stale quiet-window Stage 0 note must retract: retracted=%d reason=%q err=%v", tailRetracted, tailReason, err)
+		}
+	})
+
+	reader := spine.NewReader(paths, cfg)
+	defer reader.Close()
+	recRes, err := reader.Recall(ctx, spine.RecallRequest{
+		Query:          "静默窗拍板",
+		WorkspaceScope: "repo:acme/sync-bus",
+		NowMs:          tTail + 120*60*1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recRes.Notes) != 1 || recRes.Notes[0].Title != "前缀静默窗拍板" {
+		t.Fatalf("fresh snapshot Recall must retain prefix note and hide retracted tail note, got %+v", recRes.Notes)
+	}
+}
