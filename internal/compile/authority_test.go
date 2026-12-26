@@ -13,6 +13,7 @@ import (
 )
 
 func TestAuthorityTurnBoundaries(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	cfg.EnvelopeRules.AgentMessageRegexes = []string{"^Relay:"}
 	cfg.EnvelopeRules.ScheduledFirstMessageRegex = "^Automated:"
@@ -90,7 +91,6 @@ func TestAuthorityCrossCallbackSubstantiveQuote(t *testing.T) {
 	cfg.EnvelopeRules.AgentMessageRegexes = []string{"^Relay:"}
 	cfg.EnvelopeRules.ScheduledFirstMessageRegex = "^Automated:"
 	const key = "codex:approval"
-	const pendingAnchor = "h8c://desk/codex:approval@t99"
 	const denied = "missing_human_authority"
 	const longQuote = "统一保留只读快照路径并禁止回写旧索引"
 
@@ -259,5 +259,4 @@ func TestAuthorityCrossCallbackSubstantiveQuote(t *testing.T) {
 			}
 		})
 	}
-	_ = pendingAnchor
 }

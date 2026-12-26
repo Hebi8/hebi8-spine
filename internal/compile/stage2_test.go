@@ -12,81 +12,13 @@ import (
 	"time"
 
 	"github.com/Hebi8/hebi8-spine/internal/compile"
-	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/llm"
+	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 	"github.com/Hebi8/hebi8-spine/internal/store"
-	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
 
-const emptyIteration = `{"thread_updates":[],"new_threads":[],"core_edits":[],"mark_upgrades":[],"proposals":[]}`
-
-func iterationGroup(group, items string) string {
-	return strings.Replace(emptyIteration, `"`+group+`":[]`, `"`+group+`":`+items, 1)
-}
-
-func iterationGenerator(t *testing.T, body string) *fakeGenerator {
-	t.Helper()
-	return &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
-		if req.TaskName != "iterate_subject" {
-			t.Fatalf("unexpected model task %s", req.TaskName)
-		}
-		return llm.Response{RawJSON: []byte(body), ModelID: "test-compiler"}, nil
-	}}
-}
-
-func runIteration(t *testing.T, paths config.Paths, cfg *config.Config, gen *fakeGenerator, now int64) compile.Result {
-	t.Helper()
-	res, err := compile.Run(t.Context(), paths, cfg, compile.Options{Reader: newFakeSource(), Generator: gen, NowMs: now})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return res
-}
-
-func checkRow(t *testing.T, db *sql.DB, query string, want ...string) {
-	t.Helper()
-	got := make([]string, len(want))
-	dest := make([]any, len(want))
-	for i := range got {
-		dest[i] = &got[i]
-	}
-	if err := db.QueryRowContext(t.Context(), query).Scan(dest...); err != nil {
-		t.Fatalf("%s: %v", query, err)
-	}
-	if !slices.Equal(got, want) {
-		t.Errorf("%s: got %q, want %q", query, got, want)
-	}
-}
-
-func execSeed(t *testing.T, tx *sql.Tx, query string, args ...any) {
-	t.Helper()
-	if _, err := tx.ExecContext(t.Context(), query, args...); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func seedRedirects(t *testing.T, tx *sql.Tx, count int) {
-	t.Helper()
-	for i := range count {
-		execSeed(t, tx, `INSERT INTO episodes(source_id,node_id,session_key,first_seq,last_seq,first_msg_id,last_msg_id,scope,domain,mode,status,has_human_redirect,occurred_at,updated_at)
-VALUES ('h8c','n01',?,0,1,1,2,'repo:example/demo','work','interactive','compiled',1,?,?)`, fmt.Sprintf("codex:redirect-%d", i), compileNow-100, compileNow-10)
-	}
-}
-
-func seedFriction(t *testing.T, tx *sql.Tx, cfg *config.Config, hits int) {
-	t.Helper()
-	if _, err := store.UpsertMark(t.Context(), tx, cfg, store.MarkInput{TriggerKey: "mech:retry", MatchTokens: "retry,timeout", Valence: -0.75, Lesson: "check retry count", IsSelfFriction: true, HitCount: hits, LastHitAt: compileNow - 5, Anchors: []string{"legacy://archive#L1"}}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func seedRejection(t *testing.T, tx *sql.Tx, key string, age int64) {
-	t.Helper()
-	execSeed(t, tx, `INSERT INTO proposals(id,domain,kind,reason,target_key,summary,anchors_json,status,created_at,resolved_at)
- VALUES ('p_reject','work','manual_tune','self_friction',?,'declined','["legacy://archive#L1"]','rejected',?,?)`, key, compileNow-age-10, compileNow-age)
-}
-
 func TestStage2CollisionGatesAndIdle(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name                   string
 		notes, redirects, hits int
@@ -106,14 +38,15 @@ func TestStage2CollisionGatesAndIdle(t *testing.T) {
 		{"disabled", 4, 2, 3, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			paths, cfg := setupTestEnv(t)
-			cfg.EnableTrunk = false
-			cfg.EnableSelfIteration = tc.name != "disabled"
-			seedCompile(t, paths, cfg, "", func(tx *sql.Tx) {
-				seedNotes(t, tx, cfg, tc.notes)
+			t.Parallel()
+			env := newCompileEnv(t, spinetest.WithNowMs(compileNow-10000))
+			env.Config.EnableTrunk = false
+			env.Config.EnableSelfIteration = tc.name != "disabled"
+			env.Seed(func(tx *sql.Tx) {
+				seedNotes(t, tx, env.Config, tc.notes)
 				seedRedirects(t, tx, tc.redirects)
 				if tc.hits > 0 {
-					seedFriction(t, tx, cfg, tc.hits)
+					seedFriction(t, tx, env.Config, tc.hits)
 				}
 				switch tc.name {
 				case "rejected":
@@ -135,21 +68,21 @@ func TestStage2CollisionGatesAndIdle(t *testing.T) {
 			})
 			gen := iterationGenerator(t, emptyIteration)
 			for _, opts := range []compile.Options{
-				{Stage0Only: true, Reader: newFakeSource(), Generator: gen, NowMs: compileNow},
-				{DryRun: true, Reader: newFakeSource(), Generator: gen, NowMs: compileNow},
+				{Stage0Only: true, Reader: spinetest.NewFakeSource(), Generator: gen, NowMs: compileNow},
+				{DryRun: true, Reader: spinetest.NewFakeSource(), Generator: gen, NowMs: compileNow},
 			} {
-				res, err := compile.Run(t.Context(), paths, cfg, opts)
-				if err != nil || len(gen.calls) != 0 || res.Stage2Triggered != (tc.want && opts.DryRun) {
-					t.Fatalf("preview %+v calls=%d err=%v", res, len(gen.calls), err)
+				res, err := compile.Run(t.Context(), env.Paths, env.Config, opts)
+				if err != nil || len(gen.Calls) != 0 || res.Stage2Triggered != (tc.want && opts.DryRun) {
+					t.Fatalf("preview %+v calls=%d err=%v", res, len(gen.Calls), err)
 				}
 			}
-			res := runIteration(t, paths, cfg, gen, compileNow)
-			if res.Stage2Triggered != tc.want || (len(gen.calls) == 1) != tc.want || res.NewRev != 1 || len(res.Warnings) != 0 {
-				t.Fatalf("result %+v calls=%d", res, len(gen.calls))
+			res := runIteration(t, env, gen, compileNow)
+			if res.Stage2Triggered != tc.want || (len(gen.Calls) == 1) != tc.want || res.NewRev != 1 || len(res.Warnings) != 0 {
+				t.Fatalf("result %+v calls=%d", res, len(gen.Calls))
 			}
-			next := runIteration(t, paths, cfg, gen, compileNow+1)
-			if next.Stage2Triggered || next.SnapshotExported || len(gen.calls) > 1 {
-				t.Fatalf("idle rerun %+v calls=%d", next, len(gen.calls))
+			next := runIteration(t, env, gen, compileNow+1)
+			if next.Stage2Triggered || next.SnapshotExported || len(gen.Calls) > 1 {
+				t.Fatalf("idle rerun %+v calls=%d", next, len(gen.Calls))
 			}
 		})
 	}
@@ -179,24 +112,28 @@ func checkStrictSchema(t *testing.T, schema map[string]any) {
 }
 
 func TestStage2ThreeLoopsAndApproval(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	paths, cfg := setupTestEnv(t)
-	cfg.EnableTrunk = false
-	cfg.Quotas.ThreadOpenMaxCount = 1
-	seedCompile(t, paths, cfg, "fixed root", func(tx *sql.Tx) {
-		seedNotes(t, tx, cfg, 5)
-		seedFriction(t, tx, cfg, 3)
+	env := newCompileEnv(t, spinetest.WithRoot("fixed root"), spinetest.WithNowMs(compileNow-10000))
+	env.Config.EnableTrunk = false
+	env.Config.Quotas.ThreadOpenMaxCount = 1
+	env.Seed(func(tx *sql.Tx) {
+		seedNotes(t, tx, env.Config, 5)
+		seedFriction(t, tx, env.Config, 3)
 		seedRejection(t, tx, "cfg:old", 100)
 		if err := store.SetMeta(ctx, tx, "last_iteration_at", fmt.Sprint(compileNow-104)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.InsertThread(ctx, tx, cfg, store.ThreadInput{
+		if _, err := store.InsertThread(ctx, tx, env.Config, store.ThreadInput{
 			ID: "th_old", Domain: "work", Curiosity: "will it work?", Expectation: "yes", FalsifyIf: "error", Heat: 0.4, OpenedAt: compileNow - 500,
 			Anchors: []string{"legacy://archive#L1"},
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{SlotKey: "pref:existing", Domain: "work", Category: "preference", Statement: "test rule", Premise: "original premise", AuthorityAnchor: "cli://desk@t1", DecidedAt: compileNow - 600}); err != nil {
+		if _, err := store.UpsertSlotRule(ctx, tx, env.Config, store.SlotRuleInput{
+			SlotKey: "pref:existing", Domain: "work", Category: "preference", Statement: "test rule", Premise: "original premise",
+			AuthorityAnchor: "cli://desk@t1", DecidedAt: compileNow - 600,
+		}); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -222,11 +159,11 @@ func TestStage2ThreeLoopsAndApproval(t *testing.T) {
 		{"domain":"work","kind":"rule_add","reason":"stable_pattern","target_key":"pref:review","summary":"review change","payload":{"category":"preference","scope_filter":"*","statement":"Review changes","premise":"for collaboration","retire_reason":"","target_surface":"","suggested_change":""},"anchors":["note://n_20261205_1","h8c://desk/codex:sample#id2"]}
 	]
 }`)
-	res := runIteration(t, paths, cfg, gen, compileNow)
-	if !res.Stage2Triggered || len(gen.calls) != 1 || res.Stage2ThreadsUpdated != 1 || res.Stage2ThreadsOpened != 1 || res.Stage2CoreEdits != 1 || res.Stage2MarksUpgraded != 1 || res.Stage2ProposalsCreated != 1 || res.Stage2ItemsStripped != 5 || res.NewRev != 2 || !res.SnapshotExported || len(res.Warnings) > 0 {
-		t.Fatalf("result %+v\n%s", res, compileLog(t, paths))
+	res := runIteration(t, env, gen, compileNow)
+	if !res.Stage2Triggered || len(gen.Calls) != 1 || res.Stage2ThreadsUpdated != 1 || res.Stage2ThreadsOpened != 1 || res.Stage2CoreEdits != 1 || res.Stage2MarksUpgraded != 1 || res.Stage2ProposalsCreated != 1 || res.Stage2ItemsStripped != 5 || res.NewRev != 2 || !res.SnapshotExported || len(res.Warnings) > 0 {
+		t.Fatalf("result %+v\n%s", res, compileLog(t, env.Paths))
 	}
-	req := gen.calls[0]
+	req := gen.Calls[0]
 	if !strings.HasPrefix(req.System, llm.CompilerInternalSentinel+"\n") || !strings.HasPrefix(req.Prompt, llm.CompilerInternalSentinel+"\n") {
 		t.Fatal("missing compiler sentinel")
 	}
@@ -244,16 +181,14 @@ func TestStage2ThreeLoopsAndApproval(t *testing.T) {
 	if !ok || strings.Contains(before, "note://n_20261201_5") || !strings.Contains(prior, "note://n_20261201_5") {
 		t.Fatalf("missing prior evidence: %s", req.Prompt)
 	}
-	if got := strings.Count(compileLog(t, paths), "stage2_item_stripped"); got != 5 {
+	if got := strings.Count(compileLog(t, env.Paths), "stage2_item_stripped"); got != 5 {
 		t.Fatalf("stripped log count %d", got)
 	}
-	reader := spine.NewReader(paths, cfg)
-	defer reader.Close()
-	st, err := reader.LoadState(ctx, compileNow)
+	st, err := env.Reader().LoadState(ctx, compileNow)
 	if err != nil || st.Rev != 2 || len(st.Proposals) != 2 || st.Proposals[0].Status != "pending" || st.CoreFiles["root.md"].Content != "fixed root" || st.CoreFiles["root.md"].UpdatedAt != compileNow-10000 || !strings.Contains(st.CoreFiles["self.md"].Content, "先看证据") || len(st.SlotRules) != 1 {
 		t.Fatalf("snapshot %+v err=%v", st, err)
 	}
-	withWriter(t, paths, func(w *store.Writer) {
+	env.WithWriter(func(w *store.Writer) {
 		db := w.DB()
 		checkRow(t, db, `SELECT status,heat,resolution_note,resolved_at,updated_at,anchors_json FROM threads WHERE id='th_old'`, "falsified", "0", "new evidence", fmt.Sprint(compileNow), fmt.Sprint(compileNow), `["legacy://archive#L1","note://n_20261205_1"]`)
 		checkRow(t, db, `SELECT count(*),curiosity FROM threads WHERE status='open'`, "1", "follow up")
@@ -268,7 +203,7 @@ func TestStage2ThreeLoopsAndApproval(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer tx.Rollback()
-		if err := store.ResolveProposal(ctx, tx, cfg, st.Proposals[0].ID, "approve", compileNow, "approved", "cli://desk@t2", compileNow+1); err != nil {
+		if err := store.ResolveProposal(ctx, tx, env.Config, st.Proposals[0].ID, "approve", compileNow, "approved", "cli://desk@t2", compileNow+1); err != nil {
 			t.Fatal(err)
 		}
 		if err := tx.Commit(); err != nil {
@@ -280,15 +215,14 @@ func TestStage2ThreeLoopsAndApproval(t *testing.T) {
 }
 
 func TestStage2ColdBootstrapWindow(t *testing.T) {
-	paths, cfg := setupTestEnv(t)
-	cfg.EnableTrunk = false
+	t.Parallel()
+	env := newCompileEnv(t, spinetest.WithNowMs(compileNow-10000))
+	env.Config.EnableTrunk = false
 	var anchors []string
 	for i := range 32 {
 		anchors = append(anchors, fmt.Sprintf("h8c://desk/codex:sample#id%d", i+1))
 	}
-	seedCompile(t, paths, cfg, "", func(tx *sql.Tx) {
-		// The newest 13 notes are explorations. The selection boundary ties on
-		// sealed_at, and the selected notes span today and part of yesterday.
+	env.Seed(func(tx *sql.Tx) {
 		for i := range 413 {
 			occurred := compileNow - int64((412-i)/37)*86400000
 			day := time.UnixMilli(occurred).UTC().Format("20060102")
@@ -303,7 +237,7 @@ func TestStage2ColdBootstrapWindow(t *testing.T) {
 					note.Kind = "pitfall"
 				}
 			}
-			if _, err := store.InsertEventNote(t.Context(), tx, cfg, note); err != nil {
+			if _, err := store.InsertEventNote(t.Context(), tx, env.Config, note); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -317,11 +251,11 @@ VALUES (?, 'retry', -0.5, 3, 'check retries', ?, ?, ?)`, fmt.Sprintf("mech:test-
 		}
 	})
 	gen := iterationGenerator(t, emptyIteration)
-	res := runIteration(t, paths, cfg, gen, compileNow)
-	if !res.Stage2Triggered || len(gen.calls) != 1 || len(res.Warnings) != 0 {
-		t.Fatalf("result %+v calls=%d", res, len(gen.calls))
+	res := runIteration(t, env, gen, compileNow)
+	if !res.Stage2Triggered || len(gen.Calls) != 1 || len(res.Warnings) != 0 {
+		t.Fatalf("result %+v calls=%d", res, len(gen.Calls))
 	}
-	prompt := gen.calls[0].Prompt
+	prompt := gen.Calls[0].Prompt
 	t.Logf("iteration prompt: %d bytes", len(prompt))
 	if len(prompt) >= 100*1024 {
 		t.Errorf("prompt exceeds budget: %d bytes", len(prompt))
@@ -372,13 +306,13 @@ VALUES (?, 'retry', -0.5, 3, 'check retries', ?, ?, ?)`, fmt.Sprintf("mech:test-
 	for i, m := range marks {
 		want := 64 - i
 		if i == 0 {
-			want = 0 // The oldest mark is the only qualifying self-friction.
+			want = 0
 		}
 		if m.TriggerKey != fmt.Sprintf("mech:test-%02d", want) || !slices.Equal(m.Anchors, anchors[:2]) {
 			t.Fatalf("mark %d: %+v", i, m)
 		}
 	}
-	withWriter(t, paths, func(w *store.Writer) {
+	env.WithWriter(func(w *store.Writer) {
 		checkRow(t, w.DB(), `SELECT v FROM meta WHERE k='last_iteration_at'`, fmt.Sprint(compileNow))
 		checkRow(t, w.DB(), `SELECT min(json_array_length(anchors_json)) FROM event_notes`, "32")
 		checkRow(t, w.DB(), `SELECT min(json_array_length(anchors_json)) FROM marks`, "32")
@@ -386,112 +320,131 @@ VALUES (?, 'retry', -0.5, 3, 'check retries', ?, ?, ?)`, fmt.Sprintf("mech:test-
 }
 
 func TestStage2WatermarkBetweenExtractionAndGeneration(t *testing.T) {
-	paths, cfg := setupTestEnv(t)
-	cfg.EnableTrunk = false
-	seedCompile(t, paths, cfg, "", func(tx *sql.Tx) { seedNotes(t, tx, cfg, 4) })
-	fs := newFakeSource()
-	addCandidate(fs, "codex:example", 2)
+	t.Parallel()
+	env := newCompileEnv(t, spinetest.WithNowMs(compileNow-10000))
+	env.Config.EnableTrunk = false
+	env.Seed(func(tx *sql.Tx) { seedNotes(t, tx, env.Config, 4) })
+	fs := spinetest.NewFakeSource()
+	addQuickSession(fs, "codex:example", 2)
+
+	clock := compileNow
+	nowFn := func() int64 { return clock }
 	var extracted, generating int64
-	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
+	gen := &spinetest.FakeGenerator{Fn: func(req llm.Request) (llm.Response, error) {
 		switch req.TaskName {
 		case "extract_episode":
-			time.Sleep(10 * time.Millisecond)
-			extracted = time.Now().UnixMilli()
+			clock += 1000
+			extracted = clock
+			clock += 500
 			return llm.Response{RawJSON: []byte(`{"notes":[],"rule_updates":[],"marks":[]}`)}, nil
 		case "iterate_subject":
-			generating = time.Now().UnixMilli()
-			time.Sleep(10 * time.Millisecond)
+			clock += 500
+			generating = clock
+			clock += 1000
 			return llm.Response{RawJSON: []byte(emptyIteration)}, nil
 		default:
 			t.Fatalf("unexpected task %s", req.TaskName)
 			return llm.Response{}, nil
 		}
 	}}
-	res, err := compile.Run(t.Context(), paths, cfg, compile.Options{Reader: fs, Generator: gen, IgnoreQuietWindow: true})
+	res, err := compile.Run(t.Context(), env.Paths, env.Config, compile.Options{
+		Reader: fs, Generator: gen, IgnoreQuietWindow: true, NowFn: nowFn,
+	})
 	if err != nil || res.EpisodesCompiled != 1 || !res.Stage2Triggered || extracted == 0 {
 		t.Fatalf("result %+v err=%v", res, err)
 	}
-	withWriter(t, paths, func(w *store.Writer) {
+	env.WithWriter(func(w *store.Writer) {
 		var last int64
 		if err := w.DB().QueryRow(`SELECT v FROM meta WHERE k='last_iteration_at'`).Scan(&last); err != nil {
 			t.Fatal(err)
 		}
-		if last < extracted || last > generating {
-			t.Fatalf("watermark %d outside [%d, %d]", last, extracted, generating)
+		if last != compileNow+1500 || last < extracted || last > generating || last >= clock {
+			t.Fatalf("watermark %d outside [%d, %d] (final clock %d)", last, extracted, generating, clock)
 		}
 	})
 }
 
 func TestStage2BackoffStartsAtFailure(t *testing.T) {
-	paths, cfg := setupTestEnv(t)
-	cfg.EnableTrunk = false
-	seedCompile(t, paths, cfg, "", func(tx *sql.Tx) { seedNotes(t, tx, cfg, 4) })
+	t.Parallel()
+	env := newCompileEnv(t, spinetest.WithNowMs(compileNow-10000))
+	env.Config.EnableTrunk = false
+	env.Seed(func(tx *sql.Tx) { seedNotes(t, tx, env.Config, 4) })
+
+	clock := compileNow
+	nowFn := func() int64 { return clock }
 	var failedAt int64
-	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
-		time.Sleep(10 * time.Millisecond)
-		failedAt = time.Now().UnixMilli()
+	gen := &spinetest.FakeGenerator{Fn: func(req llm.Request) (llm.Response, error) {
+		clock += 4000
+		failedAt = clock
 		return llm.Response{}, errors.New("generation timed out")
 	}}
-	res := runIteration(t, paths, cfg, gen, 0)
+	res, err := compile.Run(t.Context(), env.Paths, env.Config, compile.Options{
+		Reader: spinetest.NewFakeSource(), Generator: gen, NowFn: nowFn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	start := res.Stage2BackoffUntil - (5 * time.Minute).Milliseconds()
-	if res.Stage2FailStreak != 1 || failedAt == 0 || start < failedAt || start > time.Now().UnixMilli() {
+	if res.Stage2FailStreak != 1 || failedAt == 0 || start != failedAt {
 		t.Fatalf("backoff started at %d, failure at %d, result %+v", start, failedAt, res)
 	}
-	withWriter(t, paths, func(w *store.Writer) {
+	env.WithWriter(func(w *store.Writer) {
 		checkRow(t, w.DB(), `SELECT v FROM meta WHERE k='stage2_backoff_until'`, fmt.Sprint(res.Stage2BackoffUntil))
 		checkRow(t, w.DB(), `SELECT v FROM meta WHERE k='last_iteration_at'`, "0")
 	})
 }
 
 func TestStage2FailureBackoff(t *testing.T) {
-	paths, cfg := setupTestEnv(t)
-	cfg.EnableTrunk = false
-	seedCompile(t, paths, cfg, "", func(tx *sql.Tx) { seedNotes(t, tx, cfg, 4) })
+	t.Parallel()
+	env := newCompileEnv(t, spinetest.WithNowMs(compileNow-10000))
+	env.Config.EnableTrunk = false
+	env.Seed(func(tx *sql.Tx) { seedNotes(t, tx, env.Config, 4) })
 	now := compileNow
 	for i, delay := range []int64{5, 15, 30, 60, 60} {
 		gen := iterationGenerator(t, "{")
 		if i == 0 {
-			gen.fn = func(req llm.Request) (llm.Response, error) { return llm.Response{}, errors.New("HTTP 429") }
+			gen.Fn = func(req llm.Request) (llm.Response, error) { return llm.Response{}, errors.New("HTTP 429") }
 		}
 		if i == 2 {
 			gen = iterationGenerator(t, `{"core_edits":[]}`)
 		}
-		res := runIteration(t, paths, cfg, gen, now)
+		res := runIteration(t, env, gen, now)
 		until := now + delay*60000
-		if !res.Stage2Triggered || len(gen.calls) != 1 || len(res.Warnings) != 1 || res.Stage2FailStreak != i+1 || res.Stage2BackoffUntil != until || res.NewRev != 1 || (i == 0 && !res.SnapshotExported) {
+		if !res.Stage2Triggered || len(gen.Calls) != 1 || len(res.Warnings) != 1 || res.Stage2FailStreak != i+1 || res.Stage2BackoffUntil != until || res.NewRev != 1 || (i == 0 && !res.SnapshotExported) {
 			t.Fatalf("failure step %d: %+v", i, res)
 		}
-		next := runIteration(t, paths, cfg, gen, until-1)
-		if next.Stage2Triggered || len(gen.calls) != 1 || next.Stage2FailStreak != i+1 {
+		next := runIteration(t, env, gen, until-1)
+		if next.Stage2Triggered || len(gen.Calls) != 1 || next.Stage2FailStreak != i+1 {
 			t.Fatalf("backoff failed: %+v", next)
 		}
-		withWriter(t, paths, func(w *store.Writer) {
+		env.WithWriter(func(w *store.Writer) {
 			checkRow(t, w.DB(), `SELECT v FROM meta WHERE k='last_iteration_at'`, "0")
 			checkRow(t, w.DB(), `SELECT v FROM meta WHERE k='stage2_fail_streak'`, strconv.Itoa(i+1))
 		})
 		now = until
 	}
-	if strings.Count(compileLog(t, paths), "stage2_error") != 5 {
-		t.Fatal(compileLog(t, paths))
+	if strings.Count(compileLog(t, env.Paths), "stage2_error") != 5 {
+		t.Fatal(compileLog(t, env.Paths))
 	}
-	res := runIteration(t, paths, cfg, iterationGenerator(t, emptyIteration), now)
+	res := runIteration(t, env, iterationGenerator(t, emptyIteration), now)
 	if !res.Stage2Triggered || res.Stage2BackoffUntil != 0 || res.Stage2FailStreak != 0 || res.NewRev != 1 {
 		t.Fatalf("failed recovery: %+v", res)
 	}
-	withWriter(t, paths, func(w *store.Writer) {
+	env.WithWriter(func(w *store.Writer) {
 		checkRow(t, w.DB(), `SELECT v FROM meta WHERE k='last_iteration_at'`, fmt.Sprint(now))
 		checkRow(t, w.DB(), `SELECT sum(CAST(v AS INTEGER)) FROM meta WHERE k IN ('stage2_fail_streak','stage2_backoff_until')`, "0")
 	})
 }
 
 func TestStage2CountsOnlyNewlyCompiledRedirects(t *testing.T) {
-	paths, cfg := setupTestEnv(t)
-	fs := newFakeSource()
+	t.Parallel()
+	env := newCompileEnv(t)
+	fs := spinetest.NewFakeSource()
 	for _, key := range []string{"codex:first", "codex:second"} {
-		addCandidate(fs, key, 2)
-		fs.messages[key][1].Text = "不对，换个方案"
+		msgs := addQuickSession(fs, key, 2)
+		msgs[1].Text = "不对，换个方案"
 	}
-	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
+	gen := &spinetest.FakeGenerator{Fn: func(req llm.Request) (llm.Response, error) {
 		switch req.TaskName {
 		case "extract_episode":
 			return llm.Response{RawJSON: []byte(`{"notes":[],"rule_updates":[],"marks":[]}`)}, nil
@@ -503,19 +456,19 @@ func TestStage2CountsOnlyNewlyCompiledRedirects(t *testing.T) {
 		}
 	}}
 	opts := compile.Options{Reader: fs, Generator: gen, IgnoreQuietWindow: true, NowMs: compileNow}
-	first, err := compile.Run(t.Context(), paths, cfg, opts)
-	if err != nil || !first.Stage2Triggered || first.EpisodesCompiled != 2 || len(gen.calls) != 3 || gen.calls[2].TaskName != "iterate_subject" {
-		t.Fatalf("first pass %+v calls=%d err=%v", first, len(gen.calls), err)
+	first, err := compile.Run(t.Context(), env.Paths, env.Config, opts)
+	if err != nil || !first.Stage2Triggered || first.EpisodesCompiled != 2 || len(gen.Calls) != 3 || gen.Calls[2].TaskName != "iterate_subject" {
+		t.Fatalf("first pass %+v calls=%d err=%v", first, len(gen.Calls), err)
 	}
-	for i := range fs.candidates {
-		fs.candidates[i].UpdatedAtMs = compileNow + 1
+	for i := range fs.Candidates {
+		fs.Candidates[i].UpdatedAtMs = compileNow + 1
 	}
 	opts.NowMs = compileNow + 2
-	second, err := compile.Run(t.Context(), paths, cfg, opts)
-	if err != nil || second.Stage2Triggered || second.EpisodesScanned != 0 || len(gen.calls) != 3 {
-		t.Fatalf("list metadata triggered a false collision %+v calls=%d err=%v", second, len(gen.calls), err)
+	second, err := compile.Run(t.Context(), env.Paths, env.Config, opts)
+	if err != nil || second.Stage2Triggered || second.EpisodesScanned != 0 || len(gen.Calls) != 3 {
+		t.Fatalf("list metadata triggered a false collision %+v calls=%d err=%v", second, len(gen.Calls), err)
 	}
-	withWriter(t, paths, func(w *store.Writer) {
+	env.WithWriter(func(w *store.Writer) {
 		checkRow(t, w.DB(), `SELECT count(*),max(updated_at),min(last_msg_time) FROM episodes WHERE has_human_redirect=1`, "2", fmt.Sprint(compileNow), fmt.Sprint(compileNow+1))
 	})
 }
@@ -523,16 +476,15 @@ func TestStage2CountsOnlyNewlyCompiledRedirects(t *testing.T) {
 func TestStage2NonDeadlockAtFullThreadAndProposalQuotas(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	paths, cfg := setupTestEnv(t)
-	cfg.EnableTrunk = false
-	cfg.Quotas.ThreadOpenMaxCount = 5
-	cfg.Quotas.ProposalPendingMaxCount = 2
+	env := newCompileEnv(t, spinetest.WithRoot("fixed root"), spinetest.WithNowMs(compileNow-10000))
+	env.Config.EnableTrunk = false
+	env.Config.Quotas.ThreadOpenMaxCount = 5
+	env.Config.Quotas.ProposalPendingMaxCount = 2
 
-	seedCompile(t, paths, cfg, "fixed root", func(tx *sql.Tx) {
-		seedNotes(t, tx, cfg, 5)
-		// Fill all 5/5 open thread slots.
+	env.Seed(func(tx *sql.Tx) {
+		seedNotes(t, tx, env.Config, 5)
 		for i := 1; i <= 5; i++ {
-			if _, err := store.InsertThread(ctx, tx, cfg, store.ThreadInput{
+			if _, err := store.InsertThread(ctx, tx, env.Config, store.ThreadInput{
 				ID: fmt.Sprintf("th_full_%d", i), Domain: "work",
 				Curiosity: fmt.Sprintf("hypothesis %d", i), Expectation: "holds", FalsifyIf: "counterexample",
 				Heat: 0.5, OpenedAt: compileNow - int64(i)*1000, Anchors: []string{"legacy://archive#L1"},
@@ -540,9 +492,8 @@ func TestStage2NonDeadlockAtFullThreadAndProposalQuotas(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		// Fill all 2/2 pending proposal slots.
 		for i := 1; i <= 2; i++ {
-			if _, err := store.InsertProposal(ctx, tx, cfg, store.ProposalInput{
+			if _, err := store.InsertProposal(ctx, tx, env.Config, store.ProposalInput{
 				Domain: "work", Kind: "manual_tune", Reason: "stable_pattern",
 				TargetKey: fmt.Sprintf("cfg:pending-%d", i), Summary: "pending item",
 				Anchors: []string{"note://n_20261205_1"}, CreatedAt: compileNow - int64(i)*1000,
@@ -552,7 +503,7 @@ func TestStage2NonDeadlockAtFullThreadAndProposalQuotas(t *testing.T) {
 		}
 	})
 
-	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
+	gen := &spinetest.FakeGenerator{Fn: func(req llm.Request) (llm.Response, error) {
 		if req.TaskName != "iterate_subject" {
 			t.Fatalf("unexpected task %s", req.TaskName)
 		}
@@ -560,35 +511,29 @@ func TestStage2NonDeadlockAtFullThreadAndProposalQuotas(t *testing.T) {
 			t.Fatalf("expected 0 thread and proposal slots in prompt:\n%s", req.Prompt)
 		}
 		body := `{
-			"thread_updates":[
-				{"id":"th_full_1","status":"falsified","heat":0,"resolution_note":"closed by new evidence","anchors":["note://n_20261205_1"]}
-			],
-			"new_threads":[
-				{"domain":"work","curiosity":"replacement thread","expectation":"works","falsify_if":"breaks","heat":0.7,"anchors":["note://n_20261205_1"]}
-			],
-			"core_edits":[
-				{"target_file":"self.md","new_content":"# 观察\n- 满额状态下仍持续检验结案 [note://n_20261205_1, note://n_20261204_2]","evidence_anchors":["note://n_20261205_1","note://n_20261204_2"]}
-			],
+			"thread_updates":[{"id":"th_full_1","status":"falsified","heat":0,"resolution_note":"closed by new evidence","anchors":["note://n_20261205_1"]}],
+			"new_threads":[{"domain":"work","curiosity":"replacement thread","expectation":"works","falsify_if":"breaks","heat":0.7,"anchors":["note://n_20261205_1"]}],
+			"core_edits":[{"target_file":"self.md","new_content":"# 观察\n- 满额状态下仍持续检验结案 [note://n_20261205_1, note://n_20261204_2]","evidence_anchors":["note://n_20261205_1","note://n_20261204_2"]}],
 			"mark_upgrades":[],
 			"proposals":[]
 		}`
 		return llm.Response{RawJSON: []byte(body), ModelID: "stage2-model", InputTokens: 1250, OutputTokens: 310}, nil
 	}}
 
-	res := runIteration(t, paths, cfg, gen, compileNow)
-	if !res.Stage2Triggered || len(gen.calls) != 1 || res.Stage2ThreadsUpdated != 1 || res.Stage2ThreadsOpened != 1 || res.Stage2CoreEdits != 1 || res.Stage2ItemsStripped != 0 {
-		t.Fatalf("expected full-quota iteration to resolve thread and update self.md without deadlock, got %+v", res)
+	res := runIteration(t, env, gen, compileNow)
+	if !res.Stage2Triggered || len(gen.Calls) != 1 || res.Stage2ThreadsUpdated != 1 || res.Stage2ThreadsOpened != 1 || res.Stage2CoreEdits != 1 || res.Stage2ItemsStripped != 0 {
+		t.Fatalf("expected full-quota iteration without deadlock, got %+v", res)
 	}
 	if res.LLMCalls != 1 || res.LLMInputTokens != 1250 || res.LLMOutputTokens != 310 {
 		t.Fatalf("unexpected stage2 token accounting: %+v", res)
 	}
-	logContent := compileLog(t, paths)
+	logContent := compileLog(t, env.Paths)
 	for _, want := range []string{`"event":"llm_usage"`, `"task":"iterate_subject"`, `"model":"stage2-model"`, `"input_tokens":1250`, `"output_tokens":310`} {
 		if !strings.Contains(logContent, want) {
 			t.Fatalf("compile log missing %q:\n%s", want, logContent)
 		}
 	}
-	withWriter(t, paths, func(w *store.Writer) {
+	env.WithWriter(func(w *store.Writer) {
 		checkRow(t, w.DB(), `SELECT status FROM threads WHERE id='th_full_1'`, "falsified")
 		checkRow(t, w.DB(), `SELECT count(*) FROM threads WHERE status='open'`, "5")
 		checkRow(t, w.DB(), `SELECT count(*) FROM core_files WHERE name='self.md' AND content LIKE '%满额状态下仍持续检验结案%'`, "1")
@@ -599,49 +544,37 @@ func TestStage2NonDeadlockAtFullThreadAndProposalQuotas(t *testing.T) {
 func TestStage2SkipsOnlyWhenAllFiveExitsBlocked(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	paths, cfg := setupTestEnv(t)
-	cfg.EnableTrunk = false
-	cfg.PersonaCore = false
-	cfg.EnableMarks = false
-	cfg.Quotas.ThreadOpenMaxCount = 0
-	cfg.Quotas.ProposalPendingMaxCount = 0
-
-	seedCompile(t, paths, cfg, "", func(tx *sql.Tx) {
-		seedNotes(t, tx, cfg, 4)
-	})
+	env := newCompileEnv(t, spinetest.WithNowMs(compileNow-10000))
+	env.Config.EnableTrunk = false
+	env.Config.PersonaCore = false
+	env.Config.EnableMarks = false
+	env.Config.Quotas.ThreadOpenMaxCount = 0
+	env.Config.Quotas.ProposalPendingMaxCount = 0
+	env.Seed(func(tx *sql.Tx) { seedNotes(t, tx, env.Config, 4) })
 
 	gen := iterationGenerator(t, emptyIteration)
-	res := runIteration(t, paths, cfg, gen, compileNow)
-	if res.Stage2Triggered || len(gen.calls) != 0 {
-		t.Fatalf("expected skip with 0 LLM calls when all 5 exits are blocked, got res=%+v calls=%d", res, len(gen.calls))
+	res := runIteration(t, env, gen, compileNow)
+	if res.Stage2Triggered || len(gen.Calls) != 0 {
+		t.Fatalf("expected skip with 0 LLM calls when all 5 exits blocked, got res=%+v calls=%d", res, len(gen.Calls))
 	}
-	withWriter(t, paths, func(w *store.Writer) {
+	env.WithWriter(func(w *store.Writer) {
 		checkRow(t, w.DB(), `SELECT COALESCE((SELECT v FROM meta WHERE k='last_iteration_at'),'0')`, "0")
 	})
-	if log := compileLog(t, paths); !strings.Contains(log, "stage2_skipped_no_writable_exit") {
+	if log := compileLog(t, env.Paths); !strings.Contains(log, "stage2_skipped_no_writable_exit") {
 		t.Fatalf("expected stage2_skipped_no_writable_exit log, got:\n%s", log)
 	}
 
-	// Opening even 1 existing open thread (with remaining_thread_slots == 0 and all other exits blocked)
-	// MUST still run iterate_subject so open threads can be falsified/confirmed.
-	cfg.Quotas.ThreadOpenMaxCount = 1
-	withWriter(t, paths, func(w *store.Writer) {
-		tx, err := w.DB().BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.InsertThread(ctx, tx, cfg, store.ThreadInput{
+	env.Config.Quotas.ThreadOpenMaxCount = 1
+	env.Seed(func(tx *sql.Tx) {
+		if _, err := store.InsertThread(ctx, tx, env.Config, store.ThreadInput{
 			ID: "th_only_exit", Domain: "work", Curiosity: "check", Expectation: "ok", FalsifyIf: "fail",
 			Heat: 0.6, OpenedAt: compileNow - 1000, Anchors: []string{"legacy://archive#L1"},
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if err := tx.Commit(); err != nil {
-			t.Fatal(err)
-		}
 	})
-	res2 := runIteration(t, paths, cfg, gen, compileNow+1)
-	if !res2.Stage2Triggered || len(gen.calls) != 1 {
-		t.Fatalf("expected iterate_subject to run when openThreads>0 even at remaining_thread_slots==0, got res=%+v calls=%d", res2, len(gen.calls))
+	res2 := runIteration(t, env, gen, compileNow+1)
+	if !res2.Stage2Triggered || len(gen.Calls) != 1 {
+		t.Fatalf("expected iterate_subject when openThreads>0 at remaining_thread_slots==0, got res=%+v calls=%d", res2, len(gen.Calls))
 	}
 }

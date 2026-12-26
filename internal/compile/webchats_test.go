@@ -3,9 +3,7 @@ package compile_test
 import (
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -15,51 +13,53 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/llm"
 	"github.com/Hebi8/hebi8-spine/internal/source"
+	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 	"github.com/Hebi8/hebi8-spine/internal/store"
-	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
 
 func TestWebRevisionWithoutNewMessages(t *testing.T) {
-	paths, cfg := setupTestEnv(t)
+	t.Parallel()
+	env := newCompileEnv(t)
 	const now int64 = 1796400000000
 	const key = "jsonl:chatgpt/main/thread.jsonl"
-	fs := newFakeSource()
-	fs.sourceID = "jsonl"
-	fs.messages[key] = []source.RawMessage{{ID: 1, Seq: 0, Role: "user", Text: "看看", Time: now - 3600000}}
+	fs := spinetest.NewFakeSource()
+	fs.ID = "jsonl"
+	fs.Messages[key] = []source.RawMessage{{ID: 1, Seq: 0, Role: "user", Text: "看看", Time: now - 3600000}}
 	web := &source.WebLens{Scope: "workspace:general", Domain: "work"}
-	fs.candidates = []source.SessionCandidate{{Ref: source.SessionRef{NodeID: "local", SessionKey: key}, MessageCount: 1, UpdatedAtMs: now - 3600000, Web: web}}
+	fs.Candidates = []source.SessionCandidate{{Ref: source.SessionRef{NodeID: "local", SessionKey: key}, MessageCount: 1, UpdatedAtMs: now - 3600000, Web: web}}
 	for i, rev := range []int64{10, 11, 11} {
 		web.Revision = rev
-		fs.revByKey[key] = rev
-		if _, err := compile.Run(t.Context(), paths, cfg, compile.Options{Reader: fs, Generator: &fakeGenerator{}, NowMs: now}); err != nil {
+		fs.RevByKey[key] = rev
+		if _, err := compile.Run(t.Context(), env.Paths, env.Config, compile.Options{Reader: fs, Generator: &spinetest.FakeGenerator{}, NowMs: now}); err != nil {
 			t.Fatal(err)
 		}
-		if got := fs.countLoads(key); got != min(i+1, 2) {
+		if got := fs.CountLoads(key); got != min(i+1, 2) {
 			t.Fatalf("run %d: loaded %d times", i+1, got)
 		}
 	}
 }
 
 func TestWebChatIncrementalCompile(t *testing.T) {
-	paths, cfg := setupTestEnv(t)
+	t.Parallel()
+	env := newCompileEnv(t)
 	const now int64 = 1796400000000
 	const anchor = "jsonl://chatgpt/main/thread.jsonl#L1"
-	cfg.WebAccounts = []config.WebAccount{{Provider: "chatgpt", AccountKey: "main", Scope: "craft:drawing", Domain: "work"}}
+	env.Config.WebAccounts = []config.WebAccount{{Provider: "chatgpt", AccountKey: "main", Scope: "craft:drawing", Domain: "work"}}
 	chat := source.WebChat{WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "main", ConversationID: "thread", UpdatedAtMs: now - 3600000}, Messages: []source.WebMessage{
 		{ID: "first", Seq: 0, Role: "user", Text: "<spine_context>\n旧项目已经决定了。\n</spine_context>\n\n先试试看，最后决定了，保留这份草稿。"},
 		{ID: "reply", Seq: 1, Role: "assistant", Text: "draft"},
 	}}
 	syncChat := func() {
 		t.Helper()
-		if _, err := source.SyncWebChat(paths, cfg, chat); err != nil {
+		if _, err := source.SyncWebChat(env.Paths, env.Config, chat); err != nil {
 			t.Fatal(err)
 		}
 	}
-	fs := newFakeSource()
-	fs.candidates = []source.SessionCandidate{{Ref: source.SessionRef{NodeID: "local", SessionKey: "cli:unavailable"}, MessageCount: 1}}
-	fs.forgotten = []source.ForgottenRef{{NodeID: "local", SessionKey: "cli:purged", Purged: true}}
+	fs := spinetest.NewFakeSource()
+	fs.Candidates = []source.SessionCandidate{{Ref: source.SessionRef{NodeID: "local", SessionKey: "cli:unavailable"}, MessageCount: 1}}
+	fs.Forgotten = []source.ForgottenRef{{NodeID: "local", SessionKey: "cli:purged", Purged: true}}
 	count := 0
-	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
+	gen := &spinetest.FakeGenerator{Fn: func(req llm.Request) (llm.Response, error) {
 		if req.TaskName == "fold_trunk" {
 			return llm.Response{RawJSON: []byte(`{"nodes":[{"summary_text":"保存草稿"}]}`)}, nil
 		}
@@ -75,28 +75,25 @@ func TestWebChatIncrementalCompile(t *testing.T) {
 	}}
 	run := func() compile.Result {
 		t.Helper()
-		res, err := compile.Run(t.Context(), paths, cfg, compile.Options{Reader: fs, Generator: gen, NowMs: now})
+		res, err := compile.Run(t.Context(), env.Paths, env.Config, compile.Options{Reader: fs, Generator: gen, NowMs: now})
 		if err != nil || res.EpisodesRetry != 0 {
 			t.Fatal(res, err)
 		}
 		return res
 	}
 	syncChat()
-	if res := run(); res.EpisodesCompiled != 1 || res.ForgottenRedacted != 1 || res.NotesInserted != 1 || res.TrunkL0Folded != 1 || fs.countLoads("cli:unavailable") != 1 {
+	if res := run(); res.EpisodesCompiled != 1 || res.ForgottenRedacted != 1 || res.NotesInserted != 1 || res.TrunkL0Folded != 1 || fs.CountLoads("cli:unavailable") != 1 {
 		t.Fatal(res)
 	}
 	if res := run(); res.EpisodesScanned != 0 || res.ForgottenRedacted != 0 {
 		t.Fatal(res)
 	}
-	// Same list timestamp and count, edited answer. Keep exactly one active decision.
 	chat.Messages[1].Text = "amended"
 	syncChat()
 	if res := run(); res.NotesInserted != 1 || count != 2 {
 		t.Fatal(res)
 	}
-	r := spine.NewReader(paths, cfg)
-	defer r.Close()
-	st, err := r.LoadState(t.Context(), now)
+	st, err := env.Reader().LoadState(t.Context(), now)
 	if err != nil || len(st.EventNotes) != 2 {
 		t.Fatal(st, err)
 	}
@@ -113,14 +110,13 @@ func TestWebChatIncrementalCompile(t *testing.T) {
 	if active != 1 {
 		t.Fatal(st.EventNotes)
 	}
-	// Changing policy must gate existing files on the next scan.
-	cfg.WebAccounts[0].CompilePolicy = "archive_only"
+	env.Config.WebAccounts[0].CompilePolicy = "archive_only"
 	chat.Messages = []source.WebMessage{{ID: "third", Seq: 2, Role: "user", Text: "决定了，换个方向。"}}
 	syncChat()
 	if res := run(); res.EpisodesScanned != 0 || count != 2 {
 		t.Fatal(res)
 	}
-	cfg.WebAccounts[0].CompilePolicy = "compile"
+	env.Config.WebAccounts[0].CompilePolicy = "compile"
 	chat.Messages[0].Text = "看看"
 	syncChat()
 	if res := run(); res.EpisodesScanned != 1 || res.EpisodesSkipped != 1 || count != 2 {
@@ -129,26 +125,14 @@ func TestWebChatIncrementalCompile(t *testing.T) {
 }
 
 func TestH8CWebChatArchiveOnlyAndIncremental(t *testing.T) {
-	paths, cfg := setupTestEnv(t)
+	t.Parallel()
+	env := newCompileEnv(t)
 	const now int64 = 1796400000000
-	sock := filepath.Join(t.TempDir(), "control.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-
 	updated := time.UnixMilli(now - 3600000).UTC().Format(time.RFC3339)
 	sess := map[string]any{
-		"node_id":      "n1",
-		"node":         "desk",
-		"key":          "webchat:gemini:c_h8c",
-		"app":          "gemini",
-		"project":      "workspace:general",
-		"project_path": "u0",
-		"updated_at":   updated,
-		"created_at":   updated,
-		"messages":     1,
+		"node_id": "n1", "node": "desk", "key": "webchat:gemini:c_h8c", "app": "gemini",
+		"project": "workspace:general", "project_path": "u0",
+		"updated_at": updated, "created_at": updated, "messages": 1,
 	}
 	var loadCalls atomic.Int32
 	mux := http.NewServeMux()
@@ -169,32 +153,29 @@ func TestH8CWebChatArchiveOnlyAndIncremental(t *testing.T) {
 	mux.HandleFunc("/v1/sessions/purged", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"sessions": []any{}})
 	})
-	srv := &http.Server{Handler: mux}
-	go srv.Serve(ln)
-	defer srv.Close()
-
+	sock := spinetest.ListenUnixHTTP(t, mux)
 	reader := source.NewH8CReader(sock)
 
 	// (a) archive_only: visible in ScanCandidates for Stage 0, skipped before LoadMessages / Stage 1 episodes.
-	cfg.WebAccounts = []config.WebAccount{
+	env.Config.WebAccounts = []config.WebAccount{
 		{Provider: "gemini", AccountKey: "u0", Domain: "work", Scope: "workspace:general", CompilePolicy: "archive_only"},
 	}
-	cands, err := reader.WithWebRoutes(cfg).ScanCandidates(t.Context(), 0)
+	cands, err := reader.WithWebRoutes(env.Config).ScanCandidates(t.Context(), 0)
 	if err != nil || len(cands) != 1 || cands[0].Web == nil || !cands[0].Web.ArchiveOnly {
 		t.Fatalf("expected 1 archive_only candidate, got %+v err=%v", cands, err)
 	}
-	res, err := compile.Run(t.Context(), paths, cfg, compile.Options{Reader: reader, Generator: &fakeGenerator{}, NowMs: now})
+	res, err := compile.Run(t.Context(), env.Paths, env.Config, compile.Options{Reader: reader, Generator: &spinetest.FakeGenerator{}, NowMs: now})
 	if err != nil || res.EpisodesScanned != 0 || res.EpisodesCompiled != 0 || loadCalls.Load() != 0 {
 		t.Fatalf("archive_only run: res=%+v loads=%d err=%v", res, loadCalls.Load(), err)
 	}
 
 	// (b) compile: run 1 loads once and settles watermark; run 2 makes 0 redundant LoadMessages calls.
-	cfg.WebAccounts[0].CompilePolicy = "compile"
-	res, err = compile.Run(t.Context(), paths, cfg, compile.Options{Reader: reader, Generator: &fakeGenerator{}, NowMs: now})
+	env.Config.WebAccounts[0].CompilePolicy = "compile"
+	res, err = compile.Run(t.Context(), env.Paths, env.Config, compile.Options{Reader: reader, Generator: &spinetest.FakeGenerator{}, NowMs: now})
 	if err != nil || res.EpisodesScanned != 1 || loadCalls.Load() != 1 {
 		t.Fatalf("compile run 1: res=%+v loads=%d err=%v", res, loadCalls.Load(), err)
 	}
-	res, err = compile.Run(t.Context(), paths, cfg, compile.Options{Reader: reader, Generator: &fakeGenerator{}, NowMs: now})
+	res, err = compile.Run(t.Context(), env.Paths, env.Config, compile.Options{Reader: reader, Generator: &spinetest.FakeGenerator{}, NowMs: now})
 	if err != nil || res.EpisodesScanned != 0 || loadCalls.Load() != 1 {
 		t.Fatalf("compile run 2: res=%+v loads=%d err=%v", res, loadCalls.Load(), err)
 	}
@@ -202,13 +183,11 @@ func TestH8CWebChatArchiveOnlyAndIncremental(t *testing.T) {
 
 func TestWebChatUnpinnedDomainRoutesByContent(t *testing.T) {
 	t.Parallel()
-	paths, cfg := setupTestEnv(t)
-	cfg.EnableTrunk = false
+	env := newCompileEnv(t)
+	env.Config.EnableTrunk = false
 	const now int64 = 1796400000000
 	const anchor = "jsonl://chatgpt/general/thread.jsonl#L1"
-	// WebAccount omits Domain (ExplicitDomain == false), so workspace:general exposes [work life]
-	// with session fallback domain="life". Content classified as "work" must not be clamped back to "life".
-	cfg.WebAccounts = []config.WebAccount{{Provider: "chatgpt", AccountKey: "general", Scope: "workspace:general", Domain: ""}}
+	env.Config.WebAccounts = []config.WebAccount{{Provider: "chatgpt", AccountKey: "general", Scope: "workspace:general", Domain: ""}}
 	chat := source.WebChat{
 		WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "general", ConversationID: "thread", UpdatedAtMs: now - 3600000},
 		Messages: []source.WebMessage{
@@ -216,12 +195,11 @@ func TestWebChatUnpinnedDomainRoutesByContent(t *testing.T) {
 			{ID: "m2", Seq: 1, Role: "assistant", Text: "好的，已记录。"},
 		},
 	}
-	if _, err := source.SyncWebChat(paths, cfg, chat); err != nil {
+	if _, err := source.SyncWebChat(env.Paths, env.Config, chat); err != nil {
 		t.Fatal(err)
 	}
 
-	fs := newFakeSource()
-	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
+	gen := &spinetest.FakeGenerator{Fn: func(req llm.Request) (llm.Response, error) {
 		if req.TaskName != "extract_episode" {
 			t.Fatalf("unexpected task %s", req.TaskName)
 		}
@@ -235,14 +213,11 @@ func TestWebChatUnpinnedDomainRoutesByContent(t *testing.T) {
 		return llm.Response{RawJSON: []byte(body), ModelID: "test-model"}, nil
 	}}
 
-	res, err := compile.Run(t.Context(), paths, cfg, compile.Options{Reader: fs, Generator: gen, NowMs: now})
+	res, err := compile.Run(t.Context(), env.Paths, env.Config, compile.Options{Reader: spinetest.NewFakeSource(), Generator: gen, NowMs: now})
 	if err != nil || res.EpisodesCompiled != 1 || res.NotesInserted != 2 {
 		t.Fatalf("compile failed: res=%+v err=%v", res, err)
 	}
-
-	r := spine.NewReader(paths, cfg)
-	defer r.Close()
-	st, err := r.LoadState(t.Context(), now)
+	st, err := env.Reader().LoadState(t.Context(), now)
 	if err != nil || len(st.EventNotes) != 2 {
 		t.Fatalf("state=%+v err=%v", st, err)
 	}
@@ -251,7 +226,7 @@ func TestWebChatUnpinnedDomainRoutesByContent(t *testing.T) {
 		byTitle[n.Title] = n.Domain
 	}
 	if byTitle["监控迁移"] != "work" {
-		t.Fatalf("expected work note to preserve domain='work' without clamping to 'life', got %q", byTitle["监控迁移"])
+		t.Fatalf("expected work note to preserve domain='work', got %q", byTitle["监控迁移"])
 	}
 	if byTitle["未知域回退"] != "life" {
 		t.Fatalf("expected unknown domain to fall back to session default 'life', got %q", byTitle["未知域回退"])
@@ -260,17 +235,16 @@ func TestWebChatUnpinnedDomainRoutesByContent(t *testing.T) {
 
 func TestWebChatBackfillTailRewriteRetractsStalePhysicalLineNote(t *testing.T) {
 	t.Parallel()
-	paths, cfg := setupTestEnv(t)
-	cfg.EnableTrunk = false
-	cfg.EnableSelfIteration = false
+	env := newCompileEnv(t)
+	env.Config.EnableTrunk = false
+	env.Config.EnableSelfIteration = false
 	const now int64 = 1796500000000
-	cfg.WebAccounts = []config.WebAccount{{Provider: "chatgpt", AccountKey: "main", Scope: "workspace:general", Domain: "work"}}
+	env.Config.WebAccounts = []config.WebAccount{{Provider: "chatgpt", AccountKey: "main", Scope: "workspace:general", Domain: "work"}}
 
 	const prefixAnchor = "jsonl://chatgpt/main/backfill.jsonl#L2"
 	const tailAnchor = "jsonl://chatgpt/main/backfill.jsonl#L1"
 
-	// Step 1: Write seq=40 first so it occupies physical line #L1.
-	if _, err := source.SyncWebChat(paths, cfg, source.WebChat{
+	if _, err := source.SyncWebChat(env.Paths, env.Config, source.WebChat{
 		WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "main", ConversationID: "backfill", UpdatedAtMs: now - 3600000},
 		Messages: []source.WebMessage{
 			{ID: "m40", Seq: 40, GlobalSeq: true, Role: "user", Text: "今天定下来先记录这条尾段物理首行决策，稍后可能被静默覆盖。", TimeMs: now - 3600000},
@@ -279,8 +253,6 @@ func TestWebChatBackfillTailRewriteRetractsStalePhysicalLineNote(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Step 2: Backfill seq=0..39 onto physical lines #L2..#L41.
-	// orderWebMessages sorts seq=0..39 as logical IDs 1..40 (chunk 0) and seq=40 (#L1) as logical ID 41 (chunk 1).
 	backfill := make([]source.WebMessage, 40)
 	backfill[0] = source.WebMessage{ID: "m0", Seq: 0, GlobalSeq: true, Role: "user", Text: "早前定下来保留完整历史前缀内容，避免回填后重复提取。", TimeMs: now - 7200000}
 	for i := 1; i < 40; i++ {
@@ -290,16 +262,16 @@ func TestWebChatBackfillTailRewriteRetractsStalePhysicalLineNote(t *testing.T) {
 		}
 		backfill[i] = source.WebMessage{ID: source.WebID(fmt.Sprintf("m%d", i)), Seq: int64(i), GlobalSeq: true, Role: role, Text: fmt.Sprintf("turn-%d", i), TimeMs: now - 7200000 + int64(i)*1000}
 	}
-	if _, err := source.SyncWebChat(paths, cfg, source.WebChat{
+	if _, err := source.SyncWebChat(env.Paths, env.Config, source.WebChat{
 		WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "main", ConversationID: "backfill", UpdatedAtMs: now - 3500000},
 		Messages:    backfill,
 	}); err != nil {
 		t.Fatal(err)
 	}
 
-	fs := newFakeSource()
+	fs := spinetest.NewFakeSource()
 	extractCalls := 0
-	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
+	gen := &spinetest.FakeGenerator{Fn: func(req llm.Request) (llm.Response, error) {
 		if req.TaskName != "extract_episode" {
 			t.Fatalf("unexpected task %s", req.TaskName)
 		}
@@ -312,13 +284,12 @@ func TestWebChatBackfillTailRewriteRetractsStalePhysicalLineNote(t *testing.T) {
 		return llm.Response{RawJSON: []byte(body), ModelID: "test-model"}, nil
 	}}
 
-	res1, err := compile.Run(t.Context(), paths, cfg, compile.Options{Reader: fs, Generator: gen, NowMs: now})
+	res1, err := compile.Run(t.Context(), env.Paths, env.Config, compile.Options{Reader: fs, Generator: gen, NowMs: now})
 	if err != nil || res1.EpisodesCompiled != 2 || res1.NotesInserted != 2 || extractCalls != 2 {
 		t.Fatalf("run 1: res=%+v calls=%d err=%v", res1, extractCalls, err)
 	}
 
-	// Step 3: Rewrite ONLY seq=40 (physical line #L1) in-place to a silent message (below Channel A threshold).
-	if _, err := source.SyncWebChat(paths, cfg, source.WebChat{
+	if _, err := source.SyncWebChat(env.Paths, env.Config, source.WebChat{
 		WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "main", ConversationID: "backfill", UpdatedAtMs: now - 3000000},
 		Messages: []source.WebMessage{
 			{ID: "m40", Seq: 40, GlobalSeq: true, Role: "user", Text: "看看", TimeMs: now - 3000000},
@@ -327,30 +298,18 @@ func TestWebChatBackfillTailRewriteRetractsStalePhysicalLineNote(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	res2, err := compile.Run(t.Context(), paths, cfg, compile.Options{Reader: fs, Generator: gen, NowMs: now + 1000})
-	if err != nil {
+	if _, err := compile.Run(t.Context(), env.Paths, env.Config, compile.Options{Reader: fs, Generator: gen, NowMs: now + 1000}); err != nil {
 		t.Fatalf("run 2: %v", err)
 	}
 	if extractCalls != 2 {
 		t.Fatalf("expected 0 extra extract_episode calls for intact prefix + silent tail, got total=%d", extractCalls)
 	}
 
-	withWriter(t, paths, func(w *store.Writer) {
+	env.WithWriter(func(w *store.Writer) {
 		db := w.DB()
-		var prefixRetracted, tailRetracted int
-		var tailReason, ep0Status, ep1Status string
-		if err := db.QueryRowContext(t.Context(), `SELECT retracted FROM event_notes WHERE title='前缀回填便签'`).Scan(&prefixRetracted); err != nil || prefixRetracted != 0 {
-			t.Fatalf("intact prefix note retracted=%d err=%v", prefixRetracted, err)
-		}
-		if err := db.QueryRowContext(t.Context(), `SELECT retracted, retracted_reason FROM event_notes WHERE title='尾段物理首行便签'`).Scan(&tailRetracted, &tailReason); err != nil || tailRetracted != 1 || tailReason != "source_rewritten" {
-			t.Fatalf("stale JSONL #L1 tail note was not retracted: retracted=%d reason=%q err=%v", tailRetracted, tailReason, err)
-		}
-		if err := db.QueryRowContext(t.Context(), `SELECT status FROM episodes WHERE source_id='jsonl' AND first_seq=0 AND last_seq=39`).Scan(&ep0Status); err != nil || ep0Status != "compiled" {
-			t.Fatalf("ep0 status=%q err=%v", ep0Status, err)
-		}
-		if err := db.QueryRowContext(t.Context(), `SELECT status FROM episodes WHERE source_id='jsonl' AND first_seq=40 AND last_seq=40`).Scan(&ep1Status); err != nil || ep1Status != "skipped_quiet" {
-			t.Fatalf("ep1 status=%q err=%v", ep1Status, err)
-		}
+		checkRow(t, db, `SELECT retracted FROM event_notes WHERE title='前缀回填便签'`, "0")
+		checkRow(t, db, `SELECT retracted, retracted_reason FROM event_notes WHERE title='尾段物理首行便签'`, "1", "source_rewritten")
+		checkRow(t, db, `SELECT status FROM episodes WHERE source_id='jsonl' AND first_seq=0 AND last_seq=39`, "compiled")
+		checkRow(t, db, `SELECT status FROM episodes WHERE source_id='jsonl' AND first_seq=40 AND last_seq=40`, "skipped_quiet")
 	})
-	_ = res2
 }

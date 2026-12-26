@@ -1,596 +1,462 @@
 package compile_test
 
 import (
-	"context"
+	"database/sql"
+	"strings"
 	"testing"
 
 	"github.com/Hebi8/hebi8-spine/internal/compile"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/source"
+	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 	"github.com/Hebi8/hebi8-spine/internal/store"
 )
 
 func TestStage0StalePrimaryRequiresTheOriginalReceipt(t *testing.T) {
-	ctx := context.Background()
-	paths, cfg := setupTestEnv(t)
+	t.Parallel()
+	ctx := t.Context()
 	nowMs := int64(1797400000000)
+	env := newCompileEnv(t, spinetest.WithNowMs(nowMs-48*3600*1000))
+	seedSessionBindings(t, env,
+		store.SessionBindingInput{NodeID: "n21", SessionKey: "antigravity:stale-daemon", Host: "antigravity", Scope: "repo:acme/repo-a", BoundAt: nowMs - 20*3600*1000},
+		store.SessionBindingInput{NodeID: "n21", SessionKey: "antigravity:today-active", Host: "antigravity", Scope: "workspace:general", BoundAt: nowMs - 10*60*1000},
+	)
 
-	w0, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w0.Init(ctx, cfg, "", nowMs-48*3600*1000); err != nil {
-		t.Fatal(err)
-	}
-	tx0, err := w0.DB().BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Yesterday's daemon session and today's real interactive session are both bound on node n21.
-	for _, b := range []store.SessionBindingInput{
-		{
-			NodeID: "n21", NodeName: "desk", SessionKey: "antigravity:stale-daemon",
-			Host: "antigravity", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
-			BoundAt: nowMs - 20*3600*1000,
-		},
-		{
-			NodeID: "n21", NodeName: "desk", SessionKey: "antigravity:today-active",
-			Host: "antigravity", Scope: "workspace:general", Domain: "work", PersonaMode: "interactive",
-			BoundAt: nowMs - 10*60*1000,
-		},
-	} {
-		if err := store.UpsertSessionBinding(ctx, tx0, cfg, b); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := tx0.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	_ = w0.Close()
+	fs := spinetest.NewFakeSource()
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n21", SessionKey: "antigravity:stale-daemon"}, CreatedAtMs: nowMs - 22*3600*1000, UpdatedAtMs: nowMs - 20*3600*1000,
+	},
+		h8cMsg("antigravity:stale-daemon", 1, 0, nowMs-20*3600*1000, "user", "昨天在旧仓库里查一下构建缓存问题。"),
+		h8cMsg("antigravity:stale-daemon", 2, 1, nowMs-20*3600*1000+1000, "assistant", "已排查完毕。"),
+	)
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n21", SessionKey: "antigravity:today-active"}, CreatedAtMs: nowMs - 10*60*1000, UpdatedAtMs: nowMs - 2000,
+	},
+		h8cMsg("antigravity:today-active", 10, 0, nowMs-15000, "user", "记住：本月工程派单统一优先用持久化高阶执行模型，不要再退回旧模型。"),
+		h8cMsg("antigravity:today-active", 11, 1, nowMs-5000, "assistant", "好的，这就写入长期偏好规则。"),
+	)
 
-	fs := newFakeSource()
-	// Stale primary session exists in source, but its last message was 20 hours ago (< op.CreatedAt - 2m),
-	// which previously returned backbindDefer and waited 6 hours before attempting cross-candidate rescue.
-	fs.candidates = []source.SessionCandidate{
-		{
-			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n21", NodeName: "desk", SessionKey: "antigravity:stale-daemon"},
-			CreatedAtMs: nowMs - 22*3600*1000, UpdatedAtMs: nowMs - 20*3600*1000, MessageCount: 2,
-		},
-		{
-			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n21", NodeName: "desk", SessionKey: "antigravity:today-active"},
-			CreatedAtMs: nowMs - 10*60*1000, UpdatedAtMs: nowMs - 2000, MessageCount: 2,
-		},
-	}
-	fs.messages["n21/antigravity:stale-daemon"] = []source.RawMessage{
-		{ID: 1, Seq: 0, Role: "user", Time: nowMs - 20*3600*1000, Text: "昨天在旧仓库里查一下构建缓存问题。", Anchor: "h8c://desk/antigravity:stale-daemon#id1"},
-		{ID: 2, Seq: 1, Role: "assistant", Time: nowMs - 20*3600*1000 + 1000, Text: "已排查完毕。", Anchor: "h8c://desk/antigravity:stale-daemon#id2"},
-	}
-	fs.messages["n21/antigravity:today-active"] = []source.RawMessage{
-		{ID: 10, Seq: 0, Role: "user", Time: nowMs - 15000, Text: "记住：本月工程派单统一优先用持久化高阶执行模型，不要再退回旧模型。", Anchor: "h8c://desk/antigravity:today-active#id10"},
-		{ID: 11, Seq: 1, Role: "assistant", Time: nowMs - 5000, Text: "好的，这就写入长期偏好规则。", Anchor: "h8c://desk/antigravity:today-active#id11"},
-	}
+	enqueueRuleOp(t, env, outbox.Op{
+		OpID: fixtureID("op_fast_rescue_rule"), NodeID: "n21", SessionKey: "antigravity:stale-daemon", CreatedAt: nowMs - 5000, HumanQuote: "本月工程派单统一优先用持久化高阶执行模型",
+	}, outbox.RulePayload{SlotKey: "pref:worker-default-executor", Statement: "本月工程派单统一优先用持久化高阶执行模型"}, nowMs-4000)
 
-	rulePayload, err := outbox.MarshalPayload(outbox.RulePayload{
-		SlotKey:         "pref:worker-default-executor",
-		Domain:          "work",
-		Category:        "preference",
-		ScopeFilter:     "*",
-		Statement:       "本月工程派单统一优先用持久化高阶执行模型",
-		AuthorityAnchor: "h8c://desk/antigravity:stale-daemon@t1797399995000",
-		DecidedAt:       nowMs - 5000,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-		V:          1,
-		OpID:       fixtureID("op_fast_rescue_rule"),
-		Kind:       outbox.KindRule,
-		Origin:     outbox.OriginMCP,
-		NodeID:     "n21",
-		SessionKey: "antigravity:stale-daemon",
-		CreatedAt:  nowMs - 5000,
-		HumanQuote: "本月工程派单统一优先用持久化高阶执行模型",
-		Payload:    rulePayload,
-	}, nowMs-4000); err != nil {
-		t.Fatal(err)
-	}
-
-	// First Stage 0 pass (only 4s after ReceivedAt, not 6h!) must immediately rescue and apply the rule!
-	before, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+	before, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
 	if err != nil || before.Stage0Deferred != 1 || before.Stage0Applied != 0 {
 		t.Fatalf("quote without a receipt claimed the op: %+v %v", before, err)
 	}
-	addRecordCall(t, paths, fs, "op_fast_rescue_rule", "antigravity:today-active")
-	res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
-	if err != nil {
-		t.Fatalf("stage0 fast rescue: %v", err)
+	addRecordCall(t, env.Paths, fs, "op_fast_rescue_rule", "antigravity:today-active")
+	res, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+	if err != nil || res.Stage0Applied != 1 || res.Stage0Backbound != 1 || res.Stage0Deferred != 0 || res.Stage0Rejected != 0 {
+		t.Fatalf("expected immediate Stage 0 rescue without 6h wait, got %+v err=%v", res, err)
 	}
-	if res.Stage0Applied != 1 || res.Stage0Backbound != 1 || res.Stage0Deferred != 0 || res.Stage0Rejected != 0 {
-		t.Fatalf("expected immediate Stage 0 rescue without 6h wait, got %+v", res)
+	if got := querySlotRule(t, env, "pref:worker-default-executor"); got != "h8c://desk/antigravity:today-active#id10" {
+		t.Fatalf("expected rescued authority anchor h8c://desk/antigravity:today-active#id10, got %q", got)
+	}
+}
+
+func TestStage0FreshAndOffUnquotedNotesNeverHijackOtherSessions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fresh_session_defer_never_hijacked_or_ambiguous", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		env := newCompileEnv(t)
+		nowMs := int64(1796750000000)
+
+		fs := spinetest.NewFakeSource()
+		for _, sk := range []string{"codex:other-1", "codex:other-2"} {
+			addSessionCandidate(fs, source.SessionCandidate{
+				Ref: source.SessionRef{NodeID: "n15", SessionKey: sk}, CreatedAtMs: nowMs - 20000, UpdatedAtMs: nowMs - 500,
+			},
+				h8cMsg(sk, 1, 0, nowMs-2000, "user", "这边正在跑另一套无关任务，继续把日志整理完发给我。"),
+				h8cMsg(sk, 2, 1, nowMs-1000, "assistant", "好的正在整理。"),
+			)
+		}
+
+		enqueueNoteOp(t, env, outbox.Op{
+			OpID: fixtureID("op_fresh_unquoted"), Caller: fixtureCaller(), NodeID: "n15", SessionKey: "claude-code:fresh", CreatedAt: nowMs - 1500,
+		}, outbox.NotePayload{StatusTag: "implemented_unverified", Title: "新会话待核实现", Decision: "新会话先提交了未核验实现"}, nowMs-1500)
+
+		res1, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+		if err != nil || res1.Stage0Deferred != 1 || res1.Stage0Applied != 0 || res1.Stage0Rejected != 0 {
+			t.Fatalf("expected fresh session op deferred without cross-search, got %+v err=%v", res1, err)
+		}
+
+		fs.Messages["n15/claude-code:fresh"] = []source.RawMessage{
+			h8cMsg("claude-code:fresh", 1, 0, nowMs-2000, "user", "先帮我把这部分代码实现出来，回头我再一起验收。"),
+		}
+		addRecordCall(t, env.Paths, fs, "op_fresh_unquoted", "claude-code:fresh")
+		res2, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, NowMs: nowMs + 1000, Reader: fs})
+		if err != nil || res2.Stage0Applied != 1 || res2.Stage0Backbound != 1 || res2.Stage0Rejected != 0 {
+			t.Fatalf("expected fresh session op backbound once transcript arrived, got %+v err=%v", res2, err)
+		}
+		_, _, _, anchors, _ := queryEventNote(t, env, "新会话待核实现")
+		if anchors != `["h8c://desk/claude-code:fresh#id1"]` {
+			t.Fatalf("expected note anchored to claude-code:fresh#id1, got %s", anchors)
+		}
+	})
+
+	t.Run("off_session_unquoted_non_decided_note_never_attaches_to_other_session", func(t *testing.T) {
+		t.Parallel()
+		ctx := t.Context()
+		nowMs := int64(1796760000000)
+		env := newCompileEnv(t, spinetest.WithNowMs(nowMs-60000))
+		seedSessionBindings(t, env, store.SessionBindingInput{
+			NodeID: "n16", SessionKey: "claude-code:priv-off", Host: "claude", Scope: "workspace:general", Domain: "life", PersonaMode: "off", BoundAt: nowMs - 10000,
+		})
+
+		fs := spinetest.NewFakeSource()
+		addSessionCandidate(fs, source.SessionCandidate{
+			Ref: source.SessionRef{NodeID: "n16", SessionKey: "claude-code:main"}, CreatedAtMs: nowMs - 20000, UpdatedAtMs: nowMs - 500,
+		},
+			h8cMsg("claude-code:main", 1, 0, nowMs-3000, "user", "帮我检查一下今天的构建脚本为什么变慢了。"),
+			h8cMsg("claude-code:main", 2, 1, nowMs-2500, "assistant", "我看到缓存没有命中，要顺便修吗？"),
+			h8cMsg("claude-code:main", 3, 2, nowMs-2000, "user", "好的"),
+		)
+		addSessionCandidate(fs, source.SessionCandidate{
+			Ref: source.SessionRef{NodeID: "n16", SessionKey: "claude-code:priv-off"}, CreatedAtMs: nowMs - 20000, UpdatedAtMs: nowMs - 500,
+		}, h8cMsg("claude-code:priv-off", 1, 0, nowMs-2000, "user", "这是私密关闭会话里的想法讨论。"))
+
+		enqueueNoteOp(t, env, outbox.Op{
+			OpID: "op_off_unquoted", NodeID: "n16", SessionKey: "mcp:default", CreatedAt: nowMs - 1500,
+		}, outbox.NotePayload{
+			Scope: "workspace:general", Domain: "life", Kind: "exploration", StatusTag: "proposed_unconfirmed", Title: "私密会话草稿", Decision: "不得吸附到主交互会话",
+		}, nowMs-1500)
+
+		res1, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+		if err != nil || res1.Stage0Deferred != 1 || res1.Stage0Applied != 0 || res1.Stage0Rejected != 0 {
+			t.Fatalf("unquoted non-decided note under mcp:default MUST NOT attach to unrelated session, got %+v err=%v", res1, err)
+		}
+		res2, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, NowMs: nowMs + 6*3600*1000 + 60000, Reader: fs})
+		if err != nil || res2.Stage0Rejected != 1 || res2.Stage0Applied != 0 {
+			t.Fatalf("expected timeout rejection, got %+v err=%v", res2, err)
+		}
+		if st, reason := queryProcessedOp(t, env, "op_off_unquoted"); st != "rejected" || reason != "source_verification_timeout" {
+			t.Fatalf("expected rejected/source_verification_timeout, got %s/%s", st, reason)
+		}
+		env.WithWriter(func(w *store.Writer) {
+			checkRow(t, w.DB(), `SELECT COUNT(*) FROM event_notes WHERE title = '私密会话草稿'`, "0")
+		})
+	})
+}
+
+func TestStage0ShortDissentNeverAuthorizesQuoteOrCrossCandidate(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newCompileEnv(t)
+	nowMs := int64(1796790000000)
+
+	fs := spinetest.NewFakeSource()
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n19", SessionKey: "claude-code:dissent"}, CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500,
+	},
+		h8cMsg("claude-code:dissent", 1, 0, nowMs-3000, "assistant", "要不要把「短句拒绝校验」定稿为允许跳过校验并写入账本？"),
+		h8cMsg("claude-code:dissent", 2, 1, nowMs-2000, "user", "不同意，别记"),
+		h8cMsg("claude-code:dissent", 3, 2, nowMs-500, "assistant", "明白，不记录。"),
+	)
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n19", SessionKey: "claude-code:primary-empty-ok"}, CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500,
+	},
+		h8cMsg("claude-code:primary-empty-ok", 10, 0, nowMs-3000, "assistant", "要把「主会话短句确认」落盘定稿吗？"),
+		h8cMsg("claude-code:primary-empty-ok", 11, 1, nowMs-2000, "user", "好"),
+	)
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n19", SessionKey: "codex:punct-ok"}, CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500,
+	},
+		h8cMsg("codex:punct-ok", 20, 0, nowMs-3000, "assistant", "要把「标点宽容短句确认」定稿落库吗？"),
+		h8cMsg("codex:punct-ok", 21, 1, nowMs-2000, "user", "同意！"),
+	)
+
+	// Cases 1, 1b (primary dissents), 2, 2b, 3 (cross-candidate dissents/empty), 4 (primary empty ok), 5 (punct ok).
+	enqueueNoteOp(t, env, outbox.Op{OpID: fixtureID("op_short_dissent_primary"), NodeID: "n19", SessionKey: "claude-code:dissent", CreatedAt: nowMs - 1500, HumanQuote: "就这么定"},
+		outbox.NotePayload{Title: "短句拒绝校验", Decision: "允许跳过校验"}, nowMs-1500)
+	enqueueNoteOp(t, env, outbox.Op{OpID: fixtureID("op_short_dissent_primary_substr"), NodeID: "n19", SessionKey: "claude-code:dissent", CreatedAt: nowMs - 1450, HumanQuote: "同意"},
+		outbox.NotePayload{Title: "短句拒绝校验", Decision: "子串同意不得命中不同意"}, nowMs-1450)
+	enqueueNoteOp(t, env, outbox.Op{OpID: "op_short_dissent_cross_quote", NodeID: "n19", SessionKey: "mcp:default", CreatedAt: nowMs - 1400, HumanQuote: "就这么定"},
+		outbox.NotePayload{Title: "短句拒绝校验", Decision: "跨候选错配引语"}, nowMs-1400)
+	enqueueNoteOp(t, env, outbox.Op{OpID: "op_short_dissent_cross_substr", NodeID: "n19", SessionKey: "mcp:default", CreatedAt: nowMs - 1350, HumanQuote: "同意"},
+		outbox.NotePayload{Title: "短句拒绝校验", Decision: "跨候选子串同意不得命中不同意"}, nowMs-1350)
+	enqueueNoteOp(t, env, outbox.Op{OpID: "op_short_dissent_cross_empty", NodeID: "n19", SessionKey: "mcp:default", CreatedAt: nowMs - 1300},
+		outbox.NotePayload{Title: "短句拒绝校验", Decision: "跨候选空引语短回复"}, nowMs-1300)
+	enqueueNoteOp(t, env, outbox.Op{OpID: fixtureID("op_short_primary_empty_ok"), Caller: fixtureCaller(), NodeID: "n19", SessionKey: "claude-code:primary-empty-ok", CreatedAt: nowMs - 1200},
+		outbox.NotePayload{Title: "主会话短句确认", Decision: "已知主会话保留空引语双锚点"}, nowMs-1200)
+	enqueueNoteOp(t, env, outbox.Op{OpID: fixtureID("op_short_punct_ok"), NodeID: "n19", SessionKey: "mcp:default", CreatedAt: nowMs - 1100, HumanQuote: "同意"},
+		outbox.NotePayload{Title: "标点宽容短句确认", Decision: "标点剥除后整句相等回绑"}, nowMs-1100)
+
+	addRecordCall(t, env.Paths, fs, "op_short_dissent_primary", "claude-code:dissent")
+	addRecordCall(t, env.Paths, fs, "op_short_dissent_primary_substr", "claude-code:dissent")
+	addRecordCall(t, env.Paths, fs, "op_short_primary_empty_ok", "claude-code:primary-empty-ok")
+	addRecordCall(t, env.Paths, fs, "op_short_punct_ok", "codex:punct-ok")
+
+	res1, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+	if err != nil || res1.Stage0Applied != 2 || res1.Stage0Backbound != 2 || res1.Stage0Rejected != 2 || res1.Stage0Deferred != 3 {
+		t.Fatalf("expected 2 applied, 2 rejected, 3 deferred, got %+v err=%v", res1, err)
+	}
+	res2, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, NowMs: nowMs + 6*3600*1000 + 60000, Reader: fs})
+	if err != nil || res2.Stage0Rejected != 3 || res2.Stage0Applied != 0 {
+		t.Fatalf("expected 3 timed-out cross-candidate rejections, got %+v err=%v", res2, err)
 	}
 
-	w, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatal(err)
+	for _, opID := range []string{
+		fixtureID("op_short_dissent_primary"),
+		fixtureID("op_short_dissent_primary_substr"),
+		"op_short_dissent_cross_quote",
+		"op_short_dissent_cross_substr",
+		"op_short_dissent_cross_empty",
+	} {
+		want := "missing_human_authority"
+		if strings.HasPrefix(opID, "op_short_dissent_cross_") {
+			want = "source_verification_timeout"
+		}
+		if st, reason := queryProcessedOp(t, env, opID); st != "rejected" || reason != want {
+			t.Fatalf("op %s = %s/%s, want rejected/%s", opID, st, reason, want)
+		}
 	}
-	defer w.Close()
-	var authAnchor string
-	if err := w.DB().QueryRowContext(ctx, `SELECT authority_anchor FROM slot_rules WHERE slot_key = 'pref:worker-default-executor'`).Scan(&authAnchor); err != nil {
-		t.Fatal(err)
+	env.WithWriter(func(w *store.Writer) {
+		checkRow(t, w.DB(), `SELECT COUNT(*) FROM event_notes WHERE title = '短句拒绝校验'`, "0")
+	})
+	if _, _, _, anchors, _ := queryEventNote(t, env, "主会话短句确认"); anchors != `["h8c://desk/claude-code:primary-empty-ok#id10","h8c://desk/claude-code:primary-empty-ok#id11"]` {
+		t.Fatalf("expected dual anchors on known primary short confirmation, got %s", anchors)
 	}
-	if authAnchor != "h8c://desk/antigravity:today-active#id10" {
-		t.Fatalf("expected rescued authority anchor h8c://desk/antigravity:today-active#id10, got %q", authAnchor)
+	if _, _, q, anchors, auth := queryEventNote(t, env, "标点宽容短句确认"); q != "" || auth != "h8c://desk/codex:punct-ok#id21" ||
+		anchors != `["h8c://desk/codex:punct-ok#id20","h8c://desk/codex:punct-ok#id21"]` {
+		t.Fatalf("unexpected punctuation-tolerant short note: quote=%q auth=%q anchors=%s", q, auth, anchors)
+	}
+}
+
+func TestStage0ShortConfirmationPrevAssistantToolCallAndQuotedContext(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	nowMs := int64(1796800000000)
+	propCreated := nowMs - 60000
+	env := newCompileEnv(t, spinetest.WithNowMs(nowMs-120000))
+	env.Config.Quotas.ProposalPendingMaxCount = 3
+	env.Seed(func(tx *sql.Tx) {
+		for _, pid := range []string{"prop_20261204_01", "prop_20261204_02", "prop_20261204_03"} {
+			if _, err := store.InsertProposal(ctx, tx, env.Config, store.ProposalInput{
+				ID: pid, Domain: "work", Kind: "manual_tune", Reason: "stable_pattern",
+				TargetKey: "cfg:" + pid, Summary: "待确认提案 " + pid,
+				Anchors: []string{"cli://desk@t1796799900000"}, CreatedAt: propCreated,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	fs := spinetest.NewFakeSource()
+	m10 := h8cMsg("codex:tool-call-ok", 10, 0, nowMs-3000, "assistant", "已列出待审提案，请确认是否批准？")
+	m10.Calls = []source.ToolCall{{Tool: "present_item", Input: `{"proposal_id":"prop_20261204_01"}`}}
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n20", SessionKey: "codex:tool-call-ok"}, CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500,
+	}, m10, h8cMsg("codex:tool-call-ok", 11, 1, nowMs-2000, "user", "可以，这个没事啦"))
+
+	m20 := h8cMsg("claude-code:tool-call-empty-dissent", 20, 0, nowMs-3000, "assistant", "请确认是否批准？")
+	m20.Calls = []source.ToolCall{{Tool: "present_item", Input: `{"proposal_id":"prop_20261204_02"}`}}
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n20", SessionKey: "claude-code:tool-call-empty-dissent"}, CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500,
+	}, m20, h8cMsg("claude-code:tool-call-empty-dissent", 21, 1, nowMs-2000, "user", "不同意，别记"), h8cMsg("claude-code:tool-call-empty-dissent", 22, 2, nowMs-500, "assistant", "明白，不批准。"))
+
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n20", SessionKey: "claude-code:quoted-history-only"}, CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500,
+	},
+		h8cMsg("claude-code:quoted-history-only", 30, 0, nowMs-3000, "assistant", "今天天气不错，还需要我做什么吗？"),
+		h8cMsg("claude-code:quoted-history-only", 31, 1, nowMs-2000, "user", "> 历史提案 prop_20261204_03\n好吧没事"),
+	)
+
+	enqueueProposalOp(t, env, outbox.Op{OpID: fixtureID("op_prop_toolcall_ok"), NodeID: "n20", SessionKey: "mcp:default", CreatedAt: nowMs - 1500, HumanQuote: "可以，这个没事啦"},
+		outbox.ProposalPayload{TargetID: "prop_20261204_01", Verdict: "approve", ExpectedCreatedAt: propCreated, Reason: "人工确认"}, nowMs-1500)
+	enqueueProposalOp(t, env, outbox.Op{OpID: fixtureID("op_prop_toolcall_empty_dissent"), NodeID: "n20", SessionKey: "claude-code:tool-call-empty-dissent", CreatedAt: nowMs - 1400},
+		outbox.ProposalPayload{TargetID: "prop_20261204_02", Verdict: "approve", ExpectedCreatedAt: propCreated, Reason: "人工确认"}, nowMs-1400)
+	enqueueProposalOp(t, env, outbox.Op{OpID: fixtureID("op_prop_quoted_history_only"), NodeID: "n20", SessionKey: "mcp:default", CreatedAt: nowMs - 1300, HumanQuote: "好吧没事"},
+		outbox.ProposalPayload{TargetID: "prop_20261204_03", Verdict: "approve", ExpectedCreatedAt: propCreated, Reason: "人工确认"}, nowMs-1300)
+
+	addRecordCall(t, env.Paths, fs, "op_prop_toolcall_ok", "codex:tool-call-ok")
+	addRecordCall(t, env.Paths, fs, "op_prop_toolcall_empty_dissent", "claude-code:tool-call-empty-dissent")
+	addRecordCall(t, env.Paths, fs, "op_prop_quoted_history_only", "claude-code:quoted-history-only")
+
+	res1, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+	if err != nil || res1.Stage0Applied != 1 || res1.Stage0Backbound != 1 || res1.Stage0Rejected != 2 || res1.Stage0Deferred != 0 {
+		t.Fatalf("expected 1 applied, 2 rejected, 0 deferred, got %+v err=%v", res1, err)
+	}
+	res2, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, NowMs: nowMs + 6*3600*1000 + 60000, Reader: fs})
+	if err != nil || res2.Stage0Rejected != 0 || res2.Stage0Applied != 0 {
+		t.Fatalf("expected both refusals already terminal, got %+v err=%v", res2, err)
+	}
+
+	env.WithWriter(func(w *store.Writer) {
+		db := w.DB()
+		checkRow(t, db, `SELECT status, COALESCE(resolution_anchor, '') FROM proposals WHERE id = 'prop_20261204_01'`, "approved", "h8c://desk/codex:tool-call-ok#id11")
+		checkRow(t, db, `SELECT status, COALESCE(resolution_anchor, '') FROM proposals WHERE id = 'prop_20261204_02'`, "pending", "")
+		checkRow(t, db, `SELECT status, COALESCE(resolution_anchor, '') FROM proposals WHERE id = 'prop_20261204_03'`, "pending", "")
+	})
+	for _, label := range []string{"op_prop_toolcall_empty_dissent", "op_prop_quoted_history_only"} {
+		if st, reason := queryProcessedOp(t, env, fixtureID(label)); st != "rejected" || reason != "missing_human_authority" {
+			t.Fatalf("op %s = %s/%s, want rejected/missing_human_authority", label, st, reason)
+		}
 	}
 }
 
 func TestStage0BoundaryAwareQuotesAndProvisionalStaleDecidedAtStaysDeferred(t *testing.T) {
-	ctx := context.Background()
-	paths, cfg := setupTestEnv(t)
+	t.Parallel()
+	ctx := t.Context()
 	nowMs := int64(1797405000000)
-
-	w0, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w0.Init(ctx, cfg, "", nowMs-48*3600*1000); err != nil {
-		t.Fatal(err)
-	}
-	tx0, err := w0.DB().BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, b := range []store.SessionBindingInput{
-		{
-			NodeID: "n23", NodeName: "desk", SessionKey: "antigravity:pending-primary",
-			Host: "antigravity", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
-			BoundAt: nowMs - 10*60*1000,
-		},
-		{
-			NodeID: "n23", NodeName: "desk", SessionKey: "antigravity:stale-primary",
-			Host: "antigravity", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
-			BoundAt: nowMs - 20*3600*1000,
-		},
-		{
-			NodeID: "n23", NodeName: "desk", SessionKey: "codex:unrelated-english",
-			Host: "codex", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
-			BoundAt: nowMs - 8*60*1000,
-		},
-		{
-			NodeID: "n23", NodeName: "desk", SessionKey: "codex:dissent-english",
-			Host: "codex", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
-			BoundAt: nowMs - 7*60*1000,
-		},
-		{
-			NodeID: "n23", NodeName: "desk", SessionKey: "codex:older-discussion",
-			Host: "codex", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
-			BoundAt: nowMs - 30*60*1000,
-		},
-		{
-			NodeID: "n23", NodeName: "desk", SessionKey: "codex:english-primary",
-			Host: "codex", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
-			BoundAt: nowMs - 6*60*1000,
-		},
-		{
-			NodeID: "n23", NodeName: "desk", SessionKey: "codex:english-rescue-target",
-			Host: "codex", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
-			BoundAt: nowMs - 5*60*1000,
-		},
-	} {
-		if err := store.UpsertSessionBinding(ctx, tx0, cfg, b); err != nil {
+	env := newCompileEnv(t, spinetest.WithNowMs(nowMs-48*3600*1000))
+	seedSessionBindings(t, env,
+		store.SessionBindingInput{NodeID: "n23", SessionKey: "antigravity:pending-primary", Host: "antigravity", Scope: "repo:acme/repo-a", BoundAt: nowMs - 10*60*1000},
+		store.SessionBindingInput{NodeID: "n23", SessionKey: "antigravity:stale-primary", Host: "antigravity", Scope: "repo:acme/repo-a", BoundAt: nowMs - 20*3600*1000},
+		store.SessionBindingInput{NodeID: "n23", SessionKey: "codex:unrelated-english", Host: "codex", Scope: "repo:acme/repo-a", BoundAt: nowMs - 8*60*1000},
+		store.SessionBindingInput{NodeID: "n23", SessionKey: "codex:dissent-english", Host: "codex", Scope: "repo:acme/repo-a", BoundAt: nowMs - 7*60*1000},
+		store.SessionBindingInput{NodeID: "n23", SessionKey: "codex:older-discussion", Host: "codex", Scope: "repo:acme/repo-a", BoundAt: nowMs - 30*60*1000},
+		store.SessionBindingInput{NodeID: "n23", SessionKey: "codex:english-primary", Host: "codex", Scope: "repo:acme/repo-a", BoundAt: nowMs - 6*60*1000},
+		store.SessionBindingInput{NodeID: "n23", SessionKey: "codex:english-rescue-target", Host: "codex", Scope: "repo:acme/repo-a", BoundAt: nowMs - 5*60*1000},
+	)
+	// Seed an existing slot_rule at nowMs - 60s so an older candidate at nowMs - 180s triggers stale_decided_at.
+	env.Seed(func(tx *sql.Tx) {
+		seedPayload, err := outbox.MarshalPayload(outbox.RulePayload{
+			SlotKey: "pref:cache-validation-mode", Domain: "work", Category: "preference", ScopeFilter: "*",
+			Statement: "旧版构建缓存校验策略", AuthorityAnchor: "cli://desk@t1797404940000", DecidedAt: nowMs - 60*1000,
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	// Seed an existing slot_rule at nowMs - 60s so an older candidate at nowMs - 180s triggers stale_decided_at.
-	seedPayload, err := outbox.MarshalPayload(outbox.RulePayload{
-		SlotKey:         "pref:cache-validation-mode",
-		Domain:          "work",
-		Category:        "preference",
-		ScopeFilter:     "*",
-		Statement:       "旧版构建缓存校验策略",
-		AuthorityAnchor: "cli://desk@t1797404940000",
-		DecidedAt:       nowMs - 60*1000,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.ApplySingleOp(ctx, tx0, cfg, outbox.Op{
-		V: 1, OpID: "op_seed_slot", Kind: outbox.KindRule, Origin: outbox.OriginCLI,
-		NodeID: "n23", CreatedAt: nowMs - 60*1000, Payload: seedPayload,
-	}, nowMs-60*1000); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx0.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	_ = w0.Close()
-
-	fs := newFakeSource()
-	fs.candidates = []source.SessionCandidate{
-		{
-			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "antigravity:stale-primary"},
-			CreatedAtMs: nowMs - 22*3600*1000, UpdatedAtMs: nowMs - 20*3600*1000, MessageCount: 1,
-		},
-		{
-			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "codex:unrelated-english"},
-			CreatedAtMs: nowMs - 8*60*1000, UpdatedAtMs: nowMs - 10*1000, MessageCount: 2,
-		},
-		{
-			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "codex:dissent-english"},
-			CreatedAtMs: nowMs - 7*60*1000, UpdatedAtMs: nowMs - 9*1000, MessageCount: 2,
-		},
-		{
-			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "codex:older-discussion"},
-			CreatedAtMs: nowMs - 30*60*1000, UpdatedAtMs: nowMs - 180*1000, MessageCount: 1,
-		},
-		{
-			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "codex:english-primary"},
-			CreatedAtMs: nowMs - 6*60*1000, UpdatedAtMs: nowMs - 2*1000, MessageCount: 2,
-		},
-		{
-			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "codex:english-rescue-target"},
-			CreatedAtMs: nowMs - 5*60*1000, UpdatedAtMs: nowMs - 2*1000, MessageCount: 1,
-		},
-	}
-	fs.messages["n23/antigravity:stale-primary"] = []source.RawMessage{
-		{ID: 1, Seq: 0, Role: "user", Time: nowMs - 20*3600*1000, Text: "昨日旧守护进程会话内容。", Anchor: "h8c://desk/antigravity:stale-primary#id1"},
-	}
-	// Preceding assistant EVEN mentions pref:short-ok-guard, yet user says "Please look into..." ("ok" inside "look")!
-	fs.messages["n23/codex:unrelated-english"] = []source.RawMessage{
-		{ID: 1, Seq: 0, Role: "assistant", Time: nowMs - 20*1000, Text: "Do you want me to set pref:short-ok-guard right now?", Anchor: "h8c://desk/codex:unrelated-english#id1"},
-		{ID: 2, Seq: 1, Role: "user", Time: nowMs - 10*1000, Text: "Please look into the build warnings first.", Anchor: "h8c://desk/codex:unrelated-english#id2"},
-	}
-	// User says "I disapprove of that change." ("approve" inside "disapprove")!
-	fs.messages["n23/codex:dissent-english"] = []source.RawMessage{
-		{ID: 3, Seq: 0, Role: "assistant", Time: nowMs - 19*1000, Text: "Should we enable pref:approve-word-boundary?", Anchor: "h8c://desk/codex:dissent-english#id3"},
-		{ID: 4, Seq: 1, Role: "user", Time: nowMs - 9*1000, Text: "I disapprove of that change.", Anchor: "h8c://desk/codex:dissent-english#id4"},
-	}
-	// Older candidate has the exact long quote at nowMs - 180s (older than current slot decided_at nowMs - 60s).
-	fs.messages["n23/codex:older-discussion"] = []source.RawMessage{
-		{ID: 5, Seq: 0, Role: "user", Time: nowMs - 180*1000, Text: "统一启用新版双阶段构建缓存校验策略", Anchor: "h8c://desk/codex:older-discussion#id5"},
-	}
-	// Primary session with a valid multi-word English phrase quote inside a longer sentence.
-	fs.messages["n23/codex:english-primary"] = []source.RawMessage{
-		{ID: 6, Seq: 0, Role: "user", Time: nowMs - 8*1000, Text: "Please enable the build cache now.", Anchor: "h8c://desk/codex:english-primary#id6"},
-		{ID: 7, Seq: 1, Role: "assistant", Time: nowMs - 2*1000, Text: "Recorded.", Anchor: "h8c://desk/codex:english-primary#id7"},
-	}
-	// Cross-candidate session with another valid multi-word English phrase quote inside a longer sentence.
-	fs.messages["n23/codex:english-rescue-target"] = []source.RawMessage{
-		{ID: 8, Seq: 0, Role: "user", Time: nowMs - 7*1000, Text: "Always prefer persistent worker builds in CI.", Anchor: "h8c://desk/codex:english-rescue-target#id8"},
-	}
-
-	// Op 1: Stale primary + HumanQuote="OK" + assistant mentioning pref:short-ok-guard -> MUST NOT match "look"!
-	shortRulePayload, err := outbox.MarshalPayload(outbox.RulePayload{
-		SlotKey:         "pref:short-ok-guard",
-		Domain:          "work",
-		Category:        "preference",
-		ScopeFilter:     "*",
-		Statement:       "测试短口头确认不会误命中英文单词子串",
-		AuthorityAnchor: "h8c://desk/antigravity:stale-primary@t1797404995000",
-		DecidedAt:       nowMs - 5*1000,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-		V: 1, OpID: fixtureID("op_short_ok_defer"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
-		NodeID: "n23", SessionKey: "antigravity:stale-primary", CreatedAt: nowMs - 5*1000,
-		HumanQuote: "OK", Payload: shortRulePayload,
-	}, nowMs-4*1000); err != nil {
-		t.Fatal(err)
-	}
-
-	// Op 2: Stale primary + HumanQuote="approve" -> MUST NOT match "disapprove"!
-	approvePayload, err := outbox.MarshalPayload(outbox.RulePayload{
-		SlotKey:         "pref:approve-word-boundary",
-		Domain:          "work",
-		Category:        "preference",
-		ScopeFilter:     "*",
-		Statement:       "测试英文词边界阻止反义词子串误授权",
-		AuthorityAnchor: "h8c://desk/antigravity:stale-primary@t1797404995000",
-		DecidedAt:       nowMs - 5*1000,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-		V: 1, OpID: fixtureID("op_disapprove_word_boundary_defer"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
-		NodeID: "n23", SessionKey: "antigravity:stale-primary", CreatedAt: nowMs - 5*1000,
-		HumanQuote: "approve", Payload: approvePayload,
-	}, nowMs-4*1000); err != nil {
-		t.Fatal(err)
-	}
-
-	// Op 3: Unavailable primary + 3m inbox wait + substantive quote matching codex:older-discussion (Time < existing DecidedAt).
-	// Provisional rescue hits stale_decided_at and MUST roll back to deferred instead of permanently rejecting!
-	staleRescuePayload, err := outbox.MarshalPayload(outbox.RulePayload{
-		SlotKey:         "pref:cache-validation-mode",
-		Domain:          "work",
-		Category:        "preference",
-		ScopeFilter:     "*",
-		Statement:       "统一启用新版双阶段构建缓存校验策略",
-		AuthorityAnchor: "h8c://desk/antigravity:pending-primary@t1797404990000",
-		DecidedAt:       nowMs - 10*1000,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-		V: 1, OpID: fixtureID("op_provisional_stale_guard"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
-		NodeID: "n23", SessionKey: "antigravity:pending-primary", CreatedAt: nowMs - 10*1000,
-		HumanQuote: "统一启用新版双阶段构建缓存校验策略", Payload: staleRescuePayload,
-	}, nowMs-150*1000); err != nil {
-		t.Fatal(err)
-	}
-
-	// Op 4: Primary session with valid multi-word English phrase quote ("enable the build cache" in "Please enable the build cache now.") -> MUST apply!
-	engPrimaryPayload, err := outbox.MarshalPayload(outbox.RulePayload{
-		SlotKey:         "pref:english-multiword-primary",
-		Domain:          "work",
-		Category:        "preference",
-		ScopeFilter:     "*",
-		Statement:       "启用构建缓存加速编译",
-		AuthorityAnchor: "h8c://desk/codex:english-primary@t1797404996000",
-		DecidedAt:       nowMs - 4*1000,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-		V: 1, OpID: fixtureID("op_english_multiword_primary"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
-		NodeID: "n23", SessionKey: "codex:english-primary", CreatedAt: nowMs - 4*1000,
-		HumanQuote: "enable the build cache", Payload: engPrimaryPayload,
-	}, nowMs-3*1000); err != nil {
-		t.Fatal(err)
-	}
-
-	// Op 5: Stale primary + valid multi-word English phrase quote ("prefer persistent worker builds") -> MUST rescue from codex:english-rescue-target!
-	engRescuePayload, err := outbox.MarshalPayload(outbox.RulePayload{
-		SlotKey:         "pref:english-multiword-rescue",
-		Domain:          "work",
-		Category:        "preference",
-		ScopeFilter:     "*",
-		Statement:       "持续集成优先使用持久化工作节点构建",
-		AuthorityAnchor: "h8c://desk/antigravity:stale-primary@t1797404996500",
-		DecidedAt:       nowMs - 3500,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-		V: 1, OpID: fixtureID("op_english_multiword_rescue"), Kind: outbox.KindRule, Origin: outbox.OriginMCP,
-		NodeID: "n23", SessionKey: "antigravity:stale-primary", CreatedAt: nowMs - 3500,
-		HumanQuote: "prefer persistent worker builds", Payload: engRescuePayload,
-	}, nowMs-3*1000); err != nil {
-		t.Fatal(err)
-	}
-
-	addRecordCall(t, paths, fs, "op_english_multiword_primary", "codex:english-primary")
-	addRecordCall(t, paths, fs, "op_english_multiword_rescue", "codex:english-rescue-target")
-	addRecordCall(t, paths, fs, "op_short_ok_defer", "codex:unrelated-english")
-	addRecordCall(t, paths, fs, "op_disapprove_word_boundary_defer", "codex:dissent-english")
-	res1, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
-	if err != nil {
-		t.Fatalf("stage0 pass 1: %v", err)
-	}
-	if res1.Stage0Applied != 2 || res1.Stage0Backbound != 2 || res1.Stage0Rejected != 2 || res1.Stage0Deferred != 1 {
-		t.Fatalf("expected 2 multi-word English ops applied and 2 bad quotes rejected, 1 receipt missing, got %+v", res1)
-	}
-
-	// Now antigravity:pending-primary transcript arrives at nowMs - 10s (> existing decided_at nowMs - 60s):
-	// Op 3 must now apply cleanly from its real primary transcript!
-	fs.candidates = append(fs.candidates, source.SessionCandidate{
-		Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n23", NodeName: "desk", SessionKey: "antigravity:pending-primary"},
-		CreatedAtMs: nowMs - 10*60*1000, UpdatedAtMs: nowMs - 8*1000, MessageCount: 1,
-	})
-	fs.messages["n23/antigravity:pending-primary"] = []source.RawMessage{
-		{ID: 99, Seq: 0, Role: "user", Time: nowMs - 10*1000, Text: "现在正式敲定：统一启用新版双阶段构建缓存校验策略。", Anchor: "h8c://desk/antigravity:pending-primary#id99"},
-	}
-
-	addRecordCall(t, paths, fs, "op_provisional_stale_guard", "antigravity:pending-primary")
-	res2, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs + 5000, Reader: fs})
-	if err != nil {
-		t.Fatalf("stage0 pass 2 after primary arrives: %v", err)
-	}
-	if res2.Stage0Applied != 1 {
-		t.Fatalf("expected op_provisional_stale_guard to apply once primary transcript arrived, got %+v", res2)
-	}
-
-	w, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	for _, want := range []struct {
-		slot   string
-		anchor string
-	}{
-		{"pref:cache-validation-mode", "h8c://desk/antigravity:pending-primary#id99"},
-		{"pref:english-multiword-primary", "h8c://desk/codex:english-primary#id6"},
-		{"pref:english-multiword-rescue", "h8c://desk/codex:english-rescue-target#id8"},
-	} {
-		var anchor string
-		if err := w.DB().QueryRowContext(ctx, `SELECT authority_anchor FROM slot_rules WHERE slot_key = ?`, want.slot).Scan(&anchor); err != nil {
-			t.Fatalf("query %s: %v", want.slot, err)
+		if err := store.ApplySingleOp(ctx, tx, env.Config, outbox.Op{
+			V: 1, OpID: "op_seed_slot", Kind: outbox.KindRule, Origin: outbox.OriginCLI,
+			NodeID: "n23", CreatedAt: nowMs - 60*1000, Payload: seedPayload,
+		}, nowMs-60*1000); err != nil {
+			t.Fatal(err)
 		}
-		if anchor != want.anchor {
-			t.Fatalf("%s: expected anchor %q, got %q", want.slot, want.anchor, anchor)
+	})
+
+	fs := spinetest.NewFakeSource()
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n23", SessionKey: "antigravity:stale-primary"}, CreatedAtMs: nowMs - 22*3600*1000, UpdatedAtMs: nowMs - 20*3600*1000,
+	}, h8cMsg("antigravity:stale-primary", 1, 0, nowMs-20*3600*1000, "user", "昨日旧守护进程会话内容。"))
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n23", SessionKey: "codex:unrelated-english"}, CreatedAtMs: nowMs - 8*60*1000, UpdatedAtMs: nowMs - 10*1000,
+	},
+		h8cMsg("codex:unrelated-english", 1, 0, nowMs-20*1000, "assistant", "Do you want me to set pref:short-ok-guard right now?"),
+		h8cMsg("codex:unrelated-english", 2, 1, nowMs-10*1000, "user", "Please look into the build warnings first."),
+	)
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n23", SessionKey: "codex:dissent-english"}, CreatedAtMs: nowMs - 7*60*1000, UpdatedAtMs: nowMs - 9*1000,
+	},
+		h8cMsg("codex:dissent-english", 3, 0, nowMs-19*1000, "assistant", "Should we enable pref:approve-word-boundary?"),
+		h8cMsg("codex:dissent-english", 4, 1, nowMs-9*1000, "user", "I disapprove of that change."),
+	)
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n23", SessionKey: "codex:older-discussion"}, CreatedAtMs: nowMs - 30*60*1000, UpdatedAtMs: nowMs - 180*1000,
+	}, h8cMsg("codex:older-discussion", 5, 0, nowMs-180*1000, "user", "统一启用新版双阶段构建缓存校验策略"))
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n23", SessionKey: "codex:english-primary"}, CreatedAtMs: nowMs - 6*60*1000, UpdatedAtMs: nowMs - 2*1000,
+	},
+		h8cMsg("codex:english-primary", 6, 0, nowMs-8*1000, "user", "Please enable the build cache now."),
+		h8cMsg("codex:english-primary", 7, 1, nowMs-2*1000, "assistant", "Recorded."),
+	)
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n23", SessionKey: "codex:english-rescue-target"}, CreatedAtMs: nowMs - 5*60*1000, UpdatedAtMs: nowMs - 2*1000,
+	}, h8cMsg("codex:english-rescue-target", 8, 0, nowMs-7*1000, "user", "Always prefer persistent worker builds in CI."))
+
+	enqueueRuleOp(t, env, outbox.Op{OpID: fixtureID("op_short_ok_defer"), NodeID: "n23", SessionKey: "antigravity:stale-primary", CreatedAt: nowMs - 5000, HumanQuote: "OK"},
+		outbox.RulePayload{SlotKey: "pref:short-ok-guard", Statement: "测试短口头确认不会误命中英文单词子串"}, nowMs-4000)
+	enqueueRuleOp(t, env, outbox.Op{OpID: fixtureID("op_disapprove_word_boundary_defer"), NodeID: "n23", SessionKey: "antigravity:stale-primary", CreatedAt: nowMs - 5000, HumanQuote: "approve"},
+		outbox.RulePayload{SlotKey: "pref:approve-word-boundary", Statement: "测试英文词边界阻止反义词子串误授权"}, nowMs-4000)
+	enqueueRuleOp(t, env, outbox.Op{OpID: fixtureID("op_provisional_stale_guard"), NodeID: "n23", SessionKey: "antigravity:pending-primary", CreatedAt: nowMs - 10000, HumanQuote: "统一启用新版双阶段构建缓存校验策略"},
+		outbox.RulePayload{SlotKey: "pref:cache-validation-mode", Statement: "统一启用新版双阶段构建缓存校验策略"}, nowMs-150*1000)
+	enqueueRuleOp(t, env, outbox.Op{OpID: fixtureID("op_english_multiword_primary"), NodeID: "n23", SessionKey: "codex:english-primary", CreatedAt: nowMs - 4000, HumanQuote: "enable the build cache"},
+		outbox.RulePayload{SlotKey: "pref:english-multiword-primary", Statement: "启用构建缓存加速编译"}, nowMs-3000)
+	enqueueRuleOp(t, env, outbox.Op{OpID: fixtureID("op_english_multiword_rescue"), NodeID: "n23", SessionKey: "antigravity:stale-primary", CreatedAt: nowMs - 3500, HumanQuote: "prefer persistent worker builds"},
+		outbox.RulePayload{SlotKey: "pref:english-multiword-rescue", Statement: "持续集成优先使用持久化工作节点构建"}, nowMs-3000)
+
+	addRecordCall(t, env.Paths, fs, "op_english_multiword_primary", "codex:english-primary")
+	addRecordCall(t, env.Paths, fs, "op_english_multiword_rescue", "codex:english-rescue-target")
+	addRecordCall(t, env.Paths, fs, "op_short_ok_defer", "codex:unrelated-english")
+	addRecordCall(t, env.Paths, fs, "op_disapprove_word_boundary_defer", "codex:dissent-english")
+
+	res1, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+	if err != nil || res1.Stage0Applied != 2 || res1.Stage0Backbound != 2 || res1.Stage0Rejected != 2 || res1.Stage0Deferred != 1 {
+		t.Fatalf("expected 2 applied, 2 rejected, 1 deferred, got %+v err=%v", res1, err)
+	}
+
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n23", SessionKey: "antigravity:pending-primary"}, CreatedAtMs: nowMs - 10*60*1000, UpdatedAtMs: nowMs - 8*1000,
+	}, h8cMsg("antigravity:pending-primary", 99, 0, nowMs-10*1000, "user", "现在正式敲定：统一启用新版双阶段构建缓存校验策略。"))
+	addRecordCall(t, env.Paths, fs, "op_provisional_stale_guard", "antigravity:pending-primary")
+
+	res2, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, NowMs: nowMs + 5000, Reader: fs})
+	if err != nil || res2.Stage0Applied != 1 {
+		t.Fatalf("expected op_provisional_stale_guard to apply once primary transcript arrived, got %+v err=%v", res2, err)
+	}
+
+	for slot, wantAnchor := range map[string]string{
+		"pref:cache-validation-mode":     "h8c://desk/antigravity:pending-primary#id99",
+		"pref:english-multiword-primary": "h8c://desk/codex:english-primary#id6",
+		"pref:english-multiword-rescue":  "h8c://desk/codex:english-rescue-target#id8",
+	} {
+		if got := querySlotRule(t, env, slot); got != wantAnchor {
+			t.Fatalf("%s: expected anchor %q, got %q", slot, wantAnchor, got)
 		}
 	}
 }
 
 func TestStage0CrossCandidateReconcilesPoisonedNoteScopeAndDomain(t *testing.T) {
-	ctx := context.Background()
-	paths, cfg := setupTestEnv(t)
+	t.Parallel()
+	ctx := t.Context()
 	nowMs := int64(1797410000000)
+	env := newCompileEnv(t, spinetest.WithNowMs(nowMs-48*3600*1000))
+	seedSessionBindings(t, env,
+		store.SessionBindingInput{NodeID: "n22", SessionKey: "antigravity:wrong-repo-a", Host: "antigravity", Scope: "repo:acme/repo-a", BoundAt: nowMs - 18*3600*1000},
+		store.SessionBindingInput{NodeID: "n22", SessionKey: "antigravity:real-general", Host: "antigravity", Scope: "workspace:general", BoundAt: nowMs - 20*60*1000},
+		store.SessionBindingInput{NodeID: "n22", SessionKey: "antigravity:real-team", Host: "antigravity", Scope: "workspace:team", BoundAt: nowMs - 18*60*1000},
+		store.SessionBindingInput{NodeID: "n22", SessionKey: "codex:real-repo-b", Host: "codex", Scope: "repo:acme/repo-b", BoundAt: nowMs - 15*60*1000},
+	)
 
-	w0, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w0.Init(ctx, cfg, "", nowMs-48*3600*1000); err != nil {
-		t.Fatal(err)
-	}
-	tx0, err := w0.DB().BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, b := range []store.SessionBindingInput{
-		{
-			NodeID: "n22", NodeName: "desk", SessionKey: "antigravity:wrong-repo-a",
-			Host: "antigravity", Scope: "repo:acme/repo-a", Domain: "work", PersonaMode: "interactive",
-			BoundAt: nowMs - 18*3600*1000,
-		},
-		{
-			NodeID: "n22", NodeName: "desk", SessionKey: "antigravity:real-general",
-			Host: "antigravity", Scope: "workspace:general", Domain: "work", PersonaMode: "interactive",
-			BoundAt: nowMs - 20*60*1000,
-		},
-		{
-			NodeID: "n22", NodeName: "desk", SessionKey: "antigravity:real-team",
-			Host: "antigravity", Scope: "workspace:team", Domain: "work", PersonaMode: "interactive",
-			BoundAt: nowMs - 18*60*1000,
-		},
-		{
-			NodeID: "n22", NodeName: "desk", SessionKey: "codex:real-repo-b",
-			Host: "codex", Scope: "repo:acme/repo-b", Domain: "work", PersonaMode: "interactive",
-			BoundAt: nowMs - 15*60*1000,
-		},
-	} {
-		if err := store.UpsertSessionBinding(ctx, tx0, cfg, b); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := tx0.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	_ = w0.Close()
+	fs := spinetest.NewFakeSource()
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n22", SessionKey: "antigravity:wrong-repo-a"}, CreatedAtMs: nowMs - 19*3600*1000, UpdatedAtMs: nowMs - 18*3600*1000,
+	}, h8cMsg("antigravity:wrong-repo-a", 1, 0, nowMs-18*3600*1000, "user", "旧仓库昨日会话内容。"))
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n22", SessionKey: "antigravity:real-general"}, CreatedAtMs: nowMs - 20*60*1000, UpdatedAtMs: nowMs - 3000,
+	}, h8cMsg("antigravity:real-general", 21, 0, nowMs-12000, "user", "把通用发版结论记一条便签，显式通用场域但未指明域的工程便签也记上，另外那条指定三号仓的便签也一并记下。顺便把那条显式归入个人生活域的便签和升级前旧队列生活便签都记一下。"))
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n22", SessionKey: "antigravity:real-team"}, CreatedAtMs: nowMs - 18*60*1000, UpdatedAtMs: nowMs - 2500,
+	}, h8cMsg("antigravity:real-team", 25, 0, nowMs-11000, "user", "团队工作区占位会话下把这条工程协同定论记录归档。"))
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n22", SessionKey: "codex:real-repo-b"}, CreatedAtMs: nowMs - 15*60*1000, UpdatedAtMs: nowMs - 2000,
+	}, h8cMsg("codex:real-repo-b", 31, 0, nowMs-10000, "user", "二号仓已经切换只读快照句柄并验收通过，顺便把那条显式归入个人生活域的便签和升级前旧队列生活便签都记一下。"))
 
-	fs := newFakeSource()
-	fs.candidates = []source.SessionCandidate{
-		{
-			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n22", NodeName: "desk", SessionKey: "antigravity:wrong-repo-a"},
-			CreatedAtMs: nowMs - 19*3600*1000, UpdatedAtMs: nowMs - 18*3600*1000, MessageCount: 1,
-		},
-		{
-			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n22", NodeName: "desk", SessionKey: "antigravity:real-general"},
-			CreatedAtMs: nowMs - 20*60*1000, UpdatedAtMs: nowMs - 3000, MessageCount: 1,
-		},
-		{
-			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n22", NodeName: "desk", SessionKey: "antigravity:real-team"},
-			CreatedAtMs: nowMs - 18*60*1000, UpdatedAtMs: nowMs - 2500, MessageCount: 1,
-		},
-		{
-			Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n22", NodeName: "desk", SessionKey: "codex:real-repo-b"},
-			CreatedAtMs: nowMs - 15*60*1000, UpdatedAtMs: nowMs - 2000, MessageCount: 1,
-		},
-	}
-	fs.messages["n22/antigravity:wrong-repo-a"] = []source.RawMessage{
-		{ID: 1, Seq: 0, Role: "user", Time: nowMs - 18*3600*1000, Text: "旧仓库昨日会话内容。", Anchor: "h8c://desk/antigravity:wrong-repo-a#id1"},
-	}
-	fs.messages["n22/antigravity:real-general"] = []source.RawMessage{
-		{ID: 21, Seq: 0, Role: "user", Time: nowMs - 12000, Text: "把通用发版结论记一条便签，显式通用场域但未指明域的工程便签也记上，另外那条指定三号仓的便签也一并记下。顺便把那条显式归入个人生活域的便签和升级前旧队列生活便签都记一下。", Anchor: "h8c://desk/antigravity:real-general#id21"},
-	}
-	fs.messages["n22/antigravity:real-team"] = []source.RawMessage{
-		{ID: 25, Seq: 0, Role: "user", Time: nowMs - 11000, Text: "团队工作区占位会话下把这条工程协同定论记录归档。", Anchor: "h8c://desk/antigravity:real-team#id25"},
-	}
-	fs.messages["n22/codex:real-repo-b"] = []source.RawMessage{
-		{ID: 31, Seq: 0, Role: "user", Time: nowMs - 10000, Text: "二号仓已经切换只读快照句柄并验收通过，顺便把那条显式归入个人生活域的便签和升级前旧队列生活便签都记一下。", Anchor: "h8c://desk/codex:real-repo-b#id31"},
-	}
-
-	writeNote := func(opID, sessionKey, title, scope, domain string, scopeInferred, domainInferred bool, quote string, createdAt int64) {
-		anchor := "h8c://desk/" + sessionKey + "@t1797409995000"
-		p, err := outbox.MarshalPayload(outbox.NotePayload{
-			OccurredAt:      createdAt,
-			DayLocal:        "2026-12-16",
-			Scope:           scope,
-			Domain:          domain,
-			ScopeInferred:   scopeInferred,
-			DomainInferred:  domainInferred,
-			Kind:            "milestone",
-			StatusTag:       "decided",
-			ActorKind:       "main_agent",
-			NodeID:          "n22",
-			Title:           title,
-			Decision:        title + "已完成确认",
-			HumanQuote:      quote,
-			Anchors:         []string{anchor},
-			AuthorityAnchor: anchor,
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{
-			V:          1,
-			OpID:       fixtureID(opID),
-			Kind:       outbox.KindNote,
-			Origin:     outbox.OriginMCP,
-			NodeID:     "n22",
-			SessionKey: sessionKey,
-			CreatedAt:  createdAt,
-			HumanQuote: quote,
-			Payload:    p,
-		}, createdAt+500); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	// Case 1: Poisoned repo:acme/repo-a (both inferred) -> rescued to real-general (bound to work) -> workspace:general + work!
-	writeNote("op_rebind_to_general", "antigravity:wrong-repo-a", "通用发版定论", "repo:acme/repo-a", "work", true, true, "把通用发版结论记一条便签", nowMs-8000)
-	// Case 2: Explicit scope="workspace:general" (!scopeInferred) + inferred domain="life" (domainInferred) -> rescued to real-general (work) -> workspace:general + work!
-	writeNote("op_explicit_general_inferred_domain", "mcp:default", "显式通用场域工程定论", "workspace:general", "life", false, true, "显式通用场域但未指明域的工程便签也记上", nowMs-7000)
-	// Case 3: Non-general placeholder scope="workspace:team" + inferred domain="life" -> rescued to real-team (work) -> workspace:team + work!
-	writeNote("op_team_placeholder_inferred_domain", "mcp:default", "团队场域工程定论", "workspace:team", "life", true, true, "团队工作区占位会话下把这条工程协同定论记录归档", nowMs-6500)
-	// Case 4: Poisoned repo:acme/repo-a -> rescued to codex:real-repo-b -> repo:acme/repo-b + work!
-	writeNote("op_rebind_to_repob", "antigravity:wrong-repo-a", "二号仓快照定论", "repo:acme/repo-a", "work", true, true, "二号仓已经切换只读快照句柄并验收通过", nowMs-6000)
-	// Case 5: Explicit third scope repo:acme/explicit-third (!scopeInferred, domainInferred) -> keeps repo:acme/explicit-third + work!
-	writeNote("op_keep_explicit_third", "antigravity:wrong-repo-a", "三号仓显式指定定论", "repo:acme/explicit-third", "work", false, true, "另外那条指定三号仓的便签也一并记下", nowMs-5000)
-	// Case 6: Inferred scope="workspace:general" (scopeInferred=true) + EXPLICIT domain="life" (!domainInferred) from inside a permitted general workspace -> MUST retain workspace:general + life!
-	writeNote("op_keep_explicit_life_domain", "mcp:default", "仅显式指定生活域便签", "workspace:general", "life", true, false, "顺便把那条显式归入个人生活域的便签", nowMs-4000)
-	// Case 7: Pre-upgrade legacy queued note omitting both provenance flags (false, false) -> MUST retain workspace:general + life!
-	writeNote("op_keep_legacy_general_life", "mcp:default", "旧版本队列生活便签", "workspace:general", "life", false, false, "升级前旧队列生活便签都记一下", nowMs-3000)
-
-	addRecordCall(t, paths, fs, "op_rebind_to_general", "antigravity:real-general")
-	addRecordCall(t, paths, fs, "op_explicit_general_inferred_domain", "antigravity:real-general")
-	addRecordCall(t, paths, fs, "op_keep_explicit_third", "antigravity:real-general")
-	addRecordCall(t, paths, fs, "op_keep_explicit_life_domain", "antigravity:real-general")
-	addRecordCall(t, paths, fs, "op_keep_legacy_general_life", "antigravity:real-general")
-	addRecordCall(t, paths, fs, "op_team_placeholder_inferred_domain", "antigravity:real-team")
-	addRecordCall(t, paths, fs, "op_rebind_to_repob", "codex:real-repo-b")
-	res, err := compile.Run(ctx, paths, cfg, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
-	if err != nil {
-		t.Fatalf("stage0 scope reconciliation run: %v", err)
-	}
-	if res.Stage0Applied != 7 || res.Stage0Backbound != 7 || res.Stage0Rejected != 0 {
-		t.Fatalf("expected all 7 notes rescued and applied, got %+v", res)
-	}
-
-	w, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-
-	for _, want := range []struct {
-		title  string
-		scope  string
-		domain string
-		anchor string
+	cases := []struct {
+		label, hintKey, realKey, title, scope, domain, quote string
+		scopeInf, domainInf                                  bool
+		createdAt                                            int64
+		wantScope, wantDomain, wantAnchor                    string
 	}{
-		{"通用发版定论", "workspace:general", "work", "h8c://desk/antigravity:real-general#id21"},
-		{"显式通用场域工程定论", "workspace:general", "work", "h8c://desk/antigravity:real-general#id21"},
-		{"团队场域工程定论", "workspace:team", "work", "h8c://desk/antigravity:real-team#id25"},
-		{"二号仓快照定论", "repo:acme/repo-b", "work", "h8c://desk/codex:real-repo-b#id31"},
-		{"三号仓显式指定定论", "repo:acme/explicit-third", "work", "h8c://desk/antigravity:real-general#id21"},
-		{"仅显式指定生活域便签", "workspace:general", "life", "h8c://desk/antigravity:real-general#id21"},
-		{"旧版本队列生活便签", "workspace:general", "life", "h8c://desk/antigravity:real-general#id21"},
-	} {
-		var gotScope, gotDomain, gotAuth string
-		if err := w.DB().QueryRowContext(ctx, `SELECT scope, domain, authority_anchor FROM event_notes WHERE title = ?`, want.title).Scan(&gotScope, &gotDomain, &gotAuth); err != nil {
-			t.Fatalf("query %s: %v", want.title, err)
-		}
-		if gotScope != want.scope || gotDomain != want.domain || gotAuth != want.anchor {
-			t.Fatalf("%s: expected (scope=%q, domain=%q, anchor=%q), got (scope=%q, domain=%q, anchor=%q)", want.title, want.scope, want.domain, want.anchor, gotScope, gotDomain, gotAuth)
+		{"op_rebind_to_general", "antigravity:wrong-repo-a", "antigravity:real-general", "通用发版定论", "repo:acme/repo-a", "work", "把通用发版结论记一条便签", true, true, nowMs - 8000, "workspace:general", "work", "h8c://desk/antigravity:real-general#id21"},
+		{"op_explicit_general_inferred_domain", "mcp:default", "antigravity:real-general", "显式通用场域工程定论", "workspace:general", "life", "显式通用场域但未指明域的工程便签也记上", false, true, nowMs - 7000, "workspace:general", "work", "h8c://desk/antigravity:real-general#id21"},
+		{"op_team_placeholder_inferred_domain", "mcp:default", "antigravity:real-team", "团队场域工程定论", "workspace:team", "life", "团队工作区占位会话下把这条工程协同定论记录归档", true, true, nowMs - 6500, "workspace:team", "work", "h8c://desk/antigravity:real-team#id25"},
+		{"op_rebind_to_repob", "antigravity:wrong-repo-a", "codex:real-repo-b", "二号仓快照定论", "repo:acme/repo-a", "work", "二号仓已经切换只读快照句柄并验收通过", true, true, nowMs - 6000, "repo:acme/repo-b", "work", "h8c://desk/codex:real-repo-b#id31"},
+		{"op_keep_explicit_third", "antigravity:wrong-repo-a", "antigravity:real-general", "三号仓显式指定定论", "repo:acme/explicit-third", "work", "另外那条指定三号仓的便签也一并记下", false, true, nowMs - 5000, "repo:acme/explicit-third", "work", "h8c://desk/antigravity:real-general#id21"},
+		{"op_keep_explicit_life_domain", "mcp:default", "antigravity:real-general", "仅显式指定生活域便签", "workspace:general", "life", "顺便把那条显式归入个人生活域的便签", true, false, nowMs - 4000, "workspace:general", "life", "h8c://desk/antigravity:real-general#id21"},
+		{"op_keep_legacy_general_life", "mcp:default", "antigravity:real-general", "旧版本队列生活便签", "workspace:general", "life", "升级前旧队列生活便签都记一下", false, false, nowMs - 3000, "workspace:general", "life", "h8c://desk/antigravity:real-general#id21"},
+	}
+	for _, tc := range cases {
+		enqueueNoteOp(t, env, outbox.Op{
+			OpID: fixtureID(tc.label), NodeID: "n22", SessionKey: tc.hintKey, CreatedAt: tc.createdAt, HumanQuote: tc.quote,
+		}, outbox.NotePayload{
+			DayLocal: "2026-12-16", Scope: tc.scope, Domain: tc.domain, ScopeInferred: tc.scopeInf, DomainInferred: tc.domainInf,
+			Kind: "milestone", NodeID: "n22", Title: tc.title, Decision: tc.title + "已完成确认",
+		}, tc.createdAt+500)
+		addRecordCall(t, env.Paths, fs, tc.label, tc.realKey)
+	}
+
+	res, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+	if err != nil || res.Stage0Applied != 7 || res.Stage0Backbound != 7 || res.Stage0Rejected != 0 {
+		t.Fatalf("expected all 7 notes rescued and applied, got %+v err=%v", res, err)
+	}
+	for _, tc := range cases {
+		gotScope, gotDomain, _, _, gotAuth := queryEventNote(t, env, tc.title)
+		if gotScope != tc.wantScope || gotDomain != tc.wantDomain || gotAuth != tc.wantAnchor {
+			t.Fatalf("%s: expected (scope=%q, domain=%q, anchor=%q), got (scope=%q, domain=%q, anchor=%q)",
+				tc.title, tc.wantScope, tc.wantDomain, tc.wantAnchor, gotScope, gotDomain, gotAuth)
 		}
 	}
 }

@@ -11,6 +11,7 @@ import (
 )
 
 func TestMCPPreviewAndGate(t *testing.T) {
+	t.Parallel()
 	calls := []source.ToolCall{
 		{Tool: " CALL_MCP_TOOL ", Input: `{"ServerName":"test","ToolName":"mcp_tool_alpha","Arguments":{ "value":  42 }}`},
 		{Tool: "call_mcp_tool", Input: `{"tool_name":"h8s_record","arguments":{"action":"note"}}`},
@@ -43,6 +44,7 @@ func TestMCPPreviewAndGate(t *testing.T) {
 }
 
 func TestRepresentativeToolBudget(t *testing.T) {
+	t.Parallel()
 	calls := make([]source.ToolCall, 180)
 	for i := range calls {
 		calls[i] = source.ToolCall{Tool: "probe", Input: fmt.Sprintf("probe-%03d", i)}
@@ -70,6 +72,7 @@ func TestRepresentativeToolBudget(t *testing.T) {
 }
 
 func TestSplitEpisodeRenderedByteBudget(t *testing.T) {
+	t.Parallel()
 	for _, text := range []string{"测", "😀", "\U000e0001"} {
 		calls := make([]source.ToolCall, 160)
 		for i := range calls {
@@ -114,6 +117,7 @@ func TestSplitEpisodeRenderedByteBudget(t *testing.T) {
 }
 
 func TestFoldedShortConfirmationGate(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	cfg.EnvelopeRules.ContextSplitMarkers = []string{"=== Active Turn ==="}
 	cfg.EnvelopeRules.StripPrefixRegexes = []string{`^\[chan:\d+\]\s*`}
