@@ -605,7 +605,7 @@ func processCandidateSession(
 						return changed, herr
 					}
 				} else {
-					rewritePlan = newPartialRewriteCleanup(fork)
+					rewritePlan = newPartialRewriteCleanup(reader.SourceID(), fork)
 					if len(fork.TailMsgs) == 0 {
 						if dryRun {
 							return false, nil
@@ -1878,16 +1878,20 @@ type prefixForkResult struct {
 	IntactHash      string
 	IntactMsgs      []source.RawMessage
 	IntactEps       []storedEpisodeSegment
+	DroppedEps      []storedEpisodeSegment
 	TailMsgs        []source.RawMessage
 	LastIntactScope string
 }
 
 type rewriteCleanup struct {
-	full           bool
-	intactLastSeq  int64
-	intactAnchors  map[string]bool
-	intactMsgIDs   map[int64]bool
-	intactEpisodes []storedEpisodeSegment
+	full            bool
+	sourceID        string
+	intactLastSeq   int64
+	intactAnchors   map[string]bool
+	intactMsgIDs    map[int64]bool
+	tailAnchors     map[string]bool
+	tailMsgIDs      map[int64]bool
+	droppedEpisodes []storedEpisodeSegment
 }
 
 func loadSessionEpisodes(ctx context.Context, db *sql.DB, sourceID, nodeID, sessionKey string) ([]storedEpisodeSegment, error) {
@@ -1960,44 +1964,76 @@ func locateEpisodePrefixFork(eps []storedEpisodeSegment, allMsgs []source.RawMes
 	}
 	if out.HasIntactPrefix {
 		out.IntactEps = eps[:intactCount]
+		out.DroppedEps = eps[intactCount:]
 		out.IntactMsgs = allMsgs[:intactMsgEnd]
 		out.TailMsgs = allMsgs[intactMsgEnd:]
 	}
 	return out
 }
 
-func newPartialRewriteCleanup(fork prefixForkResult) *rewriteCleanup {
-	anchors := make(map[string]bool, len(fork.IntactMsgs))
-	msgIDs := make(map[int64]bool, len(fork.IntactMsgs))
+func newPartialRewriteCleanup(sourceID string, fork prefixForkResult) *rewriteCleanup {
+	intactAnchors := make(map[string]bool, len(fork.IntactMsgs))
+	intactMsgIDs := make(map[int64]bool, len(fork.IntactMsgs))
 	for _, m := range fork.IntactMsgs {
 		if m.Anchor != "" {
-			anchors[m.Anchor] = true
+			intactAnchors[m.Anchor] = true
 		}
 		if m.ID > 0 {
-			msgIDs[m.ID] = true
+			intactMsgIDs[m.ID] = true
+		}
+	}
+	tailAnchors := make(map[string]bool, len(fork.TailMsgs))
+	tailMsgIDs := make(map[int64]bool, len(fork.TailMsgs))
+	for _, m := range fork.TailMsgs {
+		if m.Anchor != "" {
+			tailAnchors[m.Anchor] = true
+		}
+		if m.ID > 0 {
+			tailMsgIDs[m.ID] = true
 		}
 	}
 	return &rewriteCleanup{
-		full:           false,
-		intactLastSeq:  fork.IntactLastSeq,
-		intactAnchors:  anchors,
-		intactMsgIDs:   msgIDs,
-		intactEpisodes: fork.IntactEps,
+		full:            false,
+		sourceID:        sourceID,
+		intactLastSeq:   fork.IntactLastSeq,
+		intactAnchors:   intactAnchors,
+		intactMsgIDs:    intactMsgIDs,
+		tailAnchors:     tailAnchors,
+		tailMsgIDs:      tailMsgIDs,
+		droppedEpisodes: fork.DroppedEps,
 	}
 }
 
-func (c *rewriteCleanup) isIntactAnchor(anchor string) bool {
+// isStaleSessionAnchor reports whether a session-scoped anchor belongs to the
+// rewritten or truncated tail.
+//   - For JSONL transcripts, physical #L line anchors never move across history
+//     backfills while logical message IDs are renumbered by seq; compare only
+//     exact physical anchors against the intact prefix set.
+//   - For H8C transcripts, positively match dropped tail episode ID ranges or
+//     current rewritten tail messages so intact-prefix notes (including dual-anchor
+//     confirmations citing PRIOR_CONTEXT anchors from earlier rowid generations)
+//     are never falsely retracted.
+func (c *rewriteCleanup) isStaleSessionAnchor(anchor string) bool {
+	if c.sourceID == "jsonl" || strings.HasPrefix(anchor, "jsonl://") {
+		return !c.intactAnchors[anchor]
+	}
 	if c.intactAnchors[anchor] {
+		return false
+	}
+	if c.tailAnchors[anchor] {
 		return true
 	}
-	id, ok := parseAnchorNumericID(anchor)
+	id, ok := parseH8CAnchorMsgID(anchor)
 	if !ok {
 		return false
 	}
 	if c.intactMsgIDs[id] {
+		return false
+	}
+	if c.tailMsgIDs[id] {
 		return true
 	}
-	for _, ep := range c.intactEpisodes {
+	for _, ep := range c.droppedEpisodes {
 		if id >= ep.FirstMsgID && id <= ep.LastMsgID {
 			return true
 		}
@@ -2100,13 +2136,14 @@ WHERE retracted = 0 AND redacted = 0
 			continue
 		}
 		hasStaleSessionAnchor := false
-		if anchorMatchesSessionPrefixes(auth, prefixes) && !cleanup.isIntactAnchor(auth) {
+		auth = strings.TrimSpace(auth)
+		if anchorMatchesSessionPrefixes(auth, prefixes) && cleanup.isStaleSessionAnchor(auth) {
 			hasStaleSessionAnchor = true
 		}
 		if !hasStaleSessionAnchor {
 			for _, a := range anchors {
 				a = strings.TrimSpace(a)
-				if anchorMatchesSessionPrefixes(a, prefixes) && !cleanup.isIntactAnchor(a) {
+				if anchorMatchesSessionPrefixes(a, prefixes) && cleanup.isStaleSessionAnchor(a) {
 					hasStaleSessionAnchor = true
 					break
 				}
@@ -2229,14 +2266,12 @@ func anchorMatchesSessionPrefixes(anchor string, prefixes []string) bool {
 	return false
 }
 
-func parseAnchorNumericID(anchor string) (int64, bool) {
+func parseH8CAnchorMsgID(anchor string) (int64, bool) {
+	if !strings.HasPrefix(anchor, "h8c://") {
+		return 0, false
+	}
 	if idx := strings.LastIndex(anchor, "#id"); idx >= 0 {
 		if id, err := strconv.ParseInt(anchor[idx+3:], 10, 64); err == nil && id > 0 {
-			return id, true
-		}
-	}
-	if idx := strings.LastIndex(anchor, "#L"); idx >= 0 {
-		if id, err := strconv.ParseInt(anchor[idx+2:], 10, 64); err == nil && id > 0 {
 			return id, true
 		}
 	}

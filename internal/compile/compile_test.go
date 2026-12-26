@@ -2955,3 +2955,133 @@ func TestStage1MerklePrefixForkPreservesIntactSegmentsAndTrunk(t *testing.T) {
 		}
 	})
 }
+
+func TestStage1MerklePrefixForkPreservesShiftedDualAnchor(t *testing.T) {
+	ctx := context.Background()
+	paths, cfg := setupTestEnv(t)
+	cfg.Source.QuietWindowMin = 0
+	cfg.EnableSelfIteration = false
+
+	day1Ms := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC).UnixMilli()
+	day2Ms := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC).UnixMilli()
+	const key = "claude-code:shifted-dual"
+
+	fs := newFakeSource()
+	fs.candidates = []source.SessionCandidate{{
+		Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n41", NodeName: "desk", SessionKey: key},
+		UpdatedAtMs: day1Ms + 1000, MessageCount: 2,
+	}}
+	const initialPrompt = "对比一下单写者与多写者快照架构在并发锁、故障恢复和只读查询延迟上的利弊，请给出两个候选方案供拍板。"
+	// Run 1: initial segment seq 0..1 at id=1..2 (proposal, no decision yet).
+	fs.messages["n41/"+key] = []source.RawMessage{
+		{ID: 1, Seq: 0, Role: "user", Time: day1Ms, Text: initialPrompt, Anchor: "h8c://desk/" + key + "#id1"},
+		{ID: 2, Seq: 1, Role: "assistant", Time: day1Ms + 1000, Text: "方案 A：多写者锁；方案 B：严格单写者 + 只读快照。选哪个？", Anchor: "h8c://desk/" + key + "#id2"},
+	}
+
+	extractCalls := 0
+	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
+		if req.TaskName == "fold_trunk" {
+			return llm.Response{
+				ModelID: "fake-llm",
+				RawJSON: []byte(`{"nodes":[{"summary_text":"按日折叠主干摘要","anchors":[],"covered_ids":[]}]}`),
+			}, nil
+		}
+		extractCalls++
+		_, transcript, _ := strings.Cut(req.Prompt, "## EPISODE TRANSCRIPT")
+		switch {
+		case strings.Contains(transcript, "#id12 "):
+			return llm.Response{
+				ModelID: "fake-llm",
+				RawJSON: []byte(fmt.Sprintf(`{"notes":[{"title":"双锚拍板单写者方案","decision":"采用严格单写者与只读快照方案","tech_why":"","human_quote":"","premise":"","pain_summary":"","kind":"decision","status_tag":"decided","domain":"work","occurred_at":%d,"anchors":["h8c://desk/%s#id12"],"authority_anchor":"h8c://desk/%s#id12","supersedes_id":""}],"rule_updates":[],"marks":[]}`, day1Ms+3600000, key, key)),
+			}, nil
+		case strings.Contains(transcript, "#id13 "):
+			return llm.Response{
+				ModelID: "fake-llm",
+				RawJSON: []byte(fmt.Sprintf(`{"notes":[{"title":"尾段临时实验","decision":"次日临时记录稍后改写","tech_why":"","human_quote":"次日定下来先记一条尾段临时实验记录","premise":"","pain_summary":"","kind":"decision","status_tag":"decided","domain":"work","occurred_at":%d,"anchors":["h8c://desk/%s#id13"],"authority_anchor":"h8c://desk/%s#id13","supersedes_id":""}],"rule_updates":[],"marks":[]}`, day2Ms, key, key)),
+			}, nil
+		default:
+			return llm.Response{ModelID: "fake-llm", RawJSON: []byte(`{"notes":[],"rule_updates":[],"marks":[]}`)}, nil
+		}
+	}}
+
+	res1, err := compile.Run(ctx, paths, cfg, compile.Options{NowMs: day1Ms + 60000, Reader: fs, Generator: gen})
+	if err != nil || res1.EpisodesCompiled != 1 {
+		t.Fatalf("run 1: res=%+v err=%v", res1, err)
+	}
+
+	// Run 2: rowid shift #1 (id1..2 -> id10..11) + short confirmation seq 2 at id=12 -> dual anchor [id11, id12].
+	fs.messages["n41/"+key] = []source.RawMessage{
+		{ID: 10, Seq: 0, Role: "user", Time: day1Ms, Text: initialPrompt, Anchor: "h8c://desk/" + key + "#id10"},
+		{ID: 11, Seq: 1, Role: "assistant", Time: day1Ms + 1000, Text: "方案 A：多写者锁；方案 B：严格单写者 + 只读快照。选哪个？", Anchor: "h8c://desk/" + key + "#id11"},
+		{ID: 12, Seq: 2, Role: "user", Time: day1Ms + 3600000, Text: "按照b吧", Anchor: "h8c://desk/" + key + "#id12"},
+	}
+	fs.candidates[0].UpdatedAtMs = day1Ms + 3600000
+	fs.candidates[0].MessageCount = 3
+
+	res2, err := compile.Run(ctx, paths, cfg, compile.Options{NowMs: day1Ms + 3660000, Reader: fs, Generator: gen})
+	if err != nil || res2.EpisodesCompiled != 1 || res2.NotesInserted != 1 || res2.TrunkL0Folded != 1 {
+		t.Fatalf("run 2: res=%+v err=%v", res2, err)
+	}
+
+	var day1L0ID, dualAnchors string
+	withWriter(t, paths, func(w *store.Writer) {
+		if err := w.DB().QueryRowContext(ctx, `SELECT anchors_json FROM event_notes WHERE title='双锚拍板单写者方案'`).Scan(&dualAnchors); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(dualAnchors, "#id11") || !strings.Contains(dualAnchors, "#id12") {
+			t.Fatalf("expected dual anchors [#id11, #id12], got %s", dualAnchors)
+		}
+		if err := w.DB().QueryRowContext(ctx, `SELECT id FROM trunk_nodes WHERE level=0 AND day_local='2026-12-10' AND superseded_by IS NULL`).Scan(&day1L0ID); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// Run 3: append seq 3 at id=13 -> compiles tail segment ep2 (seq 3..3).
+	fs.messages["n41/"+key] = append(fs.messages["n41/"+key],
+		source.RawMessage{ID: 13, Seq: 3, Role: "user", Time: day2Ms, Text: "次日定下来先记一条尾段临时实验记录，后续会被轮替覆盖。", Anchor: "h8c://desk/" + key + "#id13"},
+	)
+	fs.candidates[0].UpdatedAtMs = day2Ms
+	fs.candidates[0].MessageCount = 4
+
+	res3, err := compile.Run(ctx, paths, cfg, compile.Options{NowMs: day2Ms + 60000, Reader: fs, Generator: gen})
+	if err != nil || res3.EpisodesCompiled != 1 || res3.NotesInserted != 1 || res3.TrunkL0Folded != 1 {
+		t.Fatalf("run 3: res=%+v err=%v", res3, err)
+	}
+
+	// Run 4: rowid shift #2 (id10..13 -> id30..33) + rewrite ONLY seq 3 into silent automated tick.
+	fs.messages["n41/"+key] = []source.RawMessage{
+		{ID: 30, Seq: 0, Role: "user", Time: day1Ms, Text: initialPrompt, Anchor: "h8c://desk/" + key + "#id30"},
+		{ID: 31, Seq: 1, Role: "assistant", Time: day1Ms + 1000, Text: "方案 A：多写者锁；方案 B：严格单写者 + 只读快照。选哪个？", Anchor: "h8c://desk/" + key + "#id31"},
+		{ID: 32, Seq: 2, Role: "user", Time: day1Ms + 3600000, Text: "按照b吧", Anchor: "h8c://desk/" + key + "#id32"},
+		{ID: 33, Seq: 3, Role: "user", Time: day2Ms + 5000, Text: "[AgentRelay] periodic check", Anchor: "h8c://desk/" + key + "#id33"},
+	}
+	fs.candidates[0].UpdatedAtMs = day2Ms + 5000
+
+	extractBefore := extractCalls
+	res4, err := compile.Run(ctx, paths, cfg, compile.Options{NowMs: day2Ms + 120000, Reader: fs, Generator: gen})
+	if err != nil {
+		t.Fatalf("run 4: %v", err)
+	}
+	if extractCalls != extractBefore {
+		t.Fatalf("expected 0 extract_episode calls on silent tail rewrite, got +%d", extractCalls-extractBefore)
+	}
+	if log := compileLog(t, paths); !strings.Contains(log, `"intact_last_seq":2`) {
+		t.Fatalf("expected intact_last_seq=2 in compile log:\n%s", log)
+	}
+
+	withWriter(t, paths, func(w *store.Writer) {
+		db := w.DB()
+		var dualRetracted, tailRetracted int
+		var tailReason, curDay1L0ID string
+		if err := db.QueryRowContext(ctx, `SELECT retracted FROM event_notes WHERE title='双锚拍板单写者方案'`).Scan(&dualRetracted); err != nil || dualRetracted != 0 {
+			t.Fatalf("shifted dual-anchor intact note was falsely retracted=%d err=%v", dualRetracted, err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT id FROM trunk_nodes WHERE level=0 AND day_local='2026-12-10' AND superseded_by IS NULL`).Scan(&curDay1L0ID); err != nil || curDay1L0ID != day1L0ID {
+			t.Fatalf("Day 1 L0 was lost or refolded: got %q want %q err=%v", curDay1L0ID, day1L0ID, err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT retracted, retracted_reason FROM event_notes WHERE title='尾段临时实验'`).Scan(&tailRetracted, &tailReason); err != nil || tailRetracted != 1 || tailReason != "source_rewritten" {
+			t.Fatalf("stale tail note: retracted=%d reason=%q err=%v", tailRetracted, tailReason, err)
+		}
+	})
+	_ = res4
+}

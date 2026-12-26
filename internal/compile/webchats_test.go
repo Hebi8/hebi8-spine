@@ -15,6 +15,7 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/llm"
 	"github.com/Hebi8/hebi8-spine/internal/source"
+	"github.com/Hebi8/hebi8-spine/internal/store"
 	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
 
@@ -254,4 +255,100 @@ func TestWebChatUnpinnedDomainRoutesByContent(t *testing.T) {
 	if byTitle["未知域回退"] != "life" {
 		t.Fatalf("expected unknown domain to fall back to session default 'life', got %q", byTitle["未知域回退"])
 	}
+}
+
+func TestWebChatBackfillTailRewriteRetractsStalePhysicalLineNote(t *testing.T) {
+	paths, cfg := setupTestEnv(t)
+	cfg.EnableTrunk = false
+	cfg.EnableSelfIteration = false
+	const now int64 = 1796500000000
+	cfg.WebAccounts = []config.WebAccount{{Provider: "chatgpt", AccountKey: "main", Scope: "workspace:general", Domain: "work"}}
+
+	const prefixAnchor = "jsonl://chatgpt/main/backfill.jsonl#L2"
+	const tailAnchor = "jsonl://chatgpt/main/backfill.jsonl#L1"
+
+	// Step 1: Write seq=40 first so it occupies physical line #L1.
+	if _, err := source.SyncWebChat(paths, cfg, source.WebChat{
+		WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "main", ConversationID: "backfill", UpdatedAtMs: now - 3600000},
+		Messages: []source.WebMessage{
+			{ID: "m40", Seq: 40, GlobalSeq: true, Role: "user", Text: "今天定下来先记录这条尾段物理首行决策，稍后可能被静默覆盖。", TimeMs: now - 3600000},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 2: Backfill seq=0..39 onto physical lines #L2..#L41.
+	// orderWebMessages sorts seq=0..39 as logical IDs 1..40 (chunk 0) and seq=40 (#L1) as logical ID 41 (chunk 1).
+	backfill := make([]source.WebMessage, 40)
+	backfill[0] = source.WebMessage{ID: "m0", Seq: 0, GlobalSeq: true, Role: "user", Text: "早前定下来保留完整历史前缀内容，避免回填后重复提取。", TimeMs: now - 7200000}
+	for i := 1; i < 40; i++ {
+		role := "assistant"
+		if i%2 == 0 {
+			role = "user"
+		}
+		backfill[i] = source.WebMessage{ID: source.WebID(fmt.Sprintf("m%d", i)), Seq: int64(i), GlobalSeq: true, Role: role, Text: fmt.Sprintf("turn-%d", i), TimeMs: now - 7200000 + int64(i)*1000}
+	}
+	if _, err := source.SyncWebChat(paths, cfg, source.WebChat{
+		WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "main", ConversationID: "backfill", UpdatedAtMs: now - 3500000},
+		Messages:    backfill,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := newFakeSource()
+	extractCalls := 0
+	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
+		if req.TaskName != "extract_episode" {
+			t.Fatalf("unexpected task %s", req.TaskName)
+		}
+		extractCalls++
+		if strings.Contains(req.Prompt, tailAnchor) && !strings.Contains(req.Prompt, prefixAnchor) {
+			body := fmt.Sprintf(`{"rule_updates":[],"marks":[],"notes":[{"title":"尾段物理首行便签","decision":"来自物理行 L1 的尾段决定","domain":"work","status_tag":"decided","authority_anchor":%q,"human_quote":"今天定下来先记录这条尾段物理首行决策"}]}`, tailAnchor)
+			return llm.Response{RawJSON: []byte(body), ModelID: "test-model"}, nil
+		}
+		body := fmt.Sprintf(`{"rule_updates":[],"marks":[],"notes":[{"title":"前缀回填便签","decision":"来自物理行 L2 的完好前缀决定","domain":"work","status_tag":"decided","authority_anchor":%q,"human_quote":"早前定下来保留完整历史前缀内容"}]}`, prefixAnchor)
+		return llm.Response{RawJSON: []byte(body), ModelID: "test-model"}, nil
+	}}
+
+	res1, err := compile.Run(t.Context(), paths, cfg, compile.Options{Reader: fs, Generator: gen, NowMs: now})
+	if err != nil || res1.EpisodesCompiled != 2 || res1.NotesInserted != 2 || extractCalls != 2 {
+		t.Fatalf("run 1: res=%+v calls=%d err=%v", res1, extractCalls, err)
+	}
+
+	// Step 3: Rewrite ONLY seq=40 (physical line #L1) in-place to a silent message (below Channel A threshold).
+	if _, err := source.SyncWebChat(paths, cfg, source.WebChat{
+		WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "main", ConversationID: "backfill", UpdatedAtMs: now - 3000000},
+		Messages: []source.WebMessage{
+			{ID: "m40", Seq: 40, GlobalSeq: true, Role: "user", Text: "看看", TimeMs: now - 3000000},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	res2, err := compile.Run(t.Context(), paths, cfg, compile.Options{Reader: fs, Generator: gen, NowMs: now + 1000})
+	if err != nil {
+		t.Fatalf("run 2: %v", err)
+	}
+	if extractCalls != 2 {
+		t.Fatalf("expected 0 extra extract_episode calls for intact prefix + silent tail, got total=%d", extractCalls)
+	}
+
+	withWriter(t, paths, func(w *store.Writer) {
+		db := w.DB()
+		var prefixRetracted, tailRetracted int
+		var tailReason, ep0Status, ep1Status string
+		if err := db.QueryRowContext(t.Context(), `SELECT retracted FROM event_notes WHERE title='前缀回填便签'`).Scan(&prefixRetracted); err != nil || prefixRetracted != 0 {
+			t.Fatalf("intact prefix note retracted=%d err=%v", prefixRetracted, err)
+		}
+		if err := db.QueryRowContext(t.Context(), `SELECT retracted, retracted_reason FROM event_notes WHERE title='尾段物理首行便签'`).Scan(&tailRetracted, &tailReason); err != nil || tailRetracted != 1 || tailReason != "source_rewritten" {
+			t.Fatalf("stale JSONL #L1 tail note was not retracted: retracted=%d reason=%q err=%v", tailRetracted, tailReason, err)
+		}
+		if err := db.QueryRowContext(t.Context(), `SELECT status FROM episodes WHERE source_id='jsonl' AND first_seq=0 AND last_seq=39`).Scan(&ep0Status); err != nil || ep0Status != "compiled" {
+			t.Fatalf("ep0 status=%q err=%v", ep0Status, err)
+		}
+		if err := db.QueryRowContext(t.Context(), `SELECT status FROM episodes WHERE source_id='jsonl' AND first_seq=40 AND last_seq=40`).Scan(&ep1Status); err != nil || ep1Status != "skipped_quiet" {
+			t.Fatalf("ep1 status=%q err=%v", ep1Status, err)
+		}
+	})
+	_ = res2
 }
