@@ -24,6 +24,7 @@ type Options struct {
 	DryRun            bool
 	IgnoreQuietWindow bool
 	NowMs             int64         // Optional clock override for deterministic tests
+	NowFn             func() int64  // Optional dynamic clock for multi-step watermark/backoff tests
 	Reader            source.Reader // Optional override; nil resolves from cfg.Source
 	Generator         llm.Generator // Optional override; nil resolves from cfg.LLM for model stages
 }
@@ -94,13 +95,19 @@ func (a *llmAbort) Error() string { return a.task + ": " + a.cause.Error() }
 
 // Run holds compile.lock across ledger application, extraction, iteration and snapshot publication.
 func Run(ctx context.Context, paths config.Paths, cfg *config.Config, opts Options) (Result, error) {
-	nowFn := func() int64 {
-		if opts.NowMs > 0 {
-			return opts.NowMs
+	nowFn := opts.NowFn
+	if nowFn == nil {
+		nowFn = func() int64 {
+			if opts.NowMs > 0 {
+				return opts.NowMs
+			}
+			return time.Now().UnixMilli()
 		}
-		return time.Now().UnixMilli()
 	}
-	nowMs := nowFn()
+	nowMs := opts.NowMs
+	if nowMs <= 0 {
+		nowMs = nowFn()
+	}
 	res := Result{
 		DryRun:     opts.DryRun,
 		Stage0Only: opts.Stage0Only,
