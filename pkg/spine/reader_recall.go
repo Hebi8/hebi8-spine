@@ -86,12 +86,12 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 		}
 	}
 
-	// Step 3: Query snapshot.db (lexicon + trunk + processed_ops + supersedes + parameterized LIKE/instr search).
+	// Step 3: Query snapshot.db (lexicon + trunk + notes + marks + processed_ops).
 	st := &State{
 		CoreFiles:    make(map[string]CoreFile),
 		ProcessedOps: make(map[string]outbox.ProcessedEntry),
 	}
-	queriedOpIDs := extractQueriedOpIDs(req.Query)
+	textQuery, queriedOpIDs := splitRecallQuery(req.Query)
 
 	// Keep the lexicon, supersession graph and text matches on one inode.
 	restricted := r.cfg != nil && slices.ContainsFunc(r.cfg.Domains, func(d string) bool { return !domainMatches(d, visibleDomains) })
@@ -111,98 +111,46 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 
 	// Build lexicon expansion map strictly from active lexicon rules in visibleDomains.
 	lexMap := buildLexiconMap(st.SlotRules, visibleDomains)
-	termGroups := buildExpandedTermGroups(req.Query, lexMap)
+	termGroups := buildExpandedTermGroups(textQuery, lexMap)
 
 	// Build supersedes authority gate set (ONLY non-retracted, non-redacted decided notes can supersede).
 	superseded := SupersededNoteIDs(st.EventNotes)
 
-	// Execute parameterized SQL instr(lower(...), lower(?)) filtering on DB notes when query is non-empty,
-	// while still seamlessly merging un-reconciled outbox overlay notes.
-	var matchedNotes []EventNote
-	if len(termGroups) > 0 && db != nil {
-		sqlMatchedIDs, err := queryMatchingNoteIDsSQL(ctx, db, termGroups, visibleDomains, req)
-		if err != nil {
-			return RecallResult{}, err
+	var visibleNotes []EventNote
+	for _, n := range st.EventNotes {
+		if n.Redacted || (!req.IncludeRetracted && n.Retracted) || (!req.IncludeSuperseded && superseded[n.ID]) {
+			continue
 		}
-		// Keep notes that matched SQL OR came from pending outbox overlay and match termGroups in Go.
-		for _, n := range st.EventNotes {
-			if n.Redacted {
-				continue
-			}
-			if !req.IncludeRetracted && n.Retracted {
-				continue
-			}
-			if !req.IncludeSuperseded && superseded[n.ID] {
-				continue
-			}
-			if !domainMatches(n.Domain, visibleDomains) {
-				continue
-			}
-			if req.Scope != "" && n.Scope != req.Scope {
-				continue
-			}
-			if sqlMatchedIDs[n.ID] || matchTermGroups(noteHaystack(n), termGroups) {
-				matchedNotes = append(matchedNotes, n)
-			}
+		if !domainMatches(n.Domain, visibleDomains) || (req.Scope != "" && n.Scope != req.Scope) {
+			continue
 		}
-	} else {
-		for _, n := range st.EventNotes {
-			if n.Redacted {
-				continue
-			}
-			if !req.IncludeRetracted && n.Retracted {
-				continue
-			}
-			if !req.IncludeSuperseded && superseded[n.ID] {
-				continue
-			}
-			if !domainMatches(n.Domain, visibleDomains) {
-				continue
-			}
-			if req.Scope != "" && n.Scope != req.Scope {
-				continue
-			}
-			if len(termGroups) == 0 || matchTermGroups(noteHaystack(n), termGroups) {
-				matchedNotes = append(matchedNotes, n)
-			}
+		visibleNotes = append(visibleNotes, n)
+	}
+	var visibleTrunk []TrunkNode
+	for _, tn := range st.TrunkNodes {
+		if !tn.Redacted && tn.SupersededBy == "" && domainMatches(tn.Domain, visibleDomains) {
+			visibleTrunk = append(visibleTrunk, tn)
 		}
 	}
 
+	var matchedNotes []EventNote
+	for _, n := range visibleNotes {
+		if len(termGroups) == 0 || matchTermGroups(noteHaystack(n), termGroups) {
+			matchedNotes = append(matchedNotes, n)
+		}
+	}
 	var matchedTrunk []TrunkNode
-	for _, tn := range st.TrunkNodes {
-		if tn.Redacted || tn.SupersededBy != "" {
-			continue
-		}
-		if !domainMatches(tn.Domain, visibleDomains) {
-			continue
-		}
+	for _, tn := range visibleTrunk {
 		if len(termGroups) == 0 || matchTermGroups(trunkHaystack(tn), termGroups) {
 			matchedTrunk = append(matchedTrunk, tn)
 		}
 	}
 
 	// Graceful relaxation for 3+ term queries when strict AND yields zero notes and zero trunk hits.
-	// Since strict N-group matches are empty, every candidate meeting >= N-1 hits exactly N-1 groups.
 	var relaxedMinGroups int
 	if len(termGroups) >= 3 && len(matchedNotes) == 0 && len(matchedTrunk) == 0 {
 		minGroups := max(2, len(termGroups)-1)
-
-		for _, n := range st.EventNotes {
-			if n.Redacted {
-				continue
-			}
-			if !req.IncludeRetracted && n.Retracted {
-				continue
-			}
-			if !req.IncludeSuperseded && superseded[n.ID] {
-				continue
-			}
-			if !domainMatches(n.Domain, visibleDomains) {
-				continue
-			}
-			if req.Scope != "" && n.Scope != req.Scope {
-				continue
-			}
+		for _, n := range visibleNotes {
 			if countMatchedTermGroups(noteHaystack(n), termGroups) >= minGroups {
 				matchedNotes = append(matchedNotes, n)
 			}
@@ -216,14 +164,7 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 		if len(matchedNotes) > 12 {
 			matchedNotes = matchedNotes[:12]
 		}
-
-		for _, tn := range st.TrunkNodes {
-			if tn.Redacted || tn.SupersededBy != "" {
-				continue
-			}
-			if !domainMatches(tn.Domain, visibleDomains) {
-				continue
-			}
+		for _, tn := range visibleTrunk {
 			if countMatchedTermGroups(trunkHaystack(tn), termGroups) >= minGroups {
 				matchedTrunk = append(matchedTrunk, tn)
 			}
@@ -237,7 +178,6 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 		if len(matchedTrunk) > 8 {
 			matchedTrunk = matchedTrunk[:8]
 		}
-
 		if len(matchedNotes) > 0 || len(matchedTrunk) > 0 {
 			relaxedMinGroups = minGroups
 		}
@@ -547,64 +487,26 @@ FROM marks ORDER BY last_hit_at DESC, trigger_key ASC`); err == nil {
 	return nil
 }
 
-// queryMatchingNoteIDsSQL runs parameterized SQLite instr(lower(...), lower(?)) multi-term substring filtering.
-func queryMatchingNoteIDsSQL(ctx context.Context, db *sql.DB, termGroups [][]string, visibleDomains []string, req RecallRequest) (map[string]bool, error) {
-	var where []string
-	var args []any
-
-	where = append(where, "redacted = 0")
-	if !req.IncludeRetracted {
-		where = append(where, "retracted = 0")
-	}
-	if req.Scope != "" {
-		where = append(where, "scope = ?")
-		args = append(args, req.Scope)
-	}
-	if len(visibleDomains) > 0 {
-		ph := make([]string, len(visibleDomains))
-		for i, d := range visibleDomains {
-			ph[i] = "?"
-			args = append(args, d)
-		}
-		where = append(where, "domain IN ("+strings.Join(ph, ",")+")")
-	}
-
-	hayExpr := "lower(title || ' ' || decision || ' ' || tech_why || ' ' || human_quote || ' ' || premise || ' ' || pain_summary || ' ' || scope || ' ' || id || ' ' || day_local)"
-	for _, group := range termGroups {
-		var orParts []string
-		for _, term := range group {
-			orParts = append(orParts, fmt.Sprintf("instr(%s, lower(?)) > 0", hayExpr))
-			args = append(args, term)
-		}
-		where = append(where, "("+strings.Join(orParts, " OR ")+")")
-	}
-
-	q := "SELECT id FROM event_notes WHERE " + strings.Join(where, " AND ")
-	rows, err := db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	matched := make(map[string]bool)
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		matched[id] = true
-	}
-	return matched, rows.Err()
-}
-
-func extractQueriedOpIDs(query string) []string {
-	var out []string
+// splitRecallQuery separates explicit op_id receipt tokens from free-text search terms.
+// When free-text tokens are also present, op_id tokens are stripped from textQuery so
+// combined lookups (e.g. "spine op_...") do not zero out text matches; pure op_id
+// queries keep the token in textQuery so pending_<op_id> overlay notes still match
+// without turning into an empty-query full dump.
+func splitRecallQuery(query string) (string, []string) {
+	var textTokens, opIDs []string
 	for _, tok := range strings.Fields(strings.TrimSpace(query)) {
-		if reOpIDToken.MatchString(tok) && !slices.Contains(out, tok) {
-			out = append(out, tok)
+		if reOpIDToken.MatchString(tok) {
+			if !slices.Contains(opIDs, tok) {
+				opIDs = append(opIDs, tok)
+			}
+		} else {
+			textTokens = append(textTokens, tok)
 		}
 	}
-	return out
+	if len(textTokens) > 0 && len(opIDs) > 0 {
+		return strings.Join(textTokens, " "), opIDs
+	}
+	return query, opIDs
 }
 
 // outboxOpVisible reports whether op can be proven to belong within visibleDomains.
@@ -614,74 +516,49 @@ func outboxOpVisible(ctx context.Context, db *sql.DB, op outbox.Op, st *State, v
 			return domainMatches(dom, visibleDomains)
 		}
 		if op.Caller != nil && len(op.Caller.VisibleDomains) > 0 {
-			for _, d := range op.Caller.VisibleDomains {
-				if !domainMatches(d, visibleDomains) {
-					return false
-				}
-			}
-			return true
+			return !slices.ContainsFunc(op.Caller.VisibleDomains, func(d string) bool {
+				return !domainMatches(d, visibleDomains)
+			})
 		}
 		return false
 	}
 	switch op.Kind {
-	case outbox.KindRule:
-		var p outbox.RulePayload
+	case outbox.KindRule, outbox.KindNote, outbox.KindHandoff, outbox.KindSessionBind:
+		var p struct {
+			Domain string `json:"domain"`
+		}
 		if json.Unmarshal(op.Payload, &p) != nil {
 			return false
 		}
 		return checkDomainOrCaller(p.Domain)
-	case outbox.KindNote:
-		var p outbox.NotePayload
+	case outbox.KindRetract, outbox.KindProposal:
+		var p struct {
+			TargetID string `json:"target_id"`
+		}
 		if json.Unmarshal(op.Payload, &p) != nil {
 			return false
 		}
-		return checkDomainOrCaller(p.Domain)
-	case outbox.KindHandoff:
-		var p outbox.HandoffPayload
-		if json.Unmarshal(op.Payload, &p) != nil {
-			return false
-		}
-		return checkDomainOrCaller(p.Domain)
-	case outbox.KindSessionBind:
-		var p outbox.SessionBindPayload
-		if json.Unmarshal(op.Payload, &p) != nil {
-			return false
-		}
-		return checkDomainOrCaller(p.Domain)
-	case outbox.KindRetract:
-		var p outbox.RetractPayload
-		if json.Unmarshal(op.Payload, &p) != nil {
-			return false
-		}
-		if strings.HasPrefix(p.TargetID, "slot:") {
-			key := strings.TrimPrefix(p.TargetID, "slot:")
-			for _, sr := range st.SlotRules {
-				if sr.SlotKey == key {
-					return domainMatches(sr.Domain, visibleDomains)
+		if op.Kind == outbox.KindRetract {
+			if key, ok := strings.CutPrefix(p.TargetID, "slot:"); ok {
+				for _, sr := range st.SlotRules {
+					if sr.SlotKey == key {
+						return domainMatches(sr.Domain, visibleDomains)
+					}
+				}
+			} else {
+				for _, n := range st.EventNotes {
+					if n.ID == p.TargetID {
+						return domainMatches(n.Domain, visibleDomains)
+					}
 				}
 			}
-		} else {
-			for _, n := range st.EventNotes {
-				if n.ID == p.TargetID {
-					return domainMatches(n.Domain, visibleDomains)
-				}
-			}
-		}
-		return checkDomainOrCaller("")
-	case outbox.KindProposal:
-		var p outbox.ProposalPayload
-		if json.Unmarshal(op.Payload, &p) != nil {
-			return false
-		}
-		if db != nil && p.TargetID != "" {
+		} else if db != nil && p.TargetID != "" {
 			var dom string
 			if err := db.QueryRowContext(ctx, `SELECT domain FROM proposals WHERE id = ?`, p.TargetID).Scan(&dom); err == nil {
 				return domainMatches(dom, visibleDomains)
 			}
 		}
 		return checkDomainOrCaller("")
-	case outbox.KindCoreEdit:
-		return false
 	default:
 		return false
 	}

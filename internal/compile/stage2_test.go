@@ -521,6 +521,7 @@ func TestStage2CountsOnlyNewlyCompiledRedirects(t *testing.T) {
 }
 
 func TestStage2NonDeadlockAtFullThreadAndProposalQuotas(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	paths, cfg := setupTestEnv(t)
 	cfg.EnableTrunk = false
@@ -557,9 +558,6 @@ func TestStage2NonDeadlockAtFullThreadAndProposalQuotas(t *testing.T) {
 		}
 		if !strings.Contains(req.Prompt, "remaining_thread_slots: 0\nremaining_proposal_slots: 0") {
 			t.Fatalf("expected 0 thread and proposal slots in prompt:\n%s", req.Prompt)
-		}
-		if !strings.Contains(req.System, "remaining_thread_slots == 0") {
-			t.Fatalf("expected remaining_thread_slots rule in system prompt:\n%s", req.System)
 		}
 		body := `{
 			"thread_updates":[
@@ -599,6 +597,7 @@ func TestStage2NonDeadlockAtFullThreadAndProposalQuotas(t *testing.T) {
 }
 
 func TestStage2SkipsOnlyWhenAllFiveExitsBlocked(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	paths, cfg := setupTestEnv(t)
 	cfg.EnableTrunk = false

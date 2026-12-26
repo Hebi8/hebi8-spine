@@ -129,6 +129,7 @@ func TestFoldedShortConfirmationGate(t *testing.T) {
 }
 
 func TestExtractEpisodePromptQuotasAndDomainRules(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	cfg.Quotas.NoteTitleMaxRunes = 55
 	cfg.Quotas.NoteDecisionMaxRunes = 175

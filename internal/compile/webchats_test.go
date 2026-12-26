@@ -201,6 +201,7 @@ func TestH8CWebChatArchiveOnlyAndIncremental(t *testing.T) {
 }
 
 func TestWebChatUnpinnedDomainRoutesByContent(t *testing.T) {
+	t.Parallel()
 	paths, cfg := setupTestEnv(t)
 	cfg.EnableTrunk = false
 	const now int64 = 1796400000000
@@ -258,6 +259,7 @@ func TestWebChatUnpinnedDomainRoutesByContent(t *testing.T) {
 }
 
 func TestWebChatBackfillTailRewriteRetractsStalePhysicalLineNote(t *testing.T) {
+	t.Parallel()
 	paths, cfg := setupTestEnv(t)
 	cfg.EnableTrunk = false
 	cfg.EnableSelfIteration = false

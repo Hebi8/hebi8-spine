@@ -60,6 +60,9 @@ func makeArchive(t *testing.T, platform string) []byte {
 func fixture(t *testing.T, platform string, tamper bool) (*Updater, string, *atomic.Int32) {
 	t.Helper()
 	dir := t.TempDir()
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = real
+	}
 	path := filepath.Join(dir, BinaryName(platform))
 	if err := os.WriteFile(path, []byte("old"), 0755); err != nil {
 		t.Fatal(err)

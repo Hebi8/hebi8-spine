@@ -12,6 +12,9 @@ import (
 func isolated(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
+	if real, err := filepath.EvalSymlinks(home); err == nil {
+		home = real
+	}
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CONFIG_DIR"} {

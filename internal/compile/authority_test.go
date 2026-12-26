@@ -85,6 +85,7 @@ func TestAuthorityTurnBoundaries(t *testing.T) {
 }
 
 func TestAuthorityCrossCallbackSubstantiveQuote(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	cfg.EnvelopeRules.AgentMessageRegexes = []string{"^Relay:"}
 	cfg.EnvelopeRules.ScheduledFirstMessageRegex = "^Automated:"

@@ -119,8 +119,13 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 	cwd := resolveHookCwd(opts.CwdFlag, env, getenv)
 
 	// Resolve node identity from h8c node.json -> config.json -> hostname.
-	home, _ := os.UserHomeDir()
-	userCfgDir, _ := os.UserConfigDir()
+	var home, userCfgDir string
+	if opts.Getenv == nil {
+		home, _ = os.UserHomeDir()
+		userCfgDir, _ = os.UserConfigDir()
+	} else {
+		home, userCfgDir = getenv("HOME"), getenv("XDG_CONFIG_HOME")
+	}
 	node := config.ResolveNodeIdentityWithEnv(cfg, getenv, home, userCfgDir)
 
 	// Derive session_key per host contract.

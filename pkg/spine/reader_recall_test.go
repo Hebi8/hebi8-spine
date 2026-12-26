@@ -15,6 +15,7 @@ import (
 )
 
 func TestRecallTrunkDayLocalBidirectionalLexiconRelaxationAndReceipts(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	base := t.TempDir()
 	paths := config.Paths{
@@ -367,9 +368,21 @@ func TestRecallTrunkDayLocalBidirectionalLexiconRelaxationAndReceipts(t *testing
 	if len(resLifeDom.Receipts) != 1 || resLifeDom.Receipts[0].OpID != opGeneralToLife {
 		t.Fatalf("domain=life recall expected only [opGeneralToLife] (hiding work and unproven dual-domain retract), got %+v", resLifeDom.Receipts)
 	}
+
+	// I. Mixed keyword + op_id query returns both matching text items and the requested receipt.
+	resMixed, err := reader.Recall(ctx, spine.RecallRequest{
+		Query: "spine " + opApplied, WorkspaceScope: "repo:acme/app", NowMs: nowMs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resMixed.Notes) != 1 || resMixed.Notes[0].ID != "n_20261203_lex1" || len(resMixed.Receipts) != 1 || resMixed.Receipts[0].OpID != opApplied {
+		t.Fatalf("mixed keyword+op_id recall failed: notes=%+v receipts=%+v", resMixed.Notes, resMixed.Receipts)
+	}
 }
 
 func TestRecallRelaxationCapsAt12NotesAnd8Trunk(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	base := t.TempDir()
 	paths := config.Paths{

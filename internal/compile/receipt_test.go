@@ -66,6 +66,7 @@ func TestRecordCallRequiresSuccessfulDirectReceipt(t *testing.T) {
 }
 
 func TestHasPreReopenOffBindingAcrossGenerations(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	const (
 		nodeID = "0000000000000022"

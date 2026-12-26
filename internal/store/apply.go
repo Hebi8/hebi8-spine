@@ -569,14 +569,38 @@ func rebindSessionOpenWorks(ctx context.Context, tx *sql.Tx, prefixes []string, 
 	return nil
 }
 
+// RetractableNote describes an active non-CLI event_note candidate evaluated during session/tail retraction.
+type RetractableNote struct {
+	ID              string
+	OccurredAt      int64
+	HumanQuote      string
+	Anchors         []string
+	AuthorityAnchor string
+}
+
 // RetractUnreferencedSessionNotes retracts un-redacted event_notes matching any session anchor prefix,
-// while leaving notes externally cited via note://<id> in core_files, threads, or pending proposals intact.
+// while leaving notes externally cited via note://<id> in core_files, open threads, pending proposals,
+// or active superseding notes intact.
 func RetractUnreferencedSessionNotes(ctx context.Context, tx *sql.Tx, prefixes []string, reason string) error {
 	if len(prefixes) == 0 {
 		return nil
 	}
+	return RetractUnreferencedNotesWhere(ctx, tx, reason, func(n RetractableNote) bool {
+		if anchorMatchesSources(n.AuthorityAnchor, prefixes) {
+			return true
+		}
+		return slices.ContainsFunc(n.Anchors, func(a string) bool { return anchorMatchesSources(a, prefixes) })
+	})
+}
+
+// RetractUnreferencedNotesWhere retracts active, non-CLI event_notes selected by matchFn,
+// preserving notes cited by core_files, open threads, pending proposals, or active superseding notes.
+func RetractUnreferencedNotesWhere(ctx context.Context, tx *sql.Tx, reason string, matchFn func(RetractableNote) bool) error {
+	if matchFn == nil {
+		return nil
+	}
 	rows, err := tx.QueryContext(ctx, `
-SELECT id, anchors_json, COALESCE(authority_anchor, '')
+SELECT id, occurred_at, COALESCE(human_quote, ''), anchors_json, COALESCE(authority_anchor, '')
 FROM event_notes
 WHERE retracted = 0 AND redacted = 0
   AND COALESCE(authority_anchor, '') NOT LIKE 'cli://%';`)
@@ -584,20 +608,24 @@ WHERE retracted = 0 AND redacted = 0
 		return err
 	}
 	var matchedIDs []string
+	matchedSet := make(map[string]bool)
 	for rows.Next() {
-		var id, anchorsStr, auth string
-		if err := rows.Scan(&id, &anchorsStr, &auth); err != nil {
+		var n RetractableNote
+		var anchorsStr string
+		if err := rows.Scan(&n.ID, &n.OccurredAt, &n.HumanQuote, &anchorsStr, &n.AuthorityAnchor); err != nil {
 			rows.Close()
 			return err
 		}
-		if strings.HasPrefix(auth, "cli://") {
+		n.AuthorityAnchor = strings.TrimSpace(n.AuthorityAnchor)
+		if strings.HasPrefix(n.AuthorityAnchor, "cli://") {
 			continue
 		}
-		var anchors []string
-		_ = json.Unmarshal([]byte(anchorsStr), &anchors)
+		_ = json.Unmarshal([]byte(anchorsStr), &n.Anchors)
 		isCLI := false
-		for _, a := range anchors {
-			if strings.HasPrefix(strings.TrimSpace(a), "cli://") {
+		for i, a := range n.Anchors {
+			a = strings.TrimSpace(a)
+			n.Anchors[i] = a
+			if strings.HasPrefix(a, "cli://") {
 				isCLI = true
 				break
 			}
@@ -605,17 +633,9 @@ WHERE retracted = 0 AND redacted = 0
 		if isCLI {
 			continue
 		}
-		hit := anchorMatchesSources(auth, prefixes)
-		if !hit {
-			for _, a := range anchors {
-				if anchorMatchesSources(a, prefixes) {
-					hit = true
-					break
-				}
-			}
-		}
-		if hit {
-			matchedIDs = append(matchedIDs, id)
+		if matchFn(n) {
+			matchedIDs = append(matchedIDs, n.ID)
+			matchedSet[n.ID] = true
 		}
 	}
 	rows.Close()
@@ -629,7 +649,7 @@ WHERE retracted = 0 AND redacted = 0
 	extRefTexts := make([]string, 0, 16)
 	for _, q := range []string{
 		`SELECT content FROM core_files`,
-		`SELECT anchors_json FROM threads`,
+		`SELECT anchors_json FROM threads WHERE status = 'open'`,
 		`SELECT anchors_json FROM proposals WHERE status = 'pending'`,
 	} {
 		r, qerr := tx.QueryContext(ctx, q)
@@ -645,18 +665,61 @@ WHERE retracted = 0 AND redacted = 0
 			extRefTexts = append(extRefTexts, s)
 		}
 		r.Close()
+		if err := r.Err(); err != nil {
+			return err
+		}
 	}
 
+	protected := make(map[string]bool)
 	for _, id := range matchedIDs {
 		ref := "note://" + id
-		externallyCited := false
 		for _, txt := range extRefTexts {
 			if strings.Contains(txt, ref) {
-				externallyCited = true
+				protected[id] = true
 				break
 			}
 		}
-		if externallyCited {
+	}
+
+	supersededBy := make(map[string][]string)
+	sRows, err := tx.QueryContext(ctx, `
+SELECT id, supersedes_id
+FROM event_notes
+WHERE supersedes_id IS NOT NULL AND retracted = 0 AND redacted = 0;`)
+	if err != nil {
+		return err
+	}
+	for sRows.Next() {
+		var citingID, targetID string
+		if err := sRows.Scan(&citingID, &targetID); err != nil {
+			sRows.Close()
+			return err
+		}
+		supersededBy[targetID] = append(supersededBy[targetID], citingID)
+	}
+	sRows.Close()
+	if err := sRows.Err(); err != nil {
+		return err
+	}
+
+	for changed := true; changed; {
+		changed = false
+		for _, id := range matchedIDs {
+			if protected[id] {
+				continue
+			}
+			for _, citingID := range supersededBy[id] {
+				if !matchedSet[citingID] || protected[citingID] {
+					protected[id] = true
+					changed = true
+					break
+				}
+			}
+		}
+	}
+
+	for _, id := range matchedIDs {
+		if protected[id] {
 			continue
 		}
 		if _, err := tx.ExecContext(ctx, `

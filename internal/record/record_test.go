@@ -47,6 +47,7 @@ func setupRecordFixture(t *testing.T, nowMs int64) (config.Paths, *config.Config
 }
 
 func TestExecuteAggregatesMultipleValidationErrors(t *testing.T) {
+	t.Parallel()
 	nowMs := time.Now().UnixMilli()
 	paths, cfg, reader := setupRecordFixture(t, nowMs)
 
@@ -202,6 +203,7 @@ func TestExecuteAggregatesMultipleValidationErrors(t *testing.T) {
 }
 
 func TestProposalApproveForegroundPreCheck(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	nowMs := int64(1797000000000)
 	paths, cfg, reader := setupRecordFixture(t, nowMs)

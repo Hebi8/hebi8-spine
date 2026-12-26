@@ -194,18 +194,7 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 			if err != nil {
 				return Result{}, fmt.Errorf("load state for rule budget check: %w", err)
 			}
-			activeRules := st.ActiveRedlineRules(req.Origin == outbox.OriginMCP)
-			alreadyActive := false
-			for _, r := range activeRules {
-				if r.SlotKey == req.SlotKey {
-					alreadyActive = true
-					break
-				}
-			}
-			if !alreadyActive && cfg.Quotas.SlotActiveMaxCount > 0 && len(activeRules)+1 > cfg.Quotas.SlotActiveMaxCount {
-				return Result{}, fmt.Errorf("slot_rules active count quota exceeded: %d > max %d", len(activeRules)+1, cfg.Quotas.SlotActiveMaxCount)
-			}
-			if _, err := guard.ValidateRedlineBudget(cfg, activeRules, guard.RedlineRule{
+			if err := validateRuleQuotaAndRedlineBudget(st, cfg, req.Origin == outbox.OriginMCP, guard.RedlineRule{
 				SlotKey:     req.SlotKey,
 				Domain:      domain,
 				Category:    req.Category,
@@ -415,68 +404,8 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 			return Result{}, errors.New(strings.Join(errs, "; "))
 		}
 
-		// Foreground pre-check for proposal visibility and approval when visible in local snapshot state.
-		if reader != nil && (req.Verdict == "approve" || (req.Caller != nil && req.Caller.VisibleDomains != nil)) {
-			st, err := reader.LoadState(ctx, req.NowMs)
-			if err != nil {
-				return Result{}, fmt.Errorf("load state for proposal check: %w", err)
-			}
-			var prop *spine.Proposal
-			for i := range st.Proposals {
-				if st.Proposals[i].ID == req.TargetID {
-					prop = &st.Proposals[i]
-					break
-				}
-			}
-			if prop != nil {
-				if req.Caller != nil && req.Caller.VisibleDomains != nil && !slices.Contains(req.Caller.VisibleDomains, prop.Domain) {
-					return Result{}, fmt.Errorf("domain not visible to this caller")
-				}
-				if req.Verdict == "approve" {
-					if prop.Status != "pending" {
-						return Result{}, fmt.Errorf("proposal %q is no longer pending (status=%s)", req.TargetID, prop.Status)
-					}
-					if prop.CreatedAt != req.ExpectedCreatedAt {
-						return Result{}, fmt.Errorf("proposal %q created_at mismatch: expected %d, actual %d", req.TargetID, req.ExpectedCreatedAt, prop.CreatedAt)
-					}
-					if prop.Kind == "rule_add" || prop.Kind == "rule_update" {
-						var rp struct {
-							Category    string `json:"category"`
-							ScopeFilter string `json:"scope_filter"`
-							Statement   string `json:"statement"`
-							Premise     string `json:"premise"`
-						}
-						if err := json.Unmarshal([]byte(prop.PayloadJSON), &rp); err != nil {
-							return Result{}, fmt.Errorf("decode proposal payload for %q: %w", req.TargetID, err)
-						}
-						scopeFilter := strings.TrimSpace(rp.ScopeFilter)
-						if scopeFilter == "" {
-							scopeFilter = "*"
-						}
-						activeRules := st.ActiveRedlineRules(req.Origin == outbox.OriginMCP)
-						alreadyActive := false
-						for _, r := range activeRules {
-							if r.SlotKey == prop.TargetKey {
-								alreadyActive = true
-								break
-							}
-						}
-						if !alreadyActive && cfg.Quotas.SlotActiveMaxCount > 0 && len(activeRules)+1 > cfg.Quotas.SlotActiveMaxCount {
-							return Result{}, fmt.Errorf("slot_rules active count quota exceeded: %d > max %d", len(activeRules)+1, cfg.Quotas.SlotActiveMaxCount)
-						}
-						if _, err := guard.ValidateRedlineBudget(cfg, activeRules, guard.RedlineRule{
-							SlotKey:     prop.TargetKey,
-							Domain:      prop.Domain,
-							Category:    rp.Category,
-							ScopeFilter: scopeFilter,
-							Statement:   rp.Statement,
-							Active:      true,
-						}); err != nil {
-							return Result{}, err
-						}
-					}
-				}
-			}
+		if err := preflightProposal(ctx, reader, cfg, req); err != nil {
+			return Result{}, err
 		}
 
 		payload, err := outbox.MarshalPayload(outbox.ProposalPayload{
@@ -511,4 +440,62 @@ func Execute(ctx context.Context, paths config.Paths, cfg *config.Config, reader
 		PendingSource: req.Origin == outbox.OriginMCP && !op.BoundCaller(),
 		Status:        "queued",
 	}, nil
+}
+
+func validateRuleQuotaAndRedlineBudget(st *spine.State, cfg *config.Config, excludePendingVerify bool, candidate guard.RedlineRule) error {
+	activeRules := st.ActiveRedlineRules(excludePendingVerify)
+	alreadyActive := slices.ContainsFunc(activeRules, func(r guard.RedlineRule) bool {
+		return r.SlotKey == candidate.SlotKey
+	})
+	if !alreadyActive && cfg.Quotas.SlotActiveMaxCount > 0 && len(activeRules)+1 > cfg.Quotas.SlotActiveMaxCount {
+		return fmt.Errorf("slot_rules active count quota exceeded: %d > max %d", len(activeRules)+1, cfg.Quotas.SlotActiveMaxCount)
+	}
+	_, err := guard.ValidateRedlineBudget(cfg, activeRules, candidate)
+	return err
+}
+
+func preflightProposal(ctx context.Context, reader *spine.Reader, cfg *config.Config, req Request) error {
+	if reader == nil || (req.Verdict != "approve" && (req.Caller == nil || req.Caller.VisibleDomains == nil)) {
+		return nil
+	}
+	st, err := reader.LoadState(ctx, req.NowMs)
+	if err != nil {
+		return fmt.Errorf("load state for proposal check: %w", err)
+	}
+	idx := slices.IndexFunc(st.Proposals, func(p spine.Proposal) bool { return p.ID == req.TargetID })
+	if idx < 0 {
+		return nil
+	}
+	prop := st.Proposals[idx]
+	if req.Caller != nil && req.Caller.VisibleDomains != nil && !slices.Contains(req.Caller.VisibleDomains, prop.Domain) {
+		return fmt.Errorf("domain not visible to this caller")
+	}
+	if req.Verdict != "approve" {
+		return nil
+	}
+	if prop.Status != "pending" {
+		return fmt.Errorf("proposal %q is no longer pending (status=%s)", req.TargetID, prop.Status)
+	}
+	if prop.CreatedAt != req.ExpectedCreatedAt {
+		return fmt.Errorf("proposal %q created_at mismatch: expected %d, actual %d", req.TargetID, req.ExpectedCreatedAt, prop.CreatedAt)
+	}
+	if prop.Kind != "rule_add" && prop.Kind != "rule_update" {
+		return nil
+	}
+	var rp outbox.RulePayload
+	if err := json.Unmarshal([]byte(prop.PayloadJSON), &rp); err != nil {
+		return fmt.Errorf("decode proposal payload for %q: %w", req.TargetID, err)
+	}
+	scopeFilter := strings.TrimSpace(rp.ScopeFilter)
+	if scopeFilter == "" {
+		scopeFilter = "*"
+	}
+	return validateRuleQuotaAndRedlineBudget(st, cfg, req.Origin == outbox.OriginMCP, guard.RedlineRule{
+		SlotKey:     prop.TargetKey,
+		Domain:      prop.Domain,
+		Category:    rp.Category,
+		ScopeFilter: scopeFilter,
+		Statement:   rp.Statement,
+		Active:      true,
+	})
 }

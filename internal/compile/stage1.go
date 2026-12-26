@@ -1878,22 +1878,18 @@ type prefixForkResult struct {
 	IntactHash      string
 	IntactMsgs      []source.RawMessage
 	IntactEps       []storedEpisodeSegment
-	DroppedEps      []storedEpisodeSegment
 	TailMsgs        []source.RawMessage
 	LastIntactScope string
 }
 
 type rewriteCleanup struct {
-	full            bool
-	sourceID        string
-	intactLastSeq   int64
-	intactAnchors   map[string]bool
-	intactMsgIDs    map[int64]bool
-	tailAnchors     map[string]bool
-	tailMsgIDs      map[int64]bool
-	intactEpisodes  []storedEpisodeSegment
-	droppedEpisodes []storedEpisodeSegment
-	intactCleaned   []envelope.CleanedMessage
+	full           bool
+	sourceID       string
+	intactLastSeq  int64
+	intactAnchors  map[string]bool
+	intactMsgIDs   map[int64]bool
+	intactEpisodes []storedEpisodeSegment
+	intactCleaned  []envelope.CleanedMessage
 }
 
 func loadSessionEpisodes(ctx context.Context, db *sql.DB, sourceID, nodeID, sessionKey string) ([]storedEpisodeSegment, error) {
@@ -1966,7 +1962,6 @@ func locateEpisodePrefixFork(eps []storedEpisodeSegment, allMsgs []source.RawMes
 	}
 	if out.HasIntactPrefix {
 		out.IntactEps = eps[:intactCount]
-		out.DroppedEps = eps[intactCount:]
 		out.IntactMsgs = allMsgs[:intactMsgEnd]
 		out.TailMsgs = allMsgs[intactMsgEnd:]
 	}
@@ -1984,16 +1979,6 @@ func newPartialRewriteCleanup(cfg *config.Config, sourceID, app, personaMode str
 			intactMsgIDs[m.ID] = true
 		}
 	}
-	tailAnchors := make(map[string]bool, len(fork.TailMsgs))
-	tailMsgIDs := make(map[int64]bool, len(fork.TailMsgs))
-	for _, m := range fork.TailMsgs {
-		if m.Anchor != "" {
-			tailAnchors[m.Anchor] = true
-		}
-		if m.ID > 0 {
-			tailMsgIDs[m.ID] = true
-		}
-	}
 	var intactCleaned []envelope.CleanedMessage
 	if cfg != nil && len(fork.IntactMsgs) > 0 {
 		intactCleaned = envelope.ProcessSession(fork.IntactMsgs, cfg, envelope.SessionOptions{
@@ -2003,59 +1988,42 @@ func newPartialRewriteCleanup(cfg *config.Config, sourceID, app, personaMode str
 		}).Messages
 	}
 	return &rewriteCleanup{
-		full:            false,
-		sourceID:        sourceID,
-		intactLastSeq:   fork.IntactLastSeq,
-		intactAnchors:   intactAnchors,
-		intactMsgIDs:    intactMsgIDs,
-		tailAnchors:     tailAnchors,
-		tailMsgIDs:      tailMsgIDs,
-		intactEpisodes:  fork.IntactEps,
-		droppedEpisodes: fork.DroppedEps,
-		intactCleaned:   intactCleaned,
+		sourceID:       sourceID,
+		intactLastSeq:  fork.IntactLastSeq,
+		intactAnchors:  intactAnchors,
+		intactMsgIDs:   intactMsgIDs,
+		intactEpisodes: fork.IntactEps,
+		intactCleaned:  intactCleaned,
 	}
 }
 
-// isStaleSessionAnchor reports whether a session-scoped anchor belongs to the
-// rewritten or truncated tail.
-//   - For JSONL transcripts, physical #L line anchors never move across history
-//     backfills while logical message IDs are renumbered by seq; compare only
-//     exact physical anchors against the intact prefix set.
-//   - For H8C transcripts, match current intact/tail sets and stored episode ID
-//     intervals first; for cross-generation historical anchors (such as Stage 0
-//     receipts bound during the quiet window before a rowid shift), verify
-//     occurred_at + human_quote against the Merkle-verified intact prefix.
-func (c *rewriteCleanup) isStaleSessionAnchor(anchor string, isAuthority bool, occurredAt int64, humanQuote string) bool {
-	if c.sourceID == "jsonl" || strings.HasPrefix(anchor, "jsonl://") {
-		return !c.intactAnchors[anchor]
-	}
+// isIntactSessionAnchor reports whether a session-scoped anchor belongs to the
+// Merkle-verified intact prefix (0..IntactLastSeq).
+//   - JSONL transcripts carry immutable physical #L line anchors, so exact membership
+//     in intactAnchors is necessary and sufficient.
+//   - H8C transcripts can shift per-message #id<rowid> across rebuilds; check current
+//     intact IDs and intact episode ID ranges first, then verify occurred_at + human_quote
+//     against the SHA-256-verified intact prefix messages.
+func (c *rewriteCleanup) isIntactSessionAnchor(anchor string, isAuthority bool, occurredAt int64, humanQuote string) bool {
 	if c.intactAnchors[anchor] {
-		return false
-	}
-	if c.tailAnchors[anchor] {
 		return true
+	}
+	if c.sourceID == "jsonl" || strings.HasPrefix(anchor, "jsonl://") {
+		return false
 	}
 	id, ok := parseH8CAnchorMsgID(anchor)
 	if !ok {
-		return false
-	}
-	if c.intactMsgIDs[id] {
-		return false
-	}
-	if c.tailMsgIDs[id] {
 		return true
 	}
-	for _, ep := range c.droppedEpisodes {
-		if id >= ep.FirstMsgID && id <= ep.LastMsgID {
-			return true
-		}
+	if c.intactMsgIDs[id] {
+		return true
 	}
 	for _, ep := range c.intactEpisodes {
 		if id >= ep.FirstMsgID && id <= ep.LastMsgID && c.hasIntactTimestamp(isAuthority, occurredAt) {
-			return false
+			return true
 		}
 	}
-	return !c.matchesIntactMessage(isAuthority, occurredAt, humanQuote)
+	return c.matchesIntactMessage(isAuthority, occurredAt, humanQuote)
 }
 
 func (c *rewriteCleanup) hasIntactTimestamp(isAuthority bool, occurredAt int64) bool {
@@ -2114,10 +2082,21 @@ func applyRewriteCleanup(ctx context.Context, tx *sql.Tx, sourceID string, ref s
 			sourceID, ref.NodeID, ref.SessionKey)
 		return err
 	}
-	if err := retractUnreferencedTailNotes(ctx, tx, prefixes, cleanup, "source_rewritten"); err != nil {
+	err := store.RetractUnreferencedNotesWhere(ctx, tx, "source_rewritten", func(n store.RetractableNote) bool {
+		if store.AnchorMatchesSources(n.AuthorityAnchor, prefixes) {
+			return !cleanup.isIntactSessionAnchor(n.AuthorityAnchor, true, n.OccurredAt, n.HumanQuote)
+		}
+		for _, a := range n.Anchors {
+			if store.AnchorMatchesSources(a, prefixes) && !cleanup.isIntactSessionAnchor(a, false, n.OccurredAt, n.HumanQuote) {
+				return true
+			}
+		}
+		return false
+	})
+	if err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `DELETE FROM episodes WHERE source_id = ? AND node_id = ? AND session_key = ? AND first_seq > ?;`,
+	_, err = tx.ExecContext(ctx, `DELETE FROM episodes WHERE source_id = ? AND node_id = ? AND session_key = ? AND first_seq > ?;`,
 		sourceID, ref.NodeID, ref.SessionKey, cleanup.intactLastSeq)
 	return err
 }
@@ -2155,175 +2134,6 @@ WHERE source_id = ? AND node_id = ? AND session_key = ? AND first_seq = ?;`,
 		return false, err
 	}
 	return true, nil
-}
-
-// retractUnreferencedTailNotes retracts un-redacted notes referencing non-intact (rewritten tail)
-// anchors of the session while preserving intact-prefix notes, cli:// notes, and notes cited by
-// core_files, pending proposals, open threads, or active superseding notes.
-func retractUnreferencedTailNotes(ctx context.Context, tx *sql.Tx, prefixes []string, cleanup *rewriteCleanup, reason string) error {
-	if len(prefixes) == 0 || cleanup == nil {
-		return nil
-	}
-	rows, err := tx.QueryContext(ctx, `
-SELECT id, occurred_at, COALESCE(human_quote, ''), anchors_json, COALESCE(authority_anchor, '')
-FROM event_notes
-WHERE retracted = 0 AND redacted = 0
-  AND COALESCE(authority_anchor, '') NOT LIKE 'cli://%';`)
-	if err != nil {
-		return err
-	}
-	var matchedIDs []string
-	matchedSet := make(map[string]bool)
-	for rows.Next() {
-		var id, humanQuote, anchorsStr, auth string
-		var occurredAt int64
-		if err := rows.Scan(&id, &occurredAt, &humanQuote, &anchorsStr, &auth); err != nil {
-			rows.Close()
-			return err
-		}
-		if strings.HasPrefix(auth, "cli://") {
-			continue
-		}
-		var anchors []string
-		_ = json.Unmarshal([]byte(anchorsStr), &anchors)
-		isCLI := false
-		for _, a := range anchors {
-			if strings.HasPrefix(strings.TrimSpace(a), "cli://") {
-				isCLI = true
-				break
-			}
-		}
-		if isCLI {
-			continue
-		}
-		hasStaleSessionAnchor := false
-		auth = strings.TrimSpace(auth)
-		if anchorMatchesSessionPrefixes(auth, prefixes) {
-			hasStaleSessionAnchor = cleanup.isStaleSessionAnchor(auth, true, occurredAt, humanQuote)
-		} else {
-			for _, a := range anchors {
-				a = strings.TrimSpace(a)
-				if anchorMatchesSessionPrefixes(a, prefixes) && cleanup.isStaleSessionAnchor(a, false, occurredAt, humanQuote) {
-					hasStaleSessionAnchor = true
-					break
-				}
-			}
-		}
-		if hasStaleSessionAnchor {
-			matchedIDs = append(matchedIDs, id)
-			matchedSet[id] = true
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if len(matchedIDs) == 0 {
-		return nil
-	}
-
-	extRefTexts := make([]string, 0, 16)
-	for _, q := range []string{
-		`SELECT content FROM core_files`,
-		`SELECT anchors_json FROM threads WHERE status = 'open'`,
-		`SELECT anchors_json FROM proposals WHERE status = 'pending'`,
-	} {
-		r, qerr := tx.QueryContext(ctx, q)
-		if qerr != nil {
-			return qerr
-		}
-		for r.Next() {
-			var s string
-			if serr := r.Scan(&s); serr != nil {
-				r.Close()
-				return serr
-			}
-			extRefTexts = append(extRefTexts, s)
-		}
-		r.Close()
-		if rerr := r.Err(); rerr != nil {
-			return rerr
-		}
-	}
-
-	protected := make(map[string]bool)
-	for _, id := range matchedIDs {
-		ref := "note://" + id
-		for _, txt := range extRefTexts {
-			if strings.Contains(txt, ref) {
-				protected[id] = true
-				break
-			}
-		}
-	}
-
-	supersededBy := make(map[string][]string)
-	sRows, err := tx.QueryContext(ctx, `
-SELECT id, supersedes_id
-FROM event_notes
-WHERE supersedes_id IS NOT NULL AND retracted = 0 AND redacted = 0;`)
-	if err != nil {
-		return err
-	}
-	for sRows.Next() {
-		var citingID, targetID string
-		if err := sRows.Scan(&citingID, &targetID); err != nil {
-			sRows.Close()
-			return err
-		}
-		supersededBy[targetID] = append(supersededBy[targetID], citingID)
-	}
-	sRows.Close()
-	if err := sRows.Err(); err != nil {
-		return err
-	}
-
-	for changed := true; changed; {
-		changed = false
-		for _, id := range matchedIDs {
-			if protected[id] {
-				continue
-			}
-			for _, citingID := range supersededBy[id] {
-				if !matchedSet[citingID] || protected[citingID] {
-					protected[id] = true
-					changed = true
-					break
-				}
-			}
-		}
-	}
-
-	for _, id := range matchedIDs {
-		if protected[id] {
-			continue
-		}
-		if _, err := tx.ExecContext(ctx, `
-UPDATE event_notes
-SET retracted = 1, retracted_reason = ?
-WHERE id = ? AND redacted = 0;`, reason, id); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func anchorMatchesSessionPrefixes(anchor string, prefixes []string) bool {
-	if anchor == "" {
-		return false
-	}
-	for _, p := range prefixes {
-		if anchor == p {
-			return true
-		}
-		if strings.HasPrefix(anchor, p) {
-			rest := anchor[len(p):]
-			if rest == "" || rest[0] == '#' || rest[0] == '@' {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func parseH8CAnchorMsgID(anchor string) (int64, bool) {

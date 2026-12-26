@@ -283,37 +283,7 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 	c.Scope = scope
 	c.Domain = domain
 	c.PersonaMode = mode
-	migrated := b.SessionKey != "" && s.opts.SessionKey == "" && sig.InstanceID != "" && b.InstanceID != sig.InstanceID
-	if migrated {
-		if s.pinnedHostID != "" && s.pinnedHostID != b.HostSessionID {
-			return c, errUnbound
-		}
-		if b.Scope == "" || !s.cfg.IsDomainVisible(b.Scope, b.Domain) {
-			return c, errUnbound
-		}
-		if len(narrowVisible(b.Scope)) == 0 {
-			return c, fmt.Errorf("no visible domains for this caller")
-		}
-		if s.paths.CacheDir == "" {
-			b = outbox.RecentSession{}
-		} else {
-			claimed := b
-			claimed.InstanceID = sig.InstanceID
-			claimed.UpdatedAt = max(nowMs, b.UpdatedAt)
-			ok, cerr := outbox.ClaimRecentSession(s.paths.RecentSessionsLock(), s.paths.RecentSessionsFile(), b, claimed)
-			if cerr != nil {
-				return c, cerr
-			}
-			if !ok {
-				if s.pinned != "" {
-					return c, errUnbound
-				}
-				b = outbox.RecentSession{}
-			} else {
-				b = claimed
-			}
-		}
-	}
+	migrated := false
 	if b.SessionKey != "" {
 		if s.pinnedHostID != "" && s.pinnedHostID != b.HostSessionID {
 			return c, errUnbound
@@ -321,6 +291,33 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 		if b.Scope == "" || !s.cfg.IsDomainVisible(b.Scope, b.Domain) {
 			return c, errUnbound
 		}
+		if s.opts.SessionKey == "" && sig.InstanceID != "" && b.InstanceID != sig.InstanceID {
+			migrated = true
+			if len(narrowVisible(b.Scope)) == 0 {
+				return c, fmt.Errorf("no visible domains for this caller")
+			}
+			if s.paths.CacheDir == "" {
+				b = outbox.RecentSession{}
+			} else {
+				claimed := b
+				claimed.InstanceID = sig.InstanceID
+				claimed.UpdatedAt = max(nowMs, b.UpdatedAt)
+				ok, cerr := outbox.ClaimRecentSession(s.paths.RecentSessionsLock(), s.paths.RecentSessionsFile(), b, claimed)
+				if cerr != nil {
+					return c, cerr
+				}
+				if !ok {
+					if s.pinned != "" {
+						return c, errUnbound
+					}
+					b = outbox.RecentSession{}
+				} else {
+					b = claimed
+				}
+			}
+		}
+	}
+	if b.SessionKey != "" {
 		c.key = b.SessionKey
 		c.HookBound = true
 		c.Generation = b.Generation

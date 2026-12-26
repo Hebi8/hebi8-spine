@@ -2,31 +2,20 @@ package mcp_test
 
 import (
 	"encoding/json"
-	"fmt"
-	"os"
-	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/Hebi8/hebi8-spine/internal/hook"
 	"github.com/Hebi8/hebi8-spine/internal/host"
-	"github.com/Hebi8/hebi8-spine/internal/lock"
 	"github.com/Hebi8/hebi8-spine/internal/mcp"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/record"
 	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
-
-func TestPrintOwnLauncherHelper(t *testing.T) {
-	if os.Getenv("H8S_PRINT_LAUNCHER") != "1" {
-		return
-	}
-	fmt.Print(host.Launcher())
-	os.Exit(0)
-}
 
 func TestMCPRecordRejectsAnchorOverride(t *testing.T) {
 	now := time.UnixMilli(1797100000000)
@@ -295,28 +284,16 @@ func TestMCPDeadProcessResumeLiveGuardAmbientRejectAndKeepalive(t *testing.T) {
 	})
 
 	t.Run("concurrent_dead_process_resume_grants_at_most_one_launcher", func(t *testing.T) {
-		if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
-			t.Skip("real launcher liveness probe requires darwin or linux")
-		}
-		launcherA := host.Launcher()
-		cmd := exec.Command(os.Args[0], "-test.run=^TestPrintOwnLauncherHelper$")
-		cmd.Env = append(os.Environ(), "H8S_PRINT_LAUNCHER=1")
-		out, err := cmd.Output()
-		if err != nil {
-			t.Fatalf("resolve second live launcher: %v", err)
-		}
-		launcherB := strings.TrimSpace(string(out))
-		if !strings.HasPrefix(launcherA, "process:") || !strings.HasPrefix(launcherB, "process:") ||
-			launcherA == launcherB || !host.LauncherAlive(launcherA) || !host.LauncherAlive(launcherB) {
-			t.Skipf("two distinct live launchers unavailable: A=%q B=%q", launcherA, launcherB)
-		}
-
+		const (
+			launcherA = "instance:live-launcher-a"
+			launcherB = "instance:live-launcher-b"
+		)
 		now := time.UnixMilli(1797240000000)
 		paths, cfg, dir := setupMCPTestWorkspace(t, now.UnixMilli())
 		reader := spine.NewReader(paths, cfg)
 		defer reader.Close()
 
-		env := func(k string) string {
+		baseEnv := func(k string) string {
 			if k == "CLAUDE_CODE_SESSION_ID" {
 				return "race-dead-1"
 			}
@@ -327,28 +304,42 @@ func TestMCPDeadProcessResumeLiveGuardAmbientRejectAndKeepalive(t *testing.T) {
 			LauncherID:       deadLauncher,
 			ScopeFlag:        scope,
 			Stdin:            strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"race-dead-1","cwd":"` + dir + `"}`),
-			Getenv:           env,
+			Getenv:           baseEnv,
 			Now:              now,
 			DisableSpawnSync: true,
 		}); err != nil {
 			t.Fatal(err)
 		}
 
+		// Deterministic barrier right after both servers read the dead entry via localBindings()+selectBinding()
+		// and immediately before ClaimRecentSession(), with zero OS subprocesses and zero time.Sleep.
+		var arrived atomic.Int32
+		release := make(chan struct{})
+		barrierEnv := func() func(string) string {
+			var once sync.Once
+			return func(k string) string {
+				if k == "H8S_SCOPE" {
+					once.Do(func() {
+						if arrived.Add(1) == 2 {
+							close(release)
+						}
+						<-release
+					})
+				}
+				return baseEnv(k)
+			}
+		}
+
 		resumedAt := now.Add(5 * time.Second)
 		srvA := mcp.NewServer(paths, cfg, reader, mcp.Options{
-			LauncherID: launcherA, Cwd: dir, Getenv: env,
+			LauncherID: launcherA, Cwd: dir, Getenv: barrierEnv(),
 			NowFn: func() time.Time { return resumedAt }, DisableSpawnSync: true,
 		})
 		srvB := mcp.NewServer(paths, cfg, reader, mcp.Options{
-			LauncherID: launcherB, Cwd: dir, Getenv: env,
+			LauncherID: launcherB, Cwd: dir, Getenv: barrierEnv(),
 			NowFn: func() time.Time { return resumedAt }, DisableSpawnSync: true,
 		})
 
-		// Hold recent_sessions.lock while both live launchers read the dead entry and race to claim it.
-		fl, err := lock.AcquireExclusive(paths.RecentSessionsLock())
-		if err != nil {
-			t.Fatal(err)
-		}
 		var resA, resB mcpToolCallResult
 		var wg sync.WaitGroup
 		wg.Add(2)
@@ -360,32 +351,15 @@ func TestMCPDeadProcessResumeLiveGuardAmbientRejectAndKeepalive(t *testing.T) {
 			defer wg.Done()
 			resB = invokeMCPTool(t, srvB, "h8s_recall", map[string]any{"query": "race"})
 		}()
-		time.Sleep(40 * time.Millisecond)
-		if err := fl.Close(); err != nil {
-			t.Fatal(err)
-		}
 		wg.Wait()
 
-		okCount := 0
-		var winnerLauncher string
-		var winnerSrv, loserSrv *mcp.Server
-		if !resA.IsError {
-			okCount++
-			winnerLauncher = launcherA
-			winnerSrv = srvA
-			loserSrv = srvB
+		if resA.IsError == resB.IsError {
+			t.Fatalf("expected exactly 1 launcher to win concurrent dead-process resume (A=%+v, B=%+v)", resA, resB)
 		}
-		if !resB.IsError {
-			okCount++
-			winnerLauncher = launcherB
-			winnerSrv = srvB
-			loserSrv = srvA
+		winnerLauncher, winnerSrv, loserSrv := launcherA, srvA, srvB
+		if resA.IsError {
+			winnerLauncher, winnerSrv, loserSrv = launcherB, srvB, srvA
 		}
-		if okCount != 1 {
-			t.Fatalf("expected exactly 1 launcher to win concurrent dead-process resume, got %d (A=%+v, B=%+v)", okCount, resA, resB)
-		}
-
-		// Loser must stay unbound while winner remains alive and authorized.
 		if retry := invokeMCPTool(t, loserSrv, "h8s_recall", map[string]any{"query": "race"}); !retry.IsError {
 			t.Fatalf("losing launcher unexpectedly gained read access: %+v", retry)
 		}

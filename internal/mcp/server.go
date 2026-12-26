@@ -125,8 +125,13 @@ func NewServer(paths config.Paths, cfg *config.Config, reader *spine.Reader, opt
 		nowFn = time.Now
 	}
 
-	home, _ := os.UserHomeDir()
-	userCfgDir, _ := os.UserConfigDir()
+	var home, userCfgDir string
+	if opts.Getenv == nil {
+		home, _ = os.UserHomeDir()
+		userCfgDir, _ = os.UserConfigDir()
+	} else {
+		home, userCfgDir = getenv("HOME"), getenv("XDG_CONFIG_HOME")
+	}
 	node := config.ResolveNodeIdentityWithEnv(cfg, getenv, home, userCfgDir)
 
 	s := &Server{paths: paths, cfg: cfg, reader: reader, opts: opts, node: node, getenv: getenv, nowFn: nowFn}

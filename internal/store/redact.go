@@ -61,6 +61,12 @@ func (s RedactionSource) prefixes() []string {
 	return out
 }
 
+// AnchorMatchesSources reports whether anchor matches any canonical session prefix
+// (exact match or followed by #id, @r, or @t boundary).
+func AnchorMatchesSources(anchor string, prefixes []string) bool {
+	return anchorMatchesSources(anchor, prefixes)
+}
+
 func anchorMatchesSources(anchor string, prefixes []string) bool {
 	if anchor == "" {
 		return false
