@@ -265,20 +265,32 @@ func TestWindowsZipAndRollback(t *testing.T) {
 }
 
 func TestDarwinSignBeforeRename(t *testing.T) {
-	const formal = "Identifier=org.example.app\nAuthority=Leaf\nAuthority=Root"
+	const formal = "Identifier=org.example.app\nAuthority=Leaf\nAuthority=Root\nTeamIdentifier=not set"
+	const formalTeam = "Identifier=io.github.hebi8.h8s\nAuthority=Developer ID Application: Original Team\nTeamIdentifier=TEAM000001"
+	const developerID = "Identifier=io.github.hebi8.h8s\nAuthority=Developer ID Application: Example Org\nTeamIdentifier=TEAM123456"
+	const wrongIdentDevID = "Identifier=org.other.tool\nAuthority=Developer ID Application: Example Org\nTeamIdentifier=TEAM123456"
 	const adhoc = "Signature=adhoc\nIdentifier=temp"
 	const adHocArgs = "-s - -f --identifier io.github.hebi8.h8s"
+	const devIDVerifyCmd = "--verify --strict -R=" + developerIDRequirement
 	for _, tc := range []struct {
-		name, info, override, identity, sign string
-		fail                                 bool
+		name, info, stagedInfo, override, identity, sign string
+		fail                                             bool
 	}{
-		{"unsigned", "", "", "-", adHocArgs, false},
-		{"adhoc", adhoc, "", "-", adHocArgs, false},
-		{"presigned", formal, "", "Leaf", "", false},
-		{"resign", formal, "", "Leaf", "--force --sign Leaf --identifier org.example.app", false},
-		{"override", formal, "Another", "Another", "--force --sign Another --identifier org.example.app", false},
-		{"invalid", adhoc, "", "-", adHocArgs, true},
-		{"wrong requirement", formal, "", "Leaf", "--force --sign Leaf --identifier org.example.app", true},
+		{"unsigned", "", "", "", "-", adHocArgs, false},
+		{"adhoc", adhoc, "", "", "-", adHocArgs, false},
+		{"adhoc keeps presigned release", adhoc, developerID, "", "Developer ID Application: Example Org", "", false},
+		{"adhoc rejects corrupt presigned release", adhoc, developerID, "", "", "", true},
+		{"adhoc rejects foreign developer id identifier", adhoc, wrongIdentDevID, "", "", "", true},
+		{"unsigned keeps presigned release", "", developerID, "", "Developer ID Application: Example Org", "", false},
+		{"self-signed upgrades to developer id", formal, developerID, "", "Developer ID Application: Example Org", "", false},
+		{"self-signed rejects corrupt presigned release without local resign", formal, wrongIdentDevID, "", "", "", true},
+		{"team-signed rejects mismatched team developer id", formalTeam, developerID, "", "", "", true},
+		{"presigned", formal, formal, "", "Leaf", "", false},
+		{"resign", formal, "", "", "Leaf", "--force --sign Leaf --identifier org.example.app", false},
+		{"override", formal, developerID, "Another", "Another", "--force --sign Another --identifier org.example.app", false},
+		{"override adhoc", formal, developerID, "-", "-", "-s - -f --identifier org.example.app", false},
+		{"invalid", adhoc, "", "", "-", adHocArgs, true},
+		{"wrong requirement", formal, "", "", "Leaf", "--force --sign Leaf --identifier org.example.app", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			u, path, _ := fixture(t, "darwin", false)
@@ -289,13 +301,17 @@ func TestDarwinSignBeforeRename(t *testing.T) {
 				cmd := strings.Join(args[:len(args)-1], " ")
 				calls = append(calls, cmd)
 				if cmd == "-dvvv" {
+					info := tc.info
 					if file != path {
-						t.Errorf("inspected %s", file)
+						if filepath.Dir(file) != filepath.Dir(path) {
+							t.Fatalf("expected staged file: %s", file)
+						}
+						info = tc.stagedInfo
 					}
-					if tc.info == "" {
+					if info == "" {
 						return []byte("code object is not signed at all"), errors.New("unsigned")
 					}
-					return []byte(tc.info), nil
+					return []byte(info), nil
 				}
 				if cmd == "-d -r-" {
 					return []byte("# designated => implicit\ndesignated => original"), nil
@@ -307,8 +323,20 @@ func TestDarwinSignBeforeRename(t *testing.T) {
 					t.Fatalf("replaced before signing")
 				}
 				if args[0] == "--verify" {
-					if tc.info == formal && tc.override == "" && cmd != "--verify -R=original" {
+					if tc.info == formal && tc.override == "" && tc.stagedInfo == "" && cmd != "--verify -R=original" {
 						t.Fatalf("wrong requirement: %s", cmd)
+					}
+					if cmd == "--verify -R=original" && !signed && tc.stagedInfo != tc.info {
+						return nil, errors.New("requirement mismatch")
+					}
+					if cmd == devIDVerifyCmd {
+						if tc.stagedInfo != developerID || tc.fail {
+							return nil, errors.New("developer id requirement mismatch")
+						}
+						return nil, nil
+					}
+					if tc.stagedInfo != "" && tc.override == "" && tc.stagedInfo != tc.info {
+						t.Fatalf("expected strict developer ID requirement check, got %s", cmd)
 					}
 					if tc.fail || (tc.sign != "" && !signed) {
 						return nil, errors.New("failed verification")

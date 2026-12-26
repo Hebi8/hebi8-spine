@@ -6,11 +6,14 @@ import (
 	"strings"
 )
 
-const DefaultCodeSignIdentifier = "io.github.hebi8.h8s"
+const (
+	DefaultCodeSignIdentifier = "io.github.hebi8.h8s"
+	developerIDRequirement    = `anchor apple generic and identifier "` + DefaultCodeSignIdentifier + `" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13]`
+)
 
 type CodeSignInfo struct {
-	AdHoc                 bool
-	Identifier, Authority string
+	AdHoc                                 bool
+	Identifier, Authority, TeamIdentifier string
 }
 
 func ParseCodeSignOutput(output string) CodeSignInfo {
@@ -25,6 +28,10 @@ func ParseCodeSignOutput(output string) CodeSignInfo {
 		case "Authority": // Leaf certificate first.
 			if info.Authority == "" {
 				info.Authority = value
+			}
+		case "TeamIdentifier":
+			if value != "" && !strings.EqualFold(value, "not set") {
+				info.TeamIdentifier = value
 			}
 		}
 	}
@@ -45,31 +52,56 @@ func designatedRequirement(output string) string {
 	return implicit
 }
 
-func (u *Updater) sign(ctx context.Context, path, staged, identity string) (string, error) {
-	out, err := u.codesign(ctx, "-dvvv", path)
-	if err != nil && !strings.Contains(strings.ToLower(string(out)), "not signed") {
-		return "", fmt.Errorf("inspect existing signature: %w: %s", err, out)
-	}
-	info := ParseCodeSignOutput(string(out))
-	identifier := DefaultCodeSignIdentifier
-	verify := []string{"--verify", staged}
-	args := []string{"-s", "-", "-f"}
-	if !info.AdHoc && info.Authority != "" {
-		if info.Identifier != "" {
-			identifier = info.Identifier
+func (u *Updater) inspectSignature(ctx context.Context, target string) (CodeSignInfo, error) {
+	out, err := u.codesign(ctx, "-dvvv", target)
+	if err != nil {
+		if strings.Contains(strings.ToLower(string(out)), "not signed") {
+			return CodeSignInfo{}, nil
 		}
-		if identity == "" {
-			identity = info.Authority
-			out, err = u.codesign(ctx, "-d", "-r-", path)
+		return CodeSignInfo{}, fmt.Errorf("inspect signature of %s: %w: %s", target, err, out)
+	}
+	return ParseCodeSignOutput(string(out)), nil
+}
+
+func (u *Updater) sign(ctx context.Context, path, staged, identity string) (string, error) {
+	info, err := u.inspectSignature(ctx, path)
+	if err != nil {
+		return "", err
+	}
+	identifier := DefaultCodeSignIdentifier
+	if !info.AdHoc && info.Authority != "" && info.Identifier != "" {
+		identifier = info.Identifier
+	}
+	verify := []string{"--verify", staged}
+	if identity == "" {
+		if !info.AdHoc && info.Authority != "" {
+			out, err := u.codesign(ctx, "-d", "-r-", path)
 			if req := designatedRequirement(string(out)); err == nil && req != "" {
 				verify = []string{"--verify", "-R=" + req, staged}
 				if _, err := u.codesign(ctx, verify...); err == nil {
-					return identity, nil
+					return info.Authority, nil
 				}
 			}
 		}
+		stagedInfo, err := u.inspectSignature(ctx, staged)
+		if err != nil {
+			return "", err
+		}
+		if !stagedInfo.AdHoc && stagedInfo.Authority != "" {
+			if info.TeamIdentifier != "" {
+				return "", fmt.Errorf("staged binary does not satisfy installed signature requirement")
+			}
+			if out, err := u.codesign(ctx, "--verify", "--strict", "-R="+developerIDRequirement, staged); err != nil {
+				return "", fmt.Errorf("verify pre-signed binary: %w: %s", err, out)
+			}
+			return stagedInfo.Authority, nil
+		}
+		if !info.AdHoc && info.Authority != "" {
+			identity = info.Authority
+		}
 	}
-	if identity != "" {
+	args := []string{"-s", "-", "-f"}
+	if identity != "" && identity != "-" {
 		args = []string{"--force", "--sign", identity}
 	} else {
 		identity = "-"
