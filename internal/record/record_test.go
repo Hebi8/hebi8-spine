@@ -92,6 +92,36 @@ func TestExecuteAggregatesMultipleValidationErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("rule_aggregates_secrets_in_statement_premise_and_human_quote", func(t *testing.T) {
+		secretVal := "sk-" + "1234567890abcdefghijklmnop"
+		_, err := record.Execute(context.Background(), paths, cfg, reader, record.Request{
+			Action:     outbox.KindRule,
+			Origin:     outbox.OriginCLI,
+			NodeID:     cfg.NodeID,
+			NodeName:   cfg.NodeName,
+			Scope:      "repo:acme/app",
+			Domain:     "work",
+			SlotKey:    "pref:dual-secret",
+			Category:   "preference",
+			Statement:  "token " + secretVal,
+			Premise:    "premise " + secretVal,
+			HumanQuote: "quote " + secretVal,
+			NowMs:      nowMs,
+		})
+		if err == nil {
+			t.Fatal("expected aggregated rule secret error")
+		}
+		for _, want := range []string{
+			"secret guard rejected slot_rules.statement",
+			"secret guard rejected slot_rules.premise",
+			"secret guard rejected human_quote",
+		} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("rule secret error missing %q: %s", want, err.Error())
+			}
+		}
+	})
+
 	t.Run("rule_handoff_retract_proposal_aggregate_violations", func(t *testing.T) {
 		_, err := record.Execute(context.Background(), paths, cfg, reader, record.Request{
 			Action:   outbox.KindRule,
@@ -252,6 +282,15 @@ func TestProposalApproveForegroundPreCheck(t *testing.T) {
 	if err := store.ResolveProposal(ctx, tx, cfg, alreadyResolvedID, "reject", propCreated, "no", "cli://desk@t1796999000005", nowMs-1000); err != nil {
 		t.Fatal(err)
 	}
+	lifeProposalID, err := store.InsertProposal(ctx, tx, cfg, store.ProposalInput{
+		ID: "prop_life_hidden", Domain: "life", Kind: "manual_tune", Reason: "stable_pattern",
+		TargetKey: "cfg:life", Summary: "life-only proposal",
+		PayloadJSON: `{}`,
+		Anchors:     []string{"cli://desk@t1796999000006"}, CreatedAt: propCreated,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
@@ -300,6 +339,27 @@ func TestProposalApproveForegroundPreCheck(t *testing.T) {
 		TargetID: withinBudgetID, Verdict: "approve", ExpectedCreatedAt: propCreated, NowMs: nowMs,
 	}); err == nil || !strings.Contains(err.Error(), "active count quota exceeded") {
 		t.Fatalf("expected active count quota error, got: %v", err)
+	}
+
+	// 5b. Restricted MCP caller targeting a hidden-domain proposal MUST fail with domain error
+	// without leaking the hidden proposal's actual created_at timestamp or status.
+	for _, verdict := range []string{"approve", "reject"} {
+		_, err := record.Execute(ctx, paths, cfg, reader, record.Request{
+			Action: outbox.KindProposal, Origin: outbox.OriginMCP, NodeID: cfg.NodeID, NodeName: cfg.NodeName,
+			SessionKey: "claude-code:restricted",
+			Scope:      "repo:acme/app", Domain: "work",
+			Caller: &outbox.Caller{
+				HookBound: true, Scope: "repo:acme/app", Domain: "work",
+				PersonaMode: "interactive", VisibleDomains: []string{"work"},
+			},
+			TargetID: lifeProposalID, Verdict: verdict, ExpectedCreatedAt: 1, NowMs: nowMs,
+		})
+		if err == nil || !strings.Contains(err.Error(), "domain not visible to this caller") {
+			t.Fatalf("restricted %s on hidden life proposal = %v, want domain not visible", verdict, err)
+		}
+		if strings.Contains(err.Error(), fmt.Sprint(propCreated)) || strings.Contains(err.Error(), "created_at") {
+			t.Fatalf("restricted %s leaked hidden proposal created_at: %v", verdict, err)
+		}
 	}
 
 	// Ensure none of the rejected approvals were queued.

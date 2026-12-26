@@ -1,9 +1,12 @@
 package syncer
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +16,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
@@ -95,15 +100,18 @@ func HandleSyncRequest(ctx context.Context, paths config.Paths, req SyncRequest,
 		if err != nil {
 			return SyncResponse{}, fmt.Errorf("read latest.db.zst: %w", err)
 		}
-		// Re-check meta to ensure latest.db.zst and latest.meta.json come from the same export.
+		// Verify zst uncompressed SHA-256 against meta AND re-check meta to rule out
+		// a torn export between latest.db.zst rename and latest.meta.json rename.
 		metaAfter, okAfter, errAfter := readLatestSnapshotMeta(paths.LatestSnapshotMeta())
-		if errAfter == nil && okAfter && metaAfter.SHA256 == meta.SHA256 && metaAfter.Rev == meta.Rev && metaAfter.Epoch == meta.Epoch {
+		if errAfter == nil && okAfter &&
+			metaAfter.SHA256 == meta.SHA256 && metaAfter.Rev == meta.Rev && metaAfter.Epoch == meta.Epoch &&
+			verifyZstSHA256(zstBytes, meta.SHA256) {
 			matched = true
 			break
 		}
 	}
 	if !matched {
-		return SyncResponse{}, fmt.Errorf("snapshot metadata changed concurrently during sync read")
+		return SyncResponse{}, fmt.Errorf("snapshot metadata and archive mismatched during sync read")
 	}
 
 	return SyncResponse{
@@ -289,4 +297,21 @@ func readLatestSnapshotMeta(path string) (store.SnapshotMeta, bool, error) {
 		return store.SnapshotMeta{}, false, fmt.Errorf("decode latest.meta.json: %w", err)
 	}
 	return meta, true, nil
+}
+
+func verifyZstSHA256(zstBytes []byte, wantSHA string) bool {
+	wantSHA = strings.TrimSpace(wantSHA)
+	if wantSHA == "" {
+		return false
+	}
+	dec, err := zstd.NewReader(bytes.NewReader(zstBytes))
+	if err != nil {
+		return false
+	}
+	defer dec.Close()
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, dec); err != nil {
+		return false
+	}
+	return strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), wantSHA)
 }

@@ -94,12 +94,12 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 	queriedOpIDs := extractQueriedOpIDs(req.Query)
 
 	// Keep the lexicon, supersession graph and text matches on one inode.
+	restricted := r.cfg != nil && slices.ContainsFunc(r.cfg.Domains, func(d string) bool { return !domainMatches(d, visibleDomains) })
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	db := r.db
 	if db != nil {
 		st.HasSnapshot = true
-		restricted := r.cfg != nil && slices.ContainsFunc(r.cfg.Domains, func(d string) bool { return !domainMatches(d, visibleDomains) })
 		err = r.querySnapshotForRecall(ctx, db, st, nowMs, restricted, queriedOpIDs)
 	}
 	if err != nil {
@@ -182,15 +182,11 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 	}
 
 	// Graceful relaxation for 3+ term queries when strict AND yields zero notes and zero trunk hits.
+	// Since strict N-group matches are empty, every candidate meeting >= N-1 hits exactly N-1 groups.
 	var relaxedMinGroups int
 	if len(termGroups) >= 3 && len(matchedNotes) == 0 && len(matchedTrunk) == 0 {
 		minGroups := max(2, len(termGroups)-1)
 
-		type scoredNote struct {
-			note EventNote
-			hits int
-		}
-		var noteCands []scoredNote
 		for _, n := range st.EventNotes {
 			if n.Redacted {
 				continue
@@ -207,31 +203,20 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 			if req.Scope != "" && n.Scope != req.Scope {
 				continue
 			}
-			if hits := countMatchedTermGroups(noteHaystack(n), termGroups); hits >= minGroups {
-				noteCands = append(noteCands, scoredNote{note: n, hits: hits})
+			if countMatchedTermGroups(noteHaystack(n), termGroups) >= minGroups {
+				matchedNotes = append(matchedNotes, n)
 			}
 		}
-		sort.SliceStable(noteCands, func(i, j int) bool {
-			if noteCands[i].hits != noteCands[j].hits {
-				return noteCands[i].hits > noteCands[j].hits
+		sort.SliceStable(matchedNotes, func(i, j int) bool {
+			if matchedNotes[i].OccurredAt != matchedNotes[j].OccurredAt {
+				return matchedNotes[i].OccurredAt > matchedNotes[j].OccurredAt
 			}
-			if noteCands[i].note.OccurredAt != noteCands[j].note.OccurredAt {
-				return noteCands[i].note.OccurredAt > noteCands[j].note.OccurredAt
-			}
-			return noteCands[i].note.ID < noteCands[j].note.ID
+			return matchedNotes[i].ID < matchedNotes[j].ID
 		})
-		if len(noteCands) > 12 {
-			noteCands = noteCands[:12]
-		}
-		for _, sc := range noteCands {
-			matchedNotes = append(matchedNotes, sc.note)
+		if len(matchedNotes) > 12 {
+			matchedNotes = matchedNotes[:12]
 		}
 
-		type scoredTrunk struct {
-			node TrunkNode
-			hits int
-		}
-		var trunkCands []scoredTrunk
 		for _, tn := range st.TrunkNodes {
 			if tn.Redacted || tn.SupersededBy != "" {
 				continue
@@ -239,24 +224,18 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 			if !domainMatches(tn.Domain, visibleDomains) {
 				continue
 			}
-			if hits := countMatchedTermGroups(trunkHaystack(tn), termGroups); hits >= minGroups {
-				trunkCands = append(trunkCands, scoredTrunk{node: tn, hits: hits})
+			if countMatchedTermGroups(trunkHaystack(tn), termGroups) >= minGroups {
+				matchedTrunk = append(matchedTrunk, tn)
 			}
 		}
-		sort.SliceStable(trunkCands, func(i, j int) bool {
-			if trunkCands[i].hits != trunkCands[j].hits {
-				return trunkCands[i].hits > trunkCands[j].hits
+		sort.SliceStable(matchedTrunk, func(i, j int) bool {
+			if matchedTrunk[i].OccurredAt != matchedTrunk[j].OccurredAt {
+				return matchedTrunk[i].OccurredAt > matchedTrunk[j].OccurredAt
 			}
-			if trunkCands[i].node.OccurredAt != trunkCands[j].node.OccurredAt {
-				return trunkCands[i].node.OccurredAt > trunkCands[j].node.OccurredAt
-			}
-			return trunkCands[i].node.ID < trunkCands[j].node.ID
+			return matchedTrunk[i].ID < matchedTrunk[j].ID
 		})
-		if len(trunkCands) > 8 {
-			trunkCands = trunkCands[:8]
-		}
-		for _, sc := range trunkCands {
-			matchedTrunk = append(matchedTrunk, sc.node)
+		if len(matchedTrunk) > 8 {
+			matchedTrunk = matchedTrunk[:8]
 		}
 
 		if len(matchedNotes) > 0 || len(matchedTrunk) > 0 {
@@ -308,9 +287,41 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 	}
 
 	// Exact op_id receipt lookup (only for explicitly named op_id tokens; never enumerate processed_ops).
+	// For restricted callers, hide queued ops from hidden domains and strip raw terminal reason
+	// when the op's domain cannot be proven to lie inside visibleDomains.
 	var receipts []OpReceipt
 	for _, opID := range queriedOpIDs {
+		var localOp *outbox.Op
+		for i := range ops {
+			if ops[i].OpID == opID {
+				localOp = &ops[i]
+				break
+			}
+		}
 		if e, ok := st.ProcessedOps[opID]; ok {
+			if restricted {
+				if localOp != nil {
+					if !outboxOpVisible(ctx, db, *localOp, st, visibleDomains) {
+						continue
+					}
+					receipts = append(receipts, OpReceipt{
+						OpID:        e.OpID,
+						Kind:        e.Kind,
+						Status:      e.Status,
+						Reason:      e.Reason,
+						ProcessedAt: e.ProcessedAt,
+					})
+					continue
+				}
+				// Terminal row after prune carries no domain column: return safe status only, never raw reason.
+				receipts = append(receipts, OpReceipt{
+					OpID:        e.OpID,
+					Kind:        e.Kind,
+					Status:      e.Status,
+					ProcessedAt: e.ProcessedAt,
+				})
+				continue
+			}
 			receipts = append(receipts, OpReceipt{
 				OpID:        e.OpID,
 				Kind:        e.Kind,
@@ -320,15 +331,12 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 			})
 			continue
 		}
-		for _, op := range ops {
-			if op.OpID == opID {
-				receipts = append(receipts, OpReceipt{
-					OpID:   op.OpID,
-					Kind:   op.Kind,
-					Status: "queued",
-				})
-				break
-			}
+		if localOp != nil && (!restricted || outboxOpVisible(ctx, db, *localOp, st, visibleDomains)) {
+			receipts = append(receipts, OpReceipt{
+				OpID:   localOp.OpID,
+				Kind:   localOp.Kind,
+				Status: "queued",
+			})
 		}
 	}
 
@@ -597,6 +605,95 @@ func extractQueriedOpIDs(query string) []string {
 		}
 	}
 	return out
+}
+
+// outboxOpVisible reports whether op can be proven to belong within visibleDomains.
+func outboxOpVisible(ctx context.Context, db *sql.DB, op outbox.Op, st *State, visibleDomains []string) bool {
+	if op.Caller != nil && op.Caller.Domain != "" && !domainMatches(op.Caller.Domain, visibleDomains) {
+		return false
+	}
+	checkDomainOrCaller := func(dom string) bool {
+		if dom != "" {
+			return domainMatches(dom, visibleDomains)
+		}
+		if op.Caller != nil && len(op.Caller.VisibleDomains) > 0 {
+			for _, d := range op.Caller.VisibleDomains {
+				if !domainMatches(d, visibleDomains) {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	switch op.Kind {
+	case outbox.KindRule:
+		var p outbox.RulePayload
+		if json.Unmarshal(op.Payload, &p) != nil {
+			return false
+		}
+		return checkDomainOrCaller(p.Domain)
+	case outbox.KindNote:
+		var p outbox.NotePayload
+		if json.Unmarshal(op.Payload, &p) != nil {
+			return false
+		}
+		return checkDomainOrCaller(p.Domain)
+	case outbox.KindHandoff:
+		var p outbox.HandoffPayload
+		if json.Unmarshal(op.Payload, &p) != nil {
+			return false
+		}
+		return checkDomainOrCaller(p.Domain)
+	case outbox.KindSessionBind:
+		var p outbox.SessionBindPayload
+		if json.Unmarshal(op.Payload, &p) != nil {
+			return false
+		}
+		return checkDomainOrCaller(p.Domain)
+	case outbox.KindRetract:
+		var p outbox.RetractPayload
+		if json.Unmarshal(op.Payload, &p) != nil {
+			return false
+		}
+		if strings.HasPrefix(p.TargetID, "slot:") {
+			key := strings.TrimPrefix(p.TargetID, "slot:")
+			for _, sr := range st.SlotRules {
+				if sr.SlotKey == key {
+					return domainMatches(sr.Domain, visibleDomains)
+				}
+			}
+		} else {
+			for _, n := range st.EventNotes {
+				if n.ID == p.TargetID {
+					return domainMatches(n.Domain, visibleDomains)
+				}
+			}
+		}
+		if op.Caller != nil && op.Caller.Domain != "" {
+			return domainMatches(op.Caller.Domain, visibleDomains)
+		}
+		return false
+	case outbox.KindProposal:
+		var p outbox.ProposalPayload
+		if json.Unmarshal(op.Payload, &p) != nil {
+			return false
+		}
+		if db != nil && p.TargetID != "" {
+			var dom string
+			if err := db.QueryRowContext(ctx, `SELECT domain FROM proposals WHERE id = ?`, p.TargetID).Scan(&dom); err == nil {
+				return domainMatches(dom, visibleDomains)
+			}
+		}
+		if op.Caller != nil && op.Caller.Domain != "" {
+			return domainMatches(op.Caller.Domain, visibleDomains)
+		}
+		return false
+	case outbox.KindCoreEdit:
+		return false
+	default:
+		return false
+	}
 }
 
 func buildLexiconMap(rules []SlotRule, visibleDomains []string) map[string][]string {

@@ -267,10 +267,53 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 		}
 	}
 	scope, domain := strings.TrimSpace(s.opts.Scope), strings.TrimSpace(s.opts.Domain)
+	launchScope := strings.TrimSpace(s.getenv("H8S_SCOPE"))
+	launchDomain := strings.TrimSpace(s.getenv("H8S_DOMAIN"))
+	narrowVisible := func(targetScope string) []string {
+		return slices.DeleteFunc(s.cfg.VisibleDomains(targetScope), func(d string) bool {
+			return scope != "" && !s.cfg.IsDomainVisible(scope, d) ||
+				s.cwdScope != "" && !s.cfg.IsDomainVisible(s.cwdScope, d) ||
+				launchScope != "" && !s.cfg.IsDomainVisible(launchScope, d) ||
+				domain != "" && domain != d || launchDomain != "" && launchDomain != d ||
+				s.ceiling != nil && !slices.Contains(s.ceiling, d)
+		})
+	}
+
 	c.key = "mcp:default"
 	c.Scope = scope
 	c.Domain = domain
 	c.PersonaMode = mode
+	migrated := b.SessionKey != "" && s.opts.SessionKey == "" && sig.InstanceID != "" && b.InstanceID != sig.InstanceID
+	if migrated {
+		if s.pinnedHostID != "" && s.pinnedHostID != b.HostSessionID {
+			return c, errUnbound
+		}
+		if b.Scope == "" || !s.cfg.IsDomainVisible(b.Scope, b.Domain) {
+			return c, errUnbound
+		}
+		if len(narrowVisible(b.Scope)) == 0 {
+			return c, fmt.Errorf("no visible domains for this caller")
+		}
+		if s.paths.CacheDir == "" {
+			b = outbox.RecentSession{}
+		} else {
+			claimed := b
+			claimed.InstanceID = sig.InstanceID
+			claimed.UpdatedAt = max(nowMs, b.UpdatedAt)
+			ok, cerr := outbox.ClaimRecentSession(s.paths.RecentSessionsLock(), s.paths.RecentSessionsFile(), b, claimed)
+			if cerr != nil {
+				return c, cerr
+			}
+			if !ok {
+				if s.pinned != "" {
+					return c, errUnbound
+				}
+				b = outbox.RecentSession{}
+			} else {
+				b = claimed
+			}
+		}
+	}
 	if b.SessionKey != "" {
 		if s.pinnedHostID != "" && s.pinnedHostID != b.HostSessionID {
 			return c, errUnbound
@@ -306,30 +349,15 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 	// Only operator flags may grant reads before the Hook. Ambient restrictions
 	// can narrow a grant, never supply an otherwise missing one.
 	c.canRead = c.key != "mcp:default" || scope != "" || domain != ""
-	visible := s.cfg.VisibleDomains(c.Scope)
-	launchScope := strings.TrimSpace(s.getenv("H8S_SCOPE"))
-	launchDomain := strings.TrimSpace(s.getenv("H8S_DOMAIN"))
-	c.VisibleDomains = slices.DeleteFunc(visible, func(d string) bool {
-		return scope != "" && !s.cfg.IsDomainVisible(scope, d) ||
-			s.cwdScope != "" && !s.cfg.IsDomainVisible(s.cwdScope, d) ||
-			launchScope != "" && !s.cfg.IsDomainVisible(launchScope, d) ||
-			domain != "" && domain != d || launchDomain != "" && launchDomain != d ||
-			s.ceiling != nil && !slices.Contains(s.ceiling, d)
-	})
+	c.VisibleDomains = narrowVisible(c.Scope)
 	s.ceiling = c.VisibleDomains
 	if len(c.VisibleDomains) == 0 {
 		return c, fmt.Errorf("no visible domains for this caller")
 	}
-	if b.SessionKey != "" && s.paths.CacheDir != "" {
-		migrated := s.opts.SessionKey == "" && sig.InstanceID != "" && b.InstanceID != sig.InstanceID
-		if migrated || nowMs-b.UpdatedAt >= 60_000 {
-			refreshed := b
-			refreshed.UpdatedAt = max(nowMs, b.UpdatedAt)
-			if migrated {
-				refreshed.InstanceID = sig.InstanceID
-			}
-			_ = outbox.UpsertRecentSession(s.paths.RecentSessionsLock(), s.paths.RecentSessionsFile(), refreshed)
-		}
+	if b.SessionKey != "" && s.paths.CacheDir != "" && !migrated && nowMs-b.UpdatedAt >= 60_000 {
+		refreshed := b
+		refreshed.UpdatedAt = max(nowMs, b.UpdatedAt)
+		_ = outbox.UpsertRecentSession(s.paths.RecentSessionsLock(), s.paths.RecentSessionsFile(), refreshed)
 	}
 	return c, nil
 }

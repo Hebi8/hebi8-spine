@@ -562,3 +562,50 @@ func TestShouldSpawnBackgroundSync(t *testing.T) {
 		t.Fatalf("expected spawn when outbox.jsonl is non-empty and past backoff")
 	}
 }
+
+func TestHandleSyncRequestRejectsMismatchedMetaAndArchive(t *testing.T) {
+	ctx := context.Background()
+	hubPaths := makePaths(t, "hub-mismatch")
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	nowMs := int64(1796450000000)
+
+	w, err := store.OpenWriter(ctx, hubPaths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Init(ctx, cfg, "", nowMs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ExportSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	metaRev1Bytes, err := os.ReadFile(hubPaths.LatestSnapshotMeta())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Export rev 2 (updates latest.db.zst), then restore rev 1 latest.meta.json to simulate
+	// the torn export window between latest.db.zst rename and latest.meta.json rename.
+	tx, err := w.DB().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.BumpRev(ctx, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.ExportSnapshot(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+
+	if err := os.WriteFile(hubPaths.LatestSnapshotMeta(), metaRev1Bytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := syncer.HandleSyncRequest(ctx, hubPaths, syncer.SyncRequest{}, nowMs+1000); err == nil || !strings.Contains(err.Error(), "mismatched") {
+		t.Fatalf("expected HandleSyncRequest to reject mismatched meta+archive, got: %v", err)
+	}
+}

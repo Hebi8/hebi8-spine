@@ -120,19 +120,28 @@ func TestRecallTrunkDayLocalBidirectionalLexiconRelaxationAndReceipts(t *testing
 
 	// 4. Processed ops receipts
 	const (
-		opApplied  = "op_aaaaaaaaaaaaaaaaaaaaaaaa"
-		opRejected = "op_bbbbbbbbbbbbbbbbbbbbbbbb"
-		opUnnamed  = "op_cccccccccccccccccccccccc"
-		opQueued   = "op_dddddddddddddddddddddddd"
-		opMissing  = "op_eeeeeeeeeeeeeeeeeeeeeeee"
+		opApplied      = "op_aaaaaaaaaaaaaaaaaaaaaaaa"
+		opRejected     = "op_bbbbbbbbbbbbbbbbbbbbbbbb"
+		opUnnamed      = "op_cccccccccccccccccccccccc"
+		opQueued       = "op_dddddddddddddddddddddddd"
+		opMissing      = "op_eeeeeeeeeeeeeeeeeeeeeeee"
+		opQueuedLife   = "op_ffffffffffffffffffffffff"
+		opUnprunedWork = "op_111111111111111111111111"
+		opUnprunedLife = "op_222222222222222222222222"
 	)
 	if err := store.RecordProcessedOp(ctx, tx, opApplied, outbox.KindNote, "applied", "", nowMs-3000); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.RecordProcessedOp(ctx, tx, opRejected, outbox.KindRule, "rejected", "redline budget exceeded", nowMs-2000); err != nil {
+	if err := store.RecordProcessedOp(ctx, tx, opRejected, outbox.KindRule, "rejected", "slot:pref:life-secret redline budget exceeded", nowMs-2000); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.RecordProcessedOp(ctx, tx, opUnnamed, outbox.KindHandoff, "applied", "", nowMs-1000); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordProcessedOp(ctx, tx, opUnprunedWork, outbox.KindRule, "rejected", "work quota exceeded", nowMs-1500); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordProcessedOp(ctx, tx, opUnprunedLife, outbox.KindRule, "rejected", "life private slot rejected", nowMs-1400); err != nil {
 		t.Fatal(err)
 	}
 
@@ -144,17 +153,34 @@ func TestRecallTrunkDayLocalBidirectionalLexiconRelaxationAndReceipts(t *testing
 	}
 	_ = w.Close()
 
-	// Append one un-reconciled local outbox op for queued receipt lookup.
-	queuedPayload, _ := outbox.MarshalPayload(outbox.NotePayload{
+	// Append local outbox ops: work queued, life queued, plus unpruned work & life terminal ops.
+	queuedWorkPayload, _ := outbox.MarshalPayload(outbox.NotePayload{
 		OccurredAt: nowMs, DayLocal: "2026-12-26", Scope: "repo:acme/app", Domain: "work",
 		Kind: "decision", StatusTag: "decided", ActorKind: "human", Title: "排队中的记录", Decision: "等待编译",
 		Anchors: []string{"cli://desk@t1798286400000"}, AuthorityAnchor: "cli://desk@t1798286400000",
 	})
-	if err := outbox.Append(paths.OutboxLock(), paths.OutboxFile(), outbox.Op{
-		V: 1, OpID: opQueued, Kind: outbox.KindNote, Origin: outbox.OriginCLI,
-		NodeID: "desk", CreatedAt: nowMs, Payload: queuedPayload,
-	}, true); err != nil {
-		t.Fatal(err)
+	queuedLifePayload, _ := outbox.MarshalPayload(outbox.NotePayload{
+		OccurredAt: nowMs, DayLocal: "2026-12-26", Scope: "workspace:general", Domain: "life",
+		Kind: "decision", StatusTag: "decided", ActorKind: "human", Title: "生活域排队记录", Decision: "私密内容",
+		Anchors: []string{"cli://desk@t1798286400001"}, AuthorityAnchor: "cli://desk@t1798286400001",
+	})
+	unprunedWorkPayload, _ := outbox.MarshalPayload(outbox.RulePayload{
+		SlotKey: "rl:work-unpruned", Domain: "work", Category: "redline", ScopeFilter: "*",
+		Statement: "work rule", AuthorityAnchor: "cli://desk@t1798286400002", DecidedAt: nowMs,
+	})
+	unprunedLifePayload, _ := outbox.MarshalPayload(outbox.RulePayload{
+		SlotKey: "rl:life-unpruned", Domain: "life", Category: "redline", ScopeFilter: "*",
+		Statement: "life rule", AuthorityAnchor: "cli://desk@t1798286400003", DecidedAt: nowMs,
+	})
+	for _, op := range []outbox.Op{
+		{V: 1, OpID: opQueued, Kind: outbox.KindNote, Origin: outbox.OriginCLI, NodeID: "desk", CreatedAt: nowMs, Payload: queuedWorkPayload},
+		{V: 1, OpID: opQueuedLife, Kind: outbox.KindNote, Origin: outbox.OriginCLI, NodeID: "desk", CreatedAt: nowMs, Payload: queuedLifePayload},
+		{V: 1, OpID: opUnprunedWork, Kind: outbox.KindRule, Origin: outbox.OriginCLI, NodeID: "desk", CreatedAt: nowMs, Payload: unprunedWorkPayload},
+		{V: 1, OpID: opUnprunedLife, Kind: outbox.KindRule, Origin: outbox.OriginCLI, NodeID: "desk", CreatedAt: nowMs, Payload: unprunedLifePayload},
+	} {
+		if err := outbox.Append(paths.OutboxLock(), paths.OutboxFile(), op, true); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	reader := spine.NewReader(paths, cfg)
@@ -236,26 +262,47 @@ func TestRecallTrunkDayLocalBidirectionalLexiconRelaxationAndReceipts(t *testing
 		t.Fatalf("2-term query must stay strict AND, got min=%d notes=%d trunk=%d", resStrict2.RelaxedMinGroups, len(resStrict2.Notes), len(resStrict2.Trunk))
 	}
 
-	// F. Exact op_id receipt lookup (applied, rejected, queued, missing) without enumerating unnamed ops.
-	resRcpt, err := reader.Recall(ctx, spine.RecallRequest{
-		Query:          strings.Join([]string{opApplied, opRejected, opQueued, opMissing}, " "),
+	// F. Exact op_id receipt lookup under restricted work-only caller:
+	// - hides queued and unpruned terminal ops from hidden life domain
+	// - strips raw terminal reason when domain cannot be proven (pruned processed_ops row)
+	// - preserves full reason when proven within visibleDomains
+	resRcptRestricted, err := reader.Recall(ctx, spine.RecallRequest{
+		Query:          strings.Join([]string{opApplied, opRejected, opQueued, opQueuedLife, opUnprunedWork, opUnprunedLife, opMissing}, " "),
 		WorkspaceScope: "repo:acme/app",
 		NowMs:          nowMs,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(resRcpt.Receipts) != 3 {
-		t.Fatalf("expected 3 exact receipts, got %+v", resRcpt.Receipts)
+	if len(resRcptRestricted.Receipts) != 4 {
+		t.Fatalf("restricted recall expected 4 receipts (hiding life queued/unpruned and missing), got %+v", resRcptRestricted.Receipts)
 	}
-	if resRcpt.Receipts[0].OpID != opApplied || resRcpt.Receipts[0].Status != "applied" {
-		t.Fatalf("unexpected applied receipt: %+v", resRcpt.Receipts[0])
+	if resRcptRestricted.Receipts[0].OpID != opApplied || resRcptRestricted.Receipts[0].Status != "applied" {
+		t.Fatalf("unexpected applied receipt: %+v", resRcptRestricted.Receipts[0])
 	}
-	if resRcpt.Receipts[1].OpID != opRejected || resRcpt.Receipts[1].Status != "rejected" || resRcpt.Receipts[1].Reason != "redline budget exceeded" {
-		t.Fatalf("unexpected rejected receipt: %+v", resRcpt.Receipts[1])
+	if resRcptRestricted.Receipts[1].OpID != opRejected || resRcptRestricted.Receipts[1].Status != "rejected" || resRcptRestricted.Receipts[1].Reason != "" {
+		t.Fatalf("restricted recall must redact unproven terminal reason, got %+v", resRcptRestricted.Receipts[1])
 	}
-	if resRcpt.Receipts[2].OpID != opQueued || resRcpt.Receipts[2].Status != "queued" || resRcpt.Receipts[2].Kind != outbox.KindNote {
-		t.Fatalf("unexpected queued receipt: %+v", resRcpt.Receipts[2])
+	if resRcptRestricted.Receipts[2].OpID != opQueued || resRcptRestricted.Receipts[2].Status != "queued" || resRcptRestricted.Receipts[2].Kind != outbox.KindNote {
+		t.Fatalf("unexpected queued work receipt: %+v", resRcptRestricted.Receipts[2])
+	}
+	if resRcptRestricted.Receipts[3].OpID != opUnprunedWork || resRcptRestricted.Receipts[3].Status != "rejected" || resRcptRestricted.Receipts[3].Reason != "work quota exceeded" {
+		t.Fatalf("proven work-domain unpruned terminal receipt should retain reason, got %+v", resRcptRestricted.Receipts[3])
+	}
+
+	// G. Unrestricted caller (workspace:general seeing all domains) receives full reason and life queued receipt.
+	resRcptAll, err := reader.Recall(ctx, spine.RecallRequest{
+		Query:          strings.Join([]string{opRejected, opQueuedLife}, " "),
+		WorkspaceScope: "workspace:general",
+		NowMs:          nowMs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resRcptAll.Receipts) != 2 ||
+		resRcptAll.Receipts[0].OpID != opRejected || resRcptAll.Receipts[0].Reason != "slot:pref:life-secret redline budget exceeded" ||
+		resRcptAll.Receipts[1].OpID != opQueuedLife || resRcptAll.Receipts[1].Status != "queued" {
+		t.Fatalf("unrestricted recall expected full rejected reason and queued life receipt, got %+v", resRcptAll.Receipts)
 	}
 }
 

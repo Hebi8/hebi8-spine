@@ -1,6 +1,7 @@
 package guard
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -72,24 +73,28 @@ func ValidateCoreAntiStaleness(text string) error {
 // blocks secrets, mixed hex SHAs, and transient status words, while explicitly allowing
 // paths, IPs, semver, and lexicon "<short>=<exp1>|<exp2>" syntax.
 func ValidateSlotRuleAntiStaleness(category, statement, premise string) error {
+	var errs []string
 	if err := ValidateNoSecrets("slot_rules.statement", statement); err != nil {
-		return err
+		errs = append(errs, err.Error())
 	}
 	if err := ValidateNoSecrets("slot_rules.premise", premise); err != nil {
-		return err
+		errs = append(errs, err.Error())
 	}
 	combined := StripTrailingNoteCitations(statement + "\n" + premise)
 	if HasMixedHexSHA(combined) {
-		return fmt.Errorf("anti-staleness guard rejected slot_rule: commit SHA detected")
+		errs = append(errs, "anti-staleness guard rejected slot_rule: commit SHA detected")
 	}
 	if reTransientStatus.MatchString(combined) {
-		return fmt.Errorf("anti-staleness guard rejected slot_rule: transient ticket/work-in-progress status detected")
+		errs = append(errs, "anti-staleness guard rejected slot_rule: transient ticket/work-in-progress status detected")
 	}
 	if category == "lexicon" {
 		lhs, rhs, ok := strings.Cut(statement, "=")
 		if !ok || strings.TrimSpace(lhs) == "" || strings.TrimSpace(rhs) == "" {
-			return fmt.Errorf("lexicon slot_rule statement must follow '<short>=<expansion1>|<expansion2>' format")
+			errs = append(errs, "lexicon slot_rule statement must follow '<short>=<expansion1>|<expansion2>' format")
 		}
+	}
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
 	}
 	return nil
 }

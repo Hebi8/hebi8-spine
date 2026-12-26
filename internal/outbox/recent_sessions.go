@@ -160,6 +160,87 @@ func UpsertRecentSession(lockPath, filePath string, entry RecentSession) error {
 		entries = append(entries, entry)
 	}
 
+	return writeRecentSessions(filePath, entries)
+}
+
+// ClaimRecentSession atomically transfers a dead-launcher recent session entry
+// to next under lockPath only if the stored entry still matches expected
+// (instance, generation, mode, active/unreplaced, confirmed) and no other entry
+// has observed the key as an ambient leaked variable or already owns next.InstanceID.
+func ClaimRecentSession(lockPath, filePath string, expected, next RecentSession) (bool, error) {
+	expected.NodeID = strings.TrimSpace(expected.NodeID)
+	expected.SessionKey = strings.TrimSpace(expected.SessionKey)
+	next.NodeID = strings.TrimSpace(next.NodeID)
+	next.NodeName = strings.TrimSpace(next.NodeName)
+	next.SessionKey = strings.TrimSpace(next.SessionKey)
+	next.Host = strings.TrimSpace(next.Host)
+	next.HostSessionID = strings.TrimSpace(next.HostSessionID)
+	next.AmbientNativeKey = strings.TrimSpace(next.AmbientNativeKey)
+	next.Scope = strings.TrimSpace(next.Scope)
+	next.Domain = strings.TrimSpace(next.Domain)
+	next.PersonaMode = strings.TrimSpace(next.PersonaMode)
+	if cwd := strings.TrimSpace(next.Cwd); cwd != "" {
+		next.Cwd = filepath.Clean(cwd)
+	} else {
+		next.Cwd = ""
+	}
+	if expected.SessionKey == "" || next.SessionKey != expected.SessionKey || next.NodeID != expected.NodeID || next.InstanceID == "" {
+		return false, nil
+	}
+
+	fl, err := lock.AcquireExclusive(lockPath)
+	if err != nil {
+		return false, err
+	}
+	defer fl.Close()
+
+	entries, err := ReadRecentSessions(filePath)
+	if err != nil {
+		return false, nil
+	}
+
+	idx := -1
+	for i := range entries {
+		e := entries[i]
+		if e.AmbientNativeKey == expected.SessionKey {
+			return false, nil
+		}
+		if e.NodeID == next.NodeID && e.InstanceID == next.InstanceID && e.ReplacedBy == "" {
+			return false, nil
+		}
+		if e.NodeID == expected.NodeID && e.SessionKey == expected.SessionKey {
+			idx = i
+		}
+	}
+	if idx < 0 {
+		return false, nil
+	}
+
+	cur := entries[idx]
+	if cur.InstanceID != expected.InstanceID ||
+		cur.Generation != expected.Generation ||
+		cur.PersonaMode != expected.PersonaMode ||
+		cur.PersonaMode == "off" ||
+		cur.ReplacedBy != "" ||
+		!cur.NativeConfirmed ||
+		cur.HostSessionID != expected.HostSessionID ||
+		cur.Scope != expected.Scope ||
+		cur.Domain != expected.Domain {
+		return false, nil
+	}
+
+	next.UpdatedAt = max(next.UpdatedAt, cur.UpdatedAt)
+	if cur.BoundAt > 0 && (next.BoundAt <= 0 || cur.BoundAt < next.BoundAt) {
+		next.BoundAt = cur.BoundAt
+	}
+	entries[idx] = next
+	if err := writeRecentSessions(filePath, entries); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func writeRecentSessions(filePath string, entries []RecentSession) error {
 	sort.SliceStable(entries, func(i, j int) bool {
 		if entries[i].UpdatedAt != entries[j].UpdatedAt {
 			return entries[i].UpdatedAt > entries[j].UpdatedAt
