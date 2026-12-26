@@ -198,3 +198,60 @@ func TestH8CWebChatArchiveOnlyAndIncremental(t *testing.T) {
 		t.Fatalf("compile run 2: res=%+v loads=%d err=%v", res, loadCalls.Load(), err)
 	}
 }
+
+func TestWebChatUnpinnedDomainRoutesByContent(t *testing.T) {
+	paths, cfg := setupTestEnv(t)
+	cfg.EnableTrunk = false
+	const now int64 = 1796400000000
+	const anchor = "jsonl://chatgpt/general/thread.jsonl#L1"
+	// WebAccount omits Domain (ExplicitDomain == false), so workspace:general exposes [work life]
+	// with session fallback domain="life". Content classified as "work" must not be clamped back to "life".
+	cfg.WebAccounts = []config.WebAccount{{Provider: "chatgpt", AccountKey: "general", Scope: "workspace:general", Domain: ""}}
+	chat := source.WebChat{
+		WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "general", ConversationID: "thread", UpdatedAtMs: now - 3600000},
+		Messages: []source.WebMessage{
+			{ID: "m1", Seq: 0, Role: "user", Text: "今天定下来把服务器监控迁移到新的开源方案，顺便买两箱矿泉水。"},
+			{ID: "m2", Seq: 1, Role: "assistant", Text: "好的，已记录。"},
+		},
+	}
+	if _, err := source.SyncWebChat(paths, cfg, chat); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := newFakeSource()
+	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
+		if req.TaskName != "extract_episode" {
+			t.Fatalf("unexpected task %s", req.TaskName)
+		}
+		if !strings.Contains(req.Prompt, "domain: life\nallowed_domains: [work life]") {
+			t.Fatalf("expected fallback domain life with allowed_domains [work life], got prompt:\n%s", req.Prompt)
+		}
+		body := fmt.Sprintf(`{"rule_updates":[],"marks":[],"notes":[
+			{"title":"监控迁移","decision":"迁移服务器监控到新开源方案","domain":"work","status_tag":"decided","authority_anchor":%q,"human_quote":"把服务器监控迁移到新的开源方案"},
+			{"title":"未知域回退","decision":"买两箱矿泉水","domain":"unknown_domain","status_tag":"decided","authority_anchor":%q,"human_quote":"顺便买两箱矿泉水"}
+		]}`, anchor, anchor)
+		return llm.Response{RawJSON: []byte(body), ModelID: "test-model"}, nil
+	}}
+
+	res, err := compile.Run(t.Context(), paths, cfg, compile.Options{Reader: fs, Generator: gen, NowMs: now})
+	if err != nil || res.EpisodesCompiled != 1 || res.NotesInserted != 2 {
+		t.Fatalf("compile failed: res=%+v err=%v", res, err)
+	}
+
+	r := spine.NewReader(paths, cfg)
+	defer r.Close()
+	st, err := r.LoadState(t.Context(), now)
+	if err != nil || len(st.EventNotes) != 2 {
+		t.Fatalf("state=%+v err=%v", st, err)
+	}
+	byTitle := map[string]string{}
+	for _, n := range st.EventNotes {
+		byTitle[n.Title] = n.Domain
+	}
+	if byTitle["监控迁移"] != "work" {
+		t.Fatalf("expected work note to preserve domain='work' without clamping to 'life', got %q", byTitle["监控迁移"])
+	}
+	if byTitle["未知域回退"] != "life" {
+		t.Fatalf("expected unknown domain to fall back to session default 'life', got %q", byTitle["未知域回退"])
+	}
+}

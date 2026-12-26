@@ -58,9 +58,30 @@ type Result struct {
 	Stage2ItemsStripped    int      `json:"stage2_items_stripped"`
 	Stage2FailStreak       int      `json:"stage2_fail_streak"`
 	Stage2BackoffUntil     int64    `json:"stage2_backoff_until"`
+	LLMCalls               int      `json:"llm_calls,omitempty"`
+	LLMInputTokens         int      `json:"llm_input_tokens,omitempty"`
+	LLMOutputTokens        int      `json:"llm_output_tokens,omitempty"`
 	NewRev                 int64    `json:"new_rev"`
 	SnapshotExported       bool     `json:"snapshot_exported"`
 	Warnings               []string `json:"warnings,omitempty"`
+}
+
+func recordLLMUsage(paths config.Paths, nowMs int64, task, fallbackModel string, resp llm.Response, res *Result) {
+	model := resp.ModelID
+	if model == "" {
+		model = fallbackModel
+	}
+	if res != nil {
+		res.LLMCalls++
+		res.LLMInputTokens += resp.InputTokens
+		res.LLMOutputTokens += resp.OutputTokens
+	}
+	appendCompileLog(paths, nowMs, "llm_usage", map[string]any{
+		"task":          task,
+		"model":         model,
+		"input_tokens":  resp.InputTokens,
+		"output_tokens": resp.OutputTokens,
+	})
 }
 
 // llmAbort unwinds only the model work. Earlier transactions still need publication.

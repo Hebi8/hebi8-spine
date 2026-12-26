@@ -43,17 +43,33 @@ func runStage2(ctx context.Context, w *store.Writer, cfg *config.Config, gen llm
 	if err != nil || !res.Stage2Triggered || res.DryRun {
 		return false, err
 	}
-	if gen == nil {
-		return false, errors.New("stage 2 iterate_subject requires configured llm.Generator")
-	}
 
 	in, err := loadIterationInput(ctx, db, cfg, last, nowMs, cutoff)
 	if err != nil {
 		return false, err
 	}
+	if !in.selfEditAllowed && !in.counterpartEditAllowed &&
+		in.openThreads == 0 && in.remainingThreadSlots == 0 &&
+		in.remainingProposalSlots == 0 && (!cfg.EnableMarks || in.markCount == 0) {
+		res.Stage2Triggered = false
+		appendCompileLog(w.Paths(), nowMs, "stage2_skipped_no_writable_exit", map[string]any{
+			"open_threads":             in.openThreads,
+			"remaining_thread_slots":   in.remainingThreadSlots,
+			"remaining_proposal_slots": in.remainingProposalSlots,
+			"mark_count":               in.markCount,
+		})
+		return false, nil
+	}
+	if gen == nil {
+		return false, errors.New("stage 2 iterate_subject requires configured llm.Generator")
+	}
+
 	resp, err := gen.GenerateJSON(ctx, buildIterateSubjectRequest(cfg, in))
 	if ctx.Err() != nil {
 		return false, ctx.Err()
+	}
+	if err == nil || resp.InputTokens > 0 || resp.OutputTokens > 0 {
+		recordLLMUsage(w.Paths(), nowMs, "iterate_subject", cfg.LLM.Model, resp, res)
 	}
 	var out iterationOutput
 	if err == nil {
@@ -161,13 +177,16 @@ SELECT
 	if err != nil {
 		return in, err
 	}
-	err = db.QueryRowContext(ctx, `SELECT json_group_array(json_object(
-  'id',id,'domain',domain,'curiosity',curiosity,'expectation',expectation,'falsify_if',falsify_if,
-  'heat',heat,'anchors',json(anchors_json)))
-FROM (SELECT * FROM threads WHERE status='open' ORDER BY heat DESC,id LIMIT 5)`).Scan(&in.threads)
+	err = db.QueryRowContext(ctx, `SELECT
+  (SELECT count(*) FROM threads WHERE status='open'),
+  (SELECT json_group_array(json_object(
+    'id',id,'domain',domain,'curiosity',curiosity,'expectation',expectation,'falsify_if',falsify_if,
+    'heat',heat,'anchors',json(anchors_json)))
+   FROM (SELECT * FROM threads WHERE status='open' ORDER BY heat DESC,id LIMIT 5))`).Scan(&in.openThreads, &in.threads)
 	if err != nil {
 		return in, err
 	}
+	in.remainingThreadSlots = max(0, cfg.Quotas.ThreadOpenMaxCount-in.openThreads)
 	err = db.QueryRowContext(ctx, `SELECT json_group_array(json_object(
   'slot_key',slot_key,'domain',domain,'category',category,'scope_filter',scope_filter,
   'statement',statement,'premise',premise,'authority_anchor',authority_anchor))
@@ -175,12 +194,14 @@ FROM (SELECT * FROM slot_rules WHERE active=1 ORDER BY slot_key LIMIT 80)`).Scan
 	if err != nil {
 		return in, err
 	}
-	err = db.QueryRowContext(ctx, `SELECT json_group_array(json_object(
-  'trigger_key',trigger_key,'match_tokens',match_tokens,'lesson',lesson,'hit_count',hit_count,
-  'half_life_days',half_life_days,'is_self_friction',is_self_friction,'last_hit_at',last_hit_at,
-  'anchors',(SELECT json_group_array(value) FROM (SELECT value FROM json_each(anchors_json) LIMIT 2))))
-FROM (SELECT * FROM marks ORDER BY (is_self_friction=1 AND hit_count>=3) DESC,last_hit_at DESC,trigger_key
-      LIMIT ?)`, maxIterationMarks).Scan(&in.marks)
+	err = db.QueryRowContext(ctx, `SELECT
+  (SELECT count(*) FROM marks),
+  (SELECT json_group_array(json_object(
+    'trigger_key',trigger_key,'match_tokens',match_tokens,'lesson',lesson,'hit_count',hit_count,
+    'half_life_days',half_life_days,'is_self_friction',is_self_friction,'last_hit_at',last_hit_at,
+    'anchors',(SELECT json_group_array(value) FROM (SELECT value FROM json_each(anchors_json) LIMIT 2))))
+   FROM (SELECT * FROM marks ORDER BY (is_self_friction=1 AND hit_count>=3) DESC,last_hit_at DESC,trigger_key
+         LIMIT ?))`, maxIterationMarks).Scan(&in.markCount, &in.marks)
 	if err != nil {
 		return in, err
 	}

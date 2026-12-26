@@ -127,3 +127,54 @@ func TestFoldedShortConfirmationGate(t *testing.T) {
 		t.Fatalf("expected one short confirmation, got %+v", gate)
 	}
 }
+
+func TestExtractEpisodePromptQuotasAndDomainRules(t *testing.T) {
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.Quotas.NoteTitleMaxRunes = 55
+	cfg.Quotas.NoteDecisionMaxRunes = 175
+	cfg.Quotas.NoteTechWhyMaxRunes = 165
+	cfg.Quotas.NoteHumanQuoteMaxRunes = 85
+	cfg.Quotas.NotePremiseMaxRunes = 95
+	cfg.Quotas.NotePainSummaryMaxRunes = 115
+	cfg.Quotas.SlotStatementMaxRunes = 135
+	cfg.Quotas.SlotPremiseMaxRunes = 88
+	cfg.Quotas.MarkLessonMaxRunes = 82
+
+	msgs := envelope.CleanMessages([]source.RawMessage{
+		{ID: 1, Seq: 0, Role: "user", Text: "决定采用单写者编译架构。"},
+	}, cfg.EnvelopeRules, nil)
+
+	// 1. Unpinned WebChat (ExplicitDomain=false) keeps all visible domains in scope.
+	unpinnedWeb := source.SessionCandidate{
+		Web: &source.WebLens{Scope: "workspace:general", Domain: "life", ExplicitDomain: false},
+	}
+	req := buildExtractEpisodeRequest(cfg, unpinnedWeb, "workspace:general", "life", "interactive", false, nil, msgs, GateResult{}, nil, nil, nil)
+	for _, want := range []string{
+		"note.title <= 55",
+		"note.decision <= 175",
+		"note.tech_why <= 165",
+		"note.human_quote <= 85",
+		"note.premise <= 95",
+		"note.pain_summary <= 115",
+		"rule_updates.statement <= 135",
+		"rule_updates.premise <= 88",
+		"marks.lesson <= 82",
+		"allowed_domains",
+	} {
+		if !strings.Contains(req.System, want) {
+			t.Errorf("system prompt missing %q:\n%s", want, req.System)
+		}
+	}
+	if !strings.Contains(req.Prompt, "allowed_domains: [work life]") {
+		t.Fatalf("expected unpinned webchat to keep visible domains [work life], got prompt:\n%s", req.Prompt)
+	}
+
+	// 2. Explicitly domain-pinned WebChat (ExplicitDomain=true) locks allowed_domains to [domain].
+	pinnedWeb := source.SessionCandidate{
+		Web: &source.WebLens{Scope: "workspace:general", Domain: "work", ExplicitDomain: true},
+	}
+	pinnedReq := buildExtractEpisodeRequest(cfg, pinnedWeb, "workspace:general", "work", "interactive", false, nil, msgs, GateResult{}, nil, nil, nil)
+	if !strings.Contains(pinnedReq.Prompt, "allowed_domains: [work]") {
+		t.Fatalf("expected explicitly pinned webchat to lock allowed_domains to [work], got prompt:\n%s", pinnedReq.Prompt)
+	}
+}

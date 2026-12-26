@@ -147,6 +147,9 @@ func (g *fakeGenerator) GenerateJSON(ctx context.Context, req llm.Request) (llm.
 func setupTestEnv(t *testing.T) (config.Paths, *config.Config) {
 	t.Helper()
 	base := t.TempDir()
+	t.Setenv("HOME", base)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg-cfg"))
+	t.Setenv("HEBI8XC_DIR", filepath.Join(base, "no-h8c"))
 	paths := config.Paths{
 		ConfigDir: filepath.Join(base, "config"),
 		DataDir:   filepath.Join(base, "data"),
@@ -2663,6 +2666,292 @@ func TestStage0CrossCandidateMCPBackbinding(t *testing.T) {
 		}
 		if rejStatus != "rejected" || rejReason != "source_not_allowed" {
 			t.Fatalf("direct internal op = %s/%s, want rejected/source_not_allowed", rejStatus, rejReason)
+		}
+	})
+}
+
+func TestStage1ExtractFieldTruncationAuditAndTokenUsage(t *testing.T) {
+	ctx := context.Background()
+	paths, cfg := setupTestEnv(t)
+	cfg.Source.QuietWindowMin = 0
+	cfg.EnableSelfIteration = false
+
+	msgMs := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC).UnixMilli()
+	nowMs := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC).UnixMilli()
+
+	fs := newFakeSource()
+	fs.candidates = []source.SessionCandidate{{
+		Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n30", NodeName: "desk", SessionKey: "codex:trunc-audit"},
+		UpdatedAtMs: msgMs + 1000, MessageCount: 2,
+	}}
+	fs.messages["n30/codex:trunc-audit"] = []source.RawMessage{
+		{ID: 1, Seq: 0, Role: "user", Time: msgMs, Text: "决定了：严格按字数上限写总结，避免命令参数在半路被截断。", Anchor: "h8c://desk/codex:trunc-audit#id1"},
+		{ID: 2, Seq: 1, Role: "assistant", Time: msgMs + 1000, Text: "收到。", Anchor: "h8c://desk/codex:trunc-audit#id2"},
+	}
+
+	overDecision := strings.Repeat("长", cfg.Quotas.NoteDecisionMaxRunes+25)
+	overLesson := strings.Repeat("训", cfg.Quotas.MarkLessonMaxRunes+15)
+	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
+		switch req.TaskName {
+		case "extract_episode":
+			body := fmt.Sprintf(`{"notes":[{"title":"截断审计","decision":%q,"tech_why":"","human_quote":"严格按字数上限写总结","premise":"","pain_summary":"","kind":"decision","status_tag":"decided","domain":"work","occurred_at":%d,"anchors":["h8c://desk/codex:trunc-audit#id1"],"authority_anchor":"h8c://desk/codex:trunc-audit#id1","supersedes_id":""}],"rule_updates":[],"marks":[{"trigger_key":"mech:trunc-test","match_tokens":"trunc","valence":-0.5,"lesson":%q,"is_self_friction":false,"anchors":["h8c://desk/codex:trunc-audit#id1"]}]}`,
+				overDecision, msgMs, overLesson)
+			return llm.Response{RawJSON: []byte(body), ModelID: "extract-model", InputTokens: 900, OutputTokens: 210}, nil
+		case "fold_trunk":
+			return llm.Response{
+				RawJSON:      []byte(`{"nodes":[{"summary_text":"完成截断审计验证","anchors":[],"covered_ids":[]}]}`),
+				ModelID:      "fold-model",
+				InputTokens:  300,
+				OutputTokens: 60,
+			}, nil
+		default:
+			t.Fatalf("unexpected task %s", req.TaskName)
+			return llm.Response{}, nil
+		}
+	}}
+
+	res, err := compile.Run(ctx, paths, cfg, compile.Options{NowMs: nowMs, Reader: fs, Generator: gen})
+	if err != nil {
+		t.Fatalf("compile run: %v", err)
+	}
+	if res.NotesInserted != 1 || res.MarksUpserted != 1 || res.TrunkL0Folded != 1 {
+		t.Fatalf("unexpected counts: %+v", res)
+	}
+	if res.LLMCalls != 2 || res.LLMInputTokens != 1200 || res.LLMOutputTokens != 270 {
+		t.Fatalf("unexpected token accounting: calls=%d in=%d out=%d", res.LLMCalls, res.LLMInputTokens, res.LLMOutputTokens)
+	}
+
+	logContent := compileLog(t, paths)
+	for _, want := range []string{
+		`"event":"extract_field_truncated"`,
+		`"field":"note.decision"`,
+		`"field":"marks.lesson"`,
+		`"event":"llm_usage"`,
+		`"task":"extract_episode"`,
+		`"model":"extract-model"`,
+		`"input_tokens":900`,
+		`"output_tokens":210`,
+		`"task":"fold_trunk_l0"`,
+		`"model":"fold-model"`,
+		`"input_tokens":300`,
+		`"output_tokens":60`,
+	} {
+		if !strings.Contains(logContent, want) {
+			t.Fatalf("compile log missing %q:\n%s", want, logContent)
+		}
+	}
+}
+
+func TestStage1MerklePrefixForkPreservesIntactSegmentsAndTrunk(t *testing.T) {
+	ctx := context.Background()
+	paths, cfg := setupTestEnv(t)
+	cfg.Source.QuietWindowMin = 0
+	cfg.EnableSelfIteration = false
+
+	day1Ms := time.Date(2026, 12, 10, 10, 0, 0, 0, time.UTC).UnixMilli()
+	day2Ms := time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC).UnixMilli()
+	const key = "codex:merkle-fork"
+
+	fs := newFakeSource()
+	fs.candidates = []source.SessionCandidate{{
+		Ref:         source.SessionRef{SourceID: "h8c", NodeID: "n40", NodeName: "desk", SessionKey: key},
+		UpdatedAtMs: day1Ms + 1000, MessageCount: 2,
+	}}
+	fs.messages["n40/"+key] = []source.RawMessage{
+		{ID: 1, Seq: 0, Role: "user", Time: day1Ms, Text: "昨天定下来：核心快照表 schema 保持版本 1 冻结不动，所有编译与同步逻辑都以此为准。", Anchor: "h8c://desk/" + key + "#id1"},
+		{ID: 2, Seq: 1, Role: "assistant", Time: day1Ms + 1000, Text: "明白，已记录昨日定论。", Anchor: "h8c://desk/" + key + "#id2"},
+	}
+
+	extractCalls := 0
+	foldCalls := 0
+	var lastExtractPrompt string
+	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
+		if req.TaskName == "fold_trunk" {
+			foldCalls++
+			return llm.Response{
+				ModelID: "fake-llm",
+				RawJSON: []byte(`{"nodes":[{"summary_text":"按日折叠主干摘要","anchors":[],"covered_ids":[]}]}`),
+			}, nil
+		}
+		extractCalls++
+		lastExtractPrompt = req.Prompt
+		if strings.Contains(req.Prompt, "改为新版尾段结论") {
+			return llm.Response{
+				ModelID: "fake-llm",
+				RawJSON: []byte(fmt.Sprintf(`{"notes":[{"title":"新版尾段结论","decision":"尾段改写后只重提尾段","tech_why":"","human_quote":"改为新版尾段结论并只重提尾段","premise":"","pain_summary":"","kind":"decision","status_tag":"decided","domain":"work","occurred_at":%d,"anchors":["h8c://desk/%s#id3"],"authority_anchor":"h8c://desk/%s#id3","supersedes_id":""}],"rule_updates":[],"marks":[]}`, day2Ms+9000, key, key)),
+			}, nil
+		}
+		if strings.Contains(req.Prompt, "#id3 ") {
+			return llm.Response{
+				ModelID: "fake-llm",
+				RawJSON: []byte(fmt.Sprintf(`{"notes":[
+					{"title":"今日可撤回尾段便签","decision":"临时滑动窗口记录","tech_why":"","human_quote":"今天定下来临时补充一条滑动窗口便签","premise":"","pain_summary":"","kind":"decision","status_tag":"decided","domain":"work","occurred_at":%d,"anchors":["h8c://desk/%s#id3"],"authority_anchor":"h8c://desk/%s#id3","supersedes_id":""},
+					{"title":"今日受保护尾段便签","decision":"被活跃线索引用不可撤回","tech_why":"","human_quote":"今天定下来临时补充一条滑动窗口便签","premise":"","pain_summary":"","kind":"decision","status_tag":"decided","domain":"work","occurred_at":%d,"anchors":["h8c://desk/%s#id3"],"authority_anchor":"h8c://desk/%s#id3","supersedes_id":""},
+					{"title":"今日被取代受保护便签","decision":"被其他有效笔记 supersedes_id 引用","tech_why":"","human_quote":"今天定下来临时补充一条滑动窗口便签","premise":"","pain_summary":"","kind":"decision","status_tag":"decided","domain":"work","occurred_at":%d,"anchors":["h8c://desk/%s#id3"],"authority_anchor":"h8c://desk/%s#id3","supersedes_id":""}
+				],"rule_updates":[],"marks":[]}`, day2Ms, key, key, day2Ms, key, key, day2Ms, key, key)),
+			}, nil
+		}
+		return llm.Response{
+			ModelID: "fake-llm",
+			RawJSON: []byte(fmt.Sprintf(`{"notes":[{"title":"昨日核心定论","decision":"核心快照表 schema 保持版本 1 冻结不动","tech_why":"","human_quote":"核心快照表 schema 保持版本 1 冻结不动","premise":"","pain_summary":"","kind":"decision","status_tag":"decided","domain":"work","occurred_at":%d,"anchors":["h8c://desk/%s#id1"],"authority_anchor":"h8c://desk/%s#id1","supersedes_id":""}],"rule_updates":[],"marks":[]}`, day1Ms, key, key)),
+		}, nil
+	}}
+
+	// Run 1 (Day 1): compiles segment 0 (seq 0..1), inserts Day 1 note + folds Day 1 L0.
+	res1, err := compile.Run(ctx, paths, cfg, compile.Options{NowMs: day1Ms + 60000, Reader: fs, Generator: gen})
+	if err != nil || res1.EpisodesCompiled != 1 || res1.NotesInserted != 1 || res1.TrunkL0Folded != 1 {
+		t.Fatalf("run 1: res=%+v err=%v", res1, err)
+	}
+
+	var day1L0ID string
+	withWriter(t, paths, func(w *store.Writer) {
+		if err := w.DB().QueryRowContext(ctx, `SELECT id FROM trunk_nodes WHERE level=0 AND day_local='2026-12-10' AND superseded_by IS NULL`).Scan(&day1L0ID); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// Run 2 (Day 2): appends segment 1 (seq 2..3), compiles Day 2 notes + folds Day 2 L0.
+	fs.messages["n40/"+key] = append(fs.messages["n40/"+key],
+		source.RawMessage{ID: 3, Seq: 2, Role: "user", Time: day2Ms, Text: "今天定下来临时补充一条滑动窗口便签，后续可能会被自动轮替。", Anchor: "h8c://desk/" + key + "#id3"},
+		source.RawMessage{ID: 4, Seq: 3, Role: "assistant", Time: day2Ms + 1000, Text: "好的。", Anchor: "h8c://desk/" + key + "#id4"},
+	)
+	fs.candidates[0].UpdatedAtMs = day2Ms + 1000
+	fs.candidates[0].MessageCount = 4
+
+	res2, err := compile.Run(ctx, paths, cfg, compile.Options{NowMs: day2Ms + 60000, Reader: fs, Generator: gen})
+	if err != nil || res2.EpisodesCompiled != 1 || res2.NotesInserted != 3 || res2.TrunkL0Folded != 1 {
+		t.Fatalf("run 2: res=%+v err=%v", res2, err)
+	}
+
+	// Cite one Day 2 note in an open thread, and reference another via an external active note's supersedes_id.
+	var protectedTailID, supersededTailID string
+	withWriter(t, paths, func(w *store.Writer) {
+		if err := w.DB().QueryRowContext(ctx, `SELECT id FROM event_notes WHERE title='今日受保护尾段便签'`).Scan(&protectedTailID); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.DB().QueryRowContext(ctx, `SELECT id FROM event_notes WHERE title='今日被取代受保护便签'`).Scan(&supersededTailID); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := w.DB().BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.InsertThread(ctx, tx, cfg, store.ThreadInput{
+			ID: "th_protect_tail", Domain: "work", Curiosity: "keep cited tail note", Expectation: "stays active", FalsifyIf: "retracted",
+			Heat: 0.7, Anchors: []string{"note://" + protectedTailID}, OpenedAt: day2Ms + 61000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.InsertEventNote(ctx, tx, cfg, store.EventNoteInput{
+			OccurredAt: day2Ms + 62000, SealedAt: day2Ms + 62000, Scope: "workspace:general", Domain: "work",
+			Kind: "decision", StatusTag: "decided", ActorKind: "human", Title: "外部取代便签", Decision: "延续并修订尾段决定",
+			Anchors: []string{"cli://desk@t100"}, AuthorityAnchor: "cli://desk@t100", SupersedesID: supersededTailID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	// Run 3: In-place sliding rewrite of ONLY segment 1 (seq 2..3) into silent automated messages (0 human turns).
+	// Segment 0 (seq 0..1) is byte-for-byte identical.
+	fs.messages["n40/"+key][2] = source.RawMessage{ID: 3, Seq: 2, Role: "user", Time: day2Ms + 5000, Text: "[AgentRelay] periodic sliding check", Anchor: "h8c://desk/" + key + "#id3"}
+	fs.messages["n40/"+key][3] = source.RawMessage{ID: 4, Seq: 3, Role: "assistant", Time: day2Ms + 6000, Text: "ok", Anchor: "h8c://desk/" + key + "#id4"}
+	fs.candidates[0].UpdatedAtMs = day2Ms + 6000
+
+	extractBefore := extractCalls
+	foldBefore := foldCalls
+	res3, err := compile.Run(ctx, paths, cfg, compile.Options{NowMs: day2Ms + 120000, Reader: fs, Generator: gen})
+	if err != nil {
+		t.Fatalf("run 3 (partial tail rewrite): %v", err)
+	}
+	if extractCalls != extractBefore {
+		t.Fatalf("expected 0 extract_episode calls for intact seg 0 + silent seg 1, got +%d calls", extractCalls-extractBefore)
+	}
+	// Day 1 L0 MUST NOT refold; Day 2 had one retracted note + protected notes so ONLY Day 2 refolds (1 fold call).
+	if foldCalls-foldBefore != 1 || res3.TrunkL0Folded != 1 {
+		t.Fatalf("expected only Day 2 L0 to refold (1 call), got foldDelta=%d res3=%+v", foldCalls-foldBefore, res3)
+	}
+
+	withWriter(t, paths, func(w *store.Writer) {
+		db := w.DB()
+		// 1. Day 1 note must remain untouched (retracted=0).
+		var day1Retracted int
+		if err := db.QueryRowContext(ctx, `SELECT retracted FROM event_notes WHERE title='昨日核心定论'`).Scan(&day1Retracted); err != nil || day1Retracted != 0 {
+			t.Fatalf("Day 1 intact note was retracted=%d err=%v", day1Retracted, err)
+		}
+		// 2. Day 1 L0 must remain untouched (same ID, not superseded).
+		var curDay1L0ID string
+		if err := db.QueryRowContext(ctx, `SELECT id FROM trunk_nodes WHERE level=0 AND day_local='2026-12-10' AND superseded_by IS NULL`).Scan(&curDay1L0ID); err != nil || curDay1L0ID != day1L0ID {
+			t.Fatalf("Day 1 L0 was refolded! got %q want %q err=%v", curDay1L0ID, day1L0ID, err)
+		}
+		// 3. Unreferenced Day 2 tail note must be retracted with source_rewritten.
+		var tailRetracted int
+		var tailReason string
+		if err := db.QueryRowContext(ctx, `SELECT retracted, retracted_reason FROM event_notes WHERE title='今日可撤回尾段便签'`).Scan(&tailRetracted, &tailReason); err != nil || tailRetracted != 1 || tailReason != "source_rewritten" {
+			t.Fatalf("unreferenced tail note: retracted=%d reason=%q err=%v", tailRetracted, tailReason, err)
+		}
+		// 4. Thread-cited and supersedes_id-referenced Day 2 tail notes must remain protected (retracted=0).
+		for _, id := range []string{protectedTailID, supersededTailID} {
+			var protRetracted int
+			if err := db.QueryRowContext(ctx, `SELECT retracted FROM event_notes WHERE id=?`, id).Scan(&protRetracted); err != nil || protRetracted != 0 {
+				t.Fatalf("protected tail note %s was retracted=%d err=%v", id, protRetracted, err)
+			}
+		}
+		// 5. Episodes must keep seg 0 compiled and replace ONLY seg 1 with skipped_quiet.
+		var ep0Status, ep1Status string
+		if err := db.QueryRowContext(ctx, `SELECT status FROM episodes WHERE session_key=? AND first_seq=0 AND last_seq=1`, key).Scan(&ep0Status); err != nil || ep0Status != "compiled" {
+			t.Fatalf("seg 0 status=%q err=%v", ep0Status, err)
+		}
+		if err := db.QueryRowContext(ctx, `SELECT status FROM episodes WHERE session_key=? AND first_seq=2 AND last_seq=3`, key).Scan(&ep1Status); err != nil || ep1Status != "skipped_quiet" {
+			t.Fatalf("seg 1 status=%q err=%v", ep1Status, err)
+		}
+	})
+
+	// Run 4: Verify zero-LLM steady state after partial rewrite settled watermark.
+	res4, err := compile.Run(ctx, paths, cfg, compile.Options{NowMs: day2Ms + 180000, Reader: fs, Generator: gen})
+	if err != nil || res4.EpisodesScanned != 0 || extractCalls != extractBefore {
+		t.Fatalf("expected steady-state 0-scan rerun, got %+v err=%v", res4, err)
+	}
+
+	// Run 5: Rewrite segment 1 into a new human turn -> extracts ONLY segment 1 with seg 0 as PRIOR_CONTEXT.
+	fs.messages["n40/"+key][2] = source.RawMessage{ID: 3, Seq: 2, Role: "user", Time: day2Ms + 9000, Text: "现在定下来改为新版尾段结论并只重提尾段，历史段不要动。", Anchor: "h8c://desk/" + key + "#id3"}
+	fs.messages["n40/"+key][3] = source.RawMessage{ID: 4, Seq: 3, Role: "assistant", Time: day2Ms + 10000, Text: "已确认新版尾段。", Anchor: "h8c://desk/" + key + "#id4"}
+	fs.candidates[0].UpdatedAtMs = day2Ms + 10000
+
+	res5, err := compile.Run(ctx, paths, cfg, compile.Options{NowMs: day2Ms + 240000, Reader: fs, Generator: gen})
+	if err != nil || res5.EpisodesCompiled != 1 || res5.NotesInserted != 1 || extractCalls != extractBefore+1 {
+		t.Fatalf("run 5 (tail rewrite to human turn): res=%+v extractDelta=%d err=%v", res5, extractCalls-extractBefore, err)
+	}
+	priorPart, transcriptPart, ok := strings.Cut(lastExtractPrompt, "## EPISODE TRANSCRIPT")
+	if !ok || !strings.Contains(priorPart, "#id1 ") || strings.Contains(transcriptPart, "#id1 ") || !strings.Contains(transcriptPart, "#id3 ") {
+		t.Fatalf("expected seg 0 only in PRIOR_CONTEXT and seg 1 in EPISODE TRANSCRIPT:\n%s", lastExtractPrompt)
+	}
+
+	// Run 6: Truncate segment 1 completely (tail disappears) -> seg 0 + Day 1 L0 still intact, seg 1 deleted, 0 LLM calls.
+	fs.messages["n40/"+key] = fs.messages["n40/"+key][:2]
+	fs.candidates[0].UpdatedAtMs = day2Ms + 20000
+	fs.candidates[0].MessageCount = 2
+	extractBeforeTrunc := extractCalls
+	res6, err := compile.Run(ctx, paths, cfg, compile.Options{NowMs: day2Ms + 300000, Reader: fs, Generator: gen})
+	if err != nil || extractCalls != extractBeforeTrunc || !res6.SnapshotExported {
+		t.Fatalf("run 6 (truncated tail): res=%+v err=%v", res6, err)
+	}
+	withWriter(t, paths, func(w *store.Writer) {
+		var epCount, day1Retracted, newTailRetracted int
+		var curDay1L0ID string
+		if err := w.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM episodes WHERE session_key=?`, key).Scan(&epCount); err != nil || epCount != 1 {
+			t.Fatalf("expected only intact seg 0 remaining, got count=%d err=%v", epCount, err)
+		}
+		if err := w.DB().QueryRowContext(ctx, `SELECT retracted FROM event_notes WHERE title='昨日核心定论'`).Scan(&day1Retracted); err != nil || day1Retracted != 0 {
+			t.Fatalf("Day 1 note affected by tail truncation: retracted=%d err=%v", day1Retracted, err)
+		}
+		if err := w.DB().QueryRowContext(ctx, `SELECT retracted FROM event_notes WHERE title='新版尾段结论'`).Scan(&newTailRetracted); err != nil || newTailRetracted != 1 {
+			t.Fatalf("expected truncated tail note retracted=1, got %d err=%v", newTailRetracted, err)
+		}
+		if err := w.DB().QueryRowContext(ctx, `SELECT id FROM trunk_nodes WHERE level=0 AND day_local='2026-12-10' AND superseded_by IS NULL`).Scan(&curDay1L0ID); err != nil || curDay1L0ID != day1L0ID {
+			t.Fatalf("Day 1 L0 changed after tail truncation: got %q want %q err=%v", curDay1L0ID, day1L0ID, err)
 		}
 	})
 }

@@ -68,6 +68,10 @@ func containsQuoteBoundaryAware(boundText, boundQuote string) bool {
 
 // Only the latest human turn preceding this exact tool invocation can
 // authorize it. Message order, not the assistant's start time, is the boundary.
+// When asynchronous agent or scheduled callbacks arrive after the latest human
+// turn, look back to that exact nearest human turn (never skipping past a newer
+// human turn), requiring a substantive >=12-rune normalized quote for human
+// decisions while rejecting short replies and worker-mode callers.
 func authorize(op outbox.Op, p queuedRecord, prior []envelope.CleanedMessage, key string, cfg *config.Config) (outbox.Op, string) {
 	const denied = "missing_human_authority"
 	var targets []string
@@ -81,11 +85,13 @@ func authorize(op outbox.Op, p queuedRecord, prior []envelope.CleanedMessage, ke
 	case outbox.KindProposal:
 		targets = []string{p.TargetID}
 	}
+	crossedCallback := false
 	for i := len(prior) - 1; i >= 0; i-- {
 		cm := prior[i]
 		switch cm.AuthorKind {
 		case envelope.AuthorAgent, envelope.AuthorSchedule:
-			return op, denied
+			crossedCallback = true
+			continue
 		case envelope.AuthorHuman:
 		default:
 			continue
@@ -101,7 +107,19 @@ func authorize(op outbox.Op, p queuedRecord, prior []envelope.CleanedMessage, ke
 		unquotedNote := op.Kind == outbox.KindNote && p.StatusTag != "" && p.StatusTag != "decided" && quote == ""
 		short := !unquotedNote && utf8.RuneCountInString(text) < 12
 		var prev *envelope.CleanedMessage
-		if short {
+		if crossedCallback {
+			if op.Caller != nil && op.Caller.PersonaMode == "worker" {
+				return op, denied
+			}
+			if !unquotedNote {
+				if short || quote == "" || utf8.RuneCountInString(guard.NormalizeQuote(quote)) < 12 {
+					return op, denied
+				}
+				if !containsQuoteBoundaryAware(guard.NormalizeQuoteBoundary(text), guard.NormalizeQuoteBoundary(quote)) {
+					return op, denied
+				}
+			}
+		} else if short {
 			prev = previousProposal(prior[:i])
 			if prev == nil || prev.Raw.Anchor == "" {
 				return op, denied

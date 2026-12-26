@@ -262,11 +262,7 @@ func (v *recordVerifier) verify(ctx context.Context, tx *sql.Tx, it outbox.Inbox
 	// original receipt identifies its source can we exclude a pre-reopen
 	// write. Compare the node's own event times, never Hub receipt time.
 	if !op.BoundCaller() && b.Scope != "" {
-		var beforeReopen bool
-		err := tx.QueryRowContext(ctx, `SELECT EXISTS(
-          SELECT 1 FROM session_bindings WHERE node_id=? AND session_key=? AND bound_at>=?
-          AND EXISTS(SELECT 1 FROM processed_ops WHERE op_id=? AND status='applied'))`,
-			op.NodeID, cand.Ref.SessionKey, op.CreatedAt, outbox.BindingID(op.NodeID, cand.Ref.SessionKey, "off", 0)).Scan(&beforeReopen)
+		beforeReopen, err := hasPreReopenOffBinding(ctx, tx, op.NodeID, cand.Ref.SessionKey, op.CreatedAt)
 		if err != nil {
 			return op, "", err
 		}
@@ -407,4 +403,39 @@ func reconcileDestination(ctx context.Context, tx *sql.Tx, cfg *config.Config, o
 	raw, err := outbox.MarshalPayload(payload)
 	op.Payload = raw
 	return op, "", err
+}
+
+const maxPreReopenGenerations = 64
+
+// hasPreReopenOffBinding reports whether the session was bound at or after createdAt
+// and has an applied "off" binding in any historical generation (0..maxPreReopenGenerations-1).
+// Stops early once a generation g > 0 has no interactive, worker, or off binding recorded.
+func hasPreReopenOffBinding(ctx context.Context, tx *sql.Tx, nodeID, sessionKey string, createdAt int64) (bool, error) {
+	var reboundAtOrAfter bool
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM session_bindings WHERE node_id=? AND session_key=? AND bound_at>=?)`,
+		nodeID, sessionKey, createdAt,
+	).Scan(&reboundAtOrAfter); err != nil || !reboundAtOrAfter {
+		return false, err
+	}
+	for g := 0; g < maxPreReopenGenerations; g++ {
+		offID := outbox.BindingID(nodeID, sessionKey, "off", g)
+		interactiveID := outbox.BindingID(nodeID, sessionKey, "interactive", g)
+		workerID := outbox.BindingID(nodeID, sessionKey, "worker", g)
+		var appliedOff, anyGen bool
+		if err := tx.QueryRowContext(ctx, `SELECT
+		  EXISTS(SELECT 1 FROM processed_ops WHERE op_id=? AND status='applied'),
+		  EXISTS(SELECT 1 FROM processed_ops WHERE op_id IN (?,?,?))`,
+			offID, offID, interactiveID, workerID,
+		).Scan(&appliedOff, &anyGen); err != nil {
+			return false, err
+		}
+		if appliedOff {
+			return true, nil
+		}
+		if g > 0 && !anyGen {
+			break
+		}
+	}
+	return false, nil
 }

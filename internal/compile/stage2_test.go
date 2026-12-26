@@ -519,3 +519,130 @@ func TestStage2CountsOnlyNewlyCompiledRedirects(t *testing.T) {
 		checkRow(t, w.DB(), `SELECT count(*),max(updated_at),min(last_msg_time) FROM episodes WHERE has_human_redirect=1`, "2", fmt.Sprint(compileNow), fmt.Sprint(compileNow+1))
 	})
 }
+
+func TestStage2NonDeadlockAtFullThreadAndProposalQuotas(t *testing.T) {
+	ctx := t.Context()
+	paths, cfg := setupTestEnv(t)
+	cfg.EnableTrunk = false
+	cfg.Quotas.ThreadOpenMaxCount = 5
+	cfg.Quotas.ProposalPendingMaxCount = 2
+
+	seedCompile(t, paths, cfg, "fixed root", func(tx *sql.Tx) {
+		seedNotes(t, tx, cfg, 5)
+		// Fill all 5/5 open thread slots.
+		for i := 1; i <= 5; i++ {
+			if _, err := store.InsertThread(ctx, tx, cfg, store.ThreadInput{
+				ID: fmt.Sprintf("th_full_%d", i), Domain: "work",
+				Curiosity: fmt.Sprintf("hypothesis %d", i), Expectation: "holds", FalsifyIf: "counterexample",
+				Heat: 0.5, OpenedAt: compileNow - int64(i)*1000, Anchors: []string{"legacy://archive#L1"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Fill all 2/2 pending proposal slots.
+		for i := 1; i <= 2; i++ {
+			if _, err := store.InsertProposal(ctx, tx, cfg, store.ProposalInput{
+				Domain: "work", Kind: "manual_tune", Reason: "stable_pattern",
+				TargetKey: fmt.Sprintf("cfg:pending-%d", i), Summary: "pending item",
+				Anchors: []string{"note://n_20261205_1"}, CreatedAt: compileNow - int64(i)*1000,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	gen := &fakeGenerator{fn: func(req llm.Request) (llm.Response, error) {
+		if req.TaskName != "iterate_subject" {
+			t.Fatalf("unexpected task %s", req.TaskName)
+		}
+		if !strings.Contains(req.Prompt, "remaining_thread_slots: 0\nremaining_proposal_slots: 0") {
+			t.Fatalf("expected 0 thread and proposal slots in prompt:\n%s", req.Prompt)
+		}
+		if !strings.Contains(req.System, "remaining_thread_slots == 0") {
+			t.Fatalf("expected remaining_thread_slots rule in system prompt:\n%s", req.System)
+		}
+		body := `{
+			"thread_updates":[
+				{"id":"th_full_1","status":"falsified","heat":0,"resolution_note":"closed by new evidence","anchors":["note://n_20261205_1"]}
+			],
+			"new_threads":[
+				{"domain":"work","curiosity":"replacement thread","expectation":"works","falsify_if":"breaks","heat":0.7,"anchors":["note://n_20261205_1"]}
+			],
+			"core_edits":[
+				{"target_file":"self.md","new_content":"# 观察\n- 满额状态下仍持续检验结案 [note://n_20261205_1, note://n_20261204_2]","evidence_anchors":["note://n_20261205_1","note://n_20261204_2"]}
+			],
+			"mark_upgrades":[],
+			"proposals":[]
+		}`
+		return llm.Response{RawJSON: []byte(body), ModelID: "stage2-model", InputTokens: 1250, OutputTokens: 310}, nil
+	}}
+
+	res := runIteration(t, paths, cfg, gen, compileNow)
+	if !res.Stage2Triggered || len(gen.calls) != 1 || res.Stage2ThreadsUpdated != 1 || res.Stage2ThreadsOpened != 1 || res.Stage2CoreEdits != 1 || res.Stage2ItemsStripped != 0 {
+		t.Fatalf("expected full-quota iteration to resolve thread and update self.md without deadlock, got %+v", res)
+	}
+	if res.LLMCalls != 1 || res.LLMInputTokens != 1250 || res.LLMOutputTokens != 310 {
+		t.Fatalf("unexpected stage2 token accounting: %+v", res)
+	}
+	logContent := compileLog(t, paths)
+	for _, want := range []string{`"event":"llm_usage"`, `"task":"iterate_subject"`, `"model":"stage2-model"`, `"input_tokens":1250`, `"output_tokens":310`} {
+		if !strings.Contains(logContent, want) {
+			t.Fatalf("compile log missing %q:\n%s", want, logContent)
+		}
+	}
+	withWriter(t, paths, func(w *store.Writer) {
+		checkRow(t, w.DB(), `SELECT status FROM threads WHERE id='th_full_1'`, "falsified")
+		checkRow(t, w.DB(), `SELECT count(*) FROM threads WHERE status='open'`, "5")
+		checkRow(t, w.DB(), `SELECT count(*) FROM core_files WHERE name='self.md' AND content LIKE '%满额状态下仍持续检验结案%'`, "1")
+		checkRow(t, w.DB(), `SELECT v FROM meta WHERE k='last_iteration_at'`, fmt.Sprint(compileNow))
+	})
+}
+
+func TestStage2SkipsOnlyWhenAllFiveExitsBlocked(t *testing.T) {
+	ctx := t.Context()
+	paths, cfg := setupTestEnv(t)
+	cfg.EnableTrunk = false
+	cfg.PersonaCore = false
+	cfg.EnableMarks = false
+	cfg.Quotas.ThreadOpenMaxCount = 0
+	cfg.Quotas.ProposalPendingMaxCount = 0
+
+	seedCompile(t, paths, cfg, "", func(tx *sql.Tx) {
+		seedNotes(t, tx, cfg, 4)
+	})
+
+	gen := iterationGenerator(t, emptyIteration)
+	res := runIteration(t, paths, cfg, gen, compileNow)
+	if res.Stage2Triggered || len(gen.calls) != 0 {
+		t.Fatalf("expected skip with 0 LLM calls when all 5 exits are blocked, got res=%+v calls=%d", res, len(gen.calls))
+	}
+	withWriter(t, paths, func(w *store.Writer) {
+		checkRow(t, w.DB(), `SELECT COALESCE((SELECT v FROM meta WHERE k='last_iteration_at'),'0')`, "0")
+	})
+	if log := compileLog(t, paths); !strings.Contains(log, "stage2_skipped_no_writable_exit") {
+		t.Fatalf("expected stage2_skipped_no_writable_exit log, got:\n%s", log)
+	}
+
+	// Opening even 1 existing open thread (with remaining_thread_slots == 0 and all other exits blocked)
+	// MUST still run iterate_subject so open threads can be falsified/confirmed.
+	cfg.Quotas.ThreadOpenMaxCount = 1
+	withWriter(t, paths, func(w *store.Writer) {
+		tx, err := w.DB().BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.InsertThread(ctx, tx, cfg, store.ThreadInput{
+			ID: "th_only_exit", Domain: "work", Curiosity: "check", Expectation: "ok", FalsifyIf: "fail",
+			Heat: 0.6, OpenedAt: compileNow - 1000, Anchors: []string{"legacy://archive#L1"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	res2 := runIteration(t, paths, cfg, gen, compileNow+1)
+	if !res2.Stage2Triggered || len(gen.calls) != 1 {
+		t.Fatalf("expected iterate_subject to run when openThreads>0 even at remaining_thread_slots==0, got res=%+v calls=%d", res2, len(gen.calls))
+	}
+}

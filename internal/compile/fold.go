@@ -42,24 +42,25 @@ func runFoldTrunk(
 	gen llm.Generator,
 	nowMs int64,
 	dryRun bool,
+	res *Result,
 ) (foldStats, error) {
 	var st foldStats
 	if !cfg.EnableTrunk {
 		return st, nil
 	}
 
-	st, err := foldDailyL0(ctx, w, paths, cfg, gen, nowMs, dryRun)
+	st, err := foldDailyL0(ctx, w, paths, cfg, gen, nowMs, dryRun, res)
 	if err != nil || dryRun || gen == nil {
 		return st, err
 	}
 
-	st.L1Folded, err = foldWeeklyL1(ctx, w, paths, cfg, gen, nowMs)
+	st.L1Folded, err = foldWeeklyL1(ctx, w, paths, cfg, gen, nowMs, res)
 	st.StateDirty = st.StateDirty || st.L1Folded > 0
 	if err != nil {
 		return st, err
 	}
 
-	st.L2Folded, err = foldMonthlyL2(ctx, w, paths, cfg, gen, nowMs)
+	st.L2Folded, err = foldMonthlyL2(ctx, w, paths, cfg, gen, nowMs, res)
 	st.StateDirty = st.StateDirty || st.L2Folded > 0
 	return st, err
 }
@@ -92,6 +93,7 @@ func foldDailyL0(
 	gen llm.Generator,
 	nowMs int64,
 	dryRun bool,
+	res *Result,
 ) (foldStats, error) {
 	var st foldStats
 
@@ -299,6 +301,9 @@ WHERE level = 0 AND superseded_by IS NULL AND redacted = 0;`)
 
 		req := buildFoldTrunkRequest(0, k.domain, k.day, cfg.Quotas.TrunkL0MaxRunes, inputs)
 		resp, err := gen.GenerateJSON(ctx, req)
+		if err == nil || resp.InputTokens > 0 || resp.OutputTokens > 0 {
+			recordLLMUsage(paths, nowMs, "fold_trunk_l0", cfg.LLM.Model, resp, res)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return st, ctx.Err()
@@ -436,9 +441,10 @@ func foldWeeklyL1(
 	cfg *config.Config,
 	gen llm.Generator,
 	nowMs int64,
+	res *Result,
 ) (int, error) {
 	cutoffDay := time.UnixMilli(nowMs).In(cfg.Location()).AddDate(0, 0, -14).Format("2006-01-02")
-	return foldHigherLevel(ctx, w, paths, cfg, gen, nowMs, 0, 1, cutoffDay, cfg.Quotas.TrunkL1MaxRunes, isoWeekOfDay)
+	return foldHigherLevel(ctx, w, paths, cfg, gen, nowMs, 0, 1, cutoffDay, cfg.Quotas.TrunkL1MaxRunes, isoWeekOfDay, res)
 }
 
 func foldMonthlyL2(
@@ -448,9 +454,10 @@ func foldMonthlyL2(
 	cfg *config.Config,
 	gen llm.Generator,
 	nowMs int64,
+	res *Result,
 ) (int, error) {
 	cutoffDay := time.UnixMilli(nowMs).In(cfg.Location()).AddDate(0, 0, -90).Format("2006-01-02")
-	return foldHigherLevel(ctx, w, paths, cfg, gen, nowMs, 1, 2, cutoffDay, cfg.Quotas.TrunkL2MaxRunes, monthOfDay)
+	return foldHigherLevel(ctx, w, paths, cfg, gen, nowMs, 1, 2, cutoffDay, cfg.Quotas.TrunkL2MaxRunes, monthOfDay, res)
 }
 
 func foldHigherLevel(
@@ -465,6 +472,7 @@ func foldHigherLevel(
 	cutoffDay string,
 	maxRunes int,
 	periodFn func(string) string,
+	res *Result,
 ) (int, error) {
 	type childRow struct {
 		id         string
@@ -567,6 +575,9 @@ ORDER BY covers_from ASC, occurred_at ASC, id ASC;`, childLevel, cutoffDay)
 
 		req := buildFoldTrunkRequest(targetLevel, k.domain, k.period, maxRunes, inputs)
 		resp, err := gen.GenerateJSON(ctx, req)
+		if err == nil || resp.InputTokens > 0 || resp.OutputTokens > 0 {
+			recordLLMUsage(paths, nowMs, fmt.Sprintf("fold_trunk_l%d", targetLevel), cfg.LLM.Model, resp, res)
+		}
 		if err != nil {
 			if ctx.Err() != nil {
 				return foldedCount, ctx.Err()

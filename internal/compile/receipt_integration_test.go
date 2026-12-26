@@ -582,7 +582,7 @@ func checkClosingGeneration(t *testing.T, prune bool) {
 }
 
 func TestLegacyHintCannotVetoOriginalCallOrBypassLimits(t *testing.T) {
-	for _, kind := range []string{"off", "worker", "forgotten", "ceiling", "pre-reopen"} {
+	for _, kind := range []string{"off", "worker", "forgotten", "ceiling", "pre-reopen", "pre-reopen-gen1"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx := t.Context()
 			paths, cfg := setupTestEnv(t)
@@ -592,12 +592,16 @@ func TestLegacyHintCannotVetoOriginalCallOrBypassLimits(t *testing.T) {
 			const stale = "codex:stale"
 			fs := newFakeSource()
 			bindExample(t, paths, real, "interactive", exampleTime-2000)
-			if kind == "pre-reopen" {
-				closing, err := outbox.MarshalPayload(outbox.SessionBindPayload{NodeID: exampleNode, NodeName: "desk", SessionKey: real, Host: "codex", Scope: "repo:example/art", Domain: "design", PersonaMode: "off", BoundAt: exampleTime + 1})
+			if kind == "pre-reopen" || kind == "pre-reopen-gen1" {
+				gen := 0
+				if kind == "pre-reopen-gen1" {
+					gen = 1
+				}
+				closing, err := outbox.MarshalPayload(outbox.SessionBindPayload{Generation: gen, NodeID: exampleNode, NodeName: "desk", SessionKey: real, Host: "codex", Scope: "repo:example/art", Domain: "design", PersonaMode: "off", BoundAt: exampleTime + 1})
 				if err != nil {
 					t.Fatal(err)
 				}
-				if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{OpID: outbox.BindingID(exampleNode, real, "off", 0), Kind: "session_bind", Origin: "hook", NodeID: exampleNode, SessionKey: real, CreatedAt: exampleTime + 1, Payload: closing}, exampleTime+1); err != nil {
+				if _, err := outbox.WriteInboxOp(paths.InboxDir(), outbox.Op{OpID: outbox.BindingID(exampleNode, real, "off", gen), Kind: "session_bind", Origin: "hook", NodeID: exampleNode, SessionKey: real, CreatedAt: exampleTime + 1, Payload: closing}, exampleTime+1); err != nil {
 					t.Fatal(err)
 				}
 				bindExample(t, paths, real, "interactive", exampleTime+2)
@@ -638,7 +642,7 @@ func TestLegacyHintCannotVetoOriginalCallOrBypassLimits(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if kind == "pre-reopen" {
+			if kind == "pre-reopen" || kind == "pre-reopen-gen1" {
 				if len(st.SlotRules) != 0 || st.ProcessedOps[rec.OpID].Reason != "source_not_allowed" {
 					t.Fatalf("old write resurrected: %+v", st)
 				}
