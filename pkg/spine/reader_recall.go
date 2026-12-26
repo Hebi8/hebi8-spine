@@ -609,9 +609,6 @@ func extractQueriedOpIDs(query string) []string {
 
 // outboxOpVisible reports whether op can be proven to belong within visibleDomains.
 func outboxOpVisible(ctx context.Context, db *sql.DB, op outbox.Op, st *State, visibleDomains []string) bool {
-	if op.Caller != nil && op.Caller.Domain != "" && !domainMatches(op.Caller.Domain, visibleDomains) {
-		return false
-	}
 	checkDomainOrCaller := func(dom string) bool {
 		if dom != "" {
 			return domainMatches(dom, visibleDomains)
@@ -670,10 +667,7 @@ func outboxOpVisible(ctx context.Context, db *sql.DB, op outbox.Op, st *State, v
 				}
 			}
 		}
-		if op.Caller != nil && op.Caller.Domain != "" {
-			return domainMatches(op.Caller.Domain, visibleDomains)
-		}
-		return false
+		return checkDomainOrCaller("")
 	case outbox.KindProposal:
 		var p outbox.ProposalPayload
 		if json.Unmarshal(op.Payload, &p) != nil {
@@ -685,10 +679,7 @@ func outboxOpVisible(ctx context.Context, db *sql.DB, op outbox.Op, st *State, v
 				return domainMatches(dom, visibleDomains)
 			}
 		}
-		if op.Caller != nil && op.Caller.Domain != "" {
-			return domainMatches(op.Caller.Domain, visibleDomains)
-		}
-		return false
+		return checkDomainOrCaller("")
 	case outbox.KindCoreEdit:
 		return false
 	default:

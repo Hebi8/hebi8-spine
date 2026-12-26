@@ -304,6 +304,69 @@ func TestRecallTrunkDayLocalBidirectionalLexiconRelaxationAndReceipts(t *testing
 		resRcptAll.Receipts[1].OpID != opQueuedLife || resRcptAll.Receipts[1].Status != "queued" {
 		t.Fatalf("unrestricted recall expected full rejected reason and queued life receipt, got %+v", resRcptAll.Receipts)
 	}
+
+	// H. Cross-domain explicit write from workspace:general (Caller.Domain="life", VisibleDomains=["work","life"]):
+	// - explicit domain="work" note + work retract must remain visible under domain="work" and WorkspaceScope="repo:acme/app", and hidden under domain="life"
+	// - explicit domain="life" note must remain visible under domain="life" and hidden under domain="work"
+	const (
+		opGeneralToWork        = "op_333333333333333333333333"
+		opGeneralToLife        = "op_444444444444444444444444"
+		opGeneralRetractWork   = "op_555555555555555555555555"
+		opGeneralRetractUnprov = "op_666666666666666666666666"
+	)
+	generalCaller := &outbox.Caller{
+		HookBound:      true,
+		Scope:          "workspace:general",
+		Domain:         "life",
+		VisibleDomains: []string{"work", "life"},
+	}
+	retractWorkPayload, _ := outbox.MarshalPayload(outbox.RetractPayload{
+		TargetID: "n_20261203_lex1", Reason: "retract work note", AuthorityAnchor: "cli://desk@t1798286400004", DecidedAt: nowMs,
+	})
+	retractUnprovPayload, _ := outbox.MarshalPayload(outbox.RetractPayload{
+		TargetID: "n_nonexistent_target", Reason: "unknown target", AuthorityAnchor: "cli://desk@t1798286400005", DecidedAt: nowMs,
+	})
+	for _, op := range []outbox.Op{
+		{V: 1, Caller: generalCaller, OpID: opGeneralToWork, Kind: outbox.KindNote, Origin: outbox.OriginMCP, NodeID: "desk", CreatedAt: nowMs, Payload: queuedWorkPayload},
+		{V: 1, Caller: generalCaller, OpID: opGeneralToLife, Kind: outbox.KindNote, Origin: outbox.OriginMCP, NodeID: "desk", CreatedAt: nowMs, Payload: queuedLifePayload},
+		{V: 1, Caller: generalCaller, OpID: opGeneralRetractWork, Kind: outbox.KindRetract, Origin: outbox.OriginMCP, NodeID: "desk", CreatedAt: nowMs, Payload: retractWorkPayload},
+		{V: 1, Caller: generalCaller, OpID: opGeneralRetractUnprov, Kind: outbox.KindRetract, Origin: outbox.OriginMCP, NodeID: "desk", CreatedAt: nowMs, Payload: retractUnprovPayload},
+	} {
+		if err := outbox.Append(paths.OutboxLock(), paths.OutboxFile(), op, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queryCross := strings.Join([]string{opGeneralToWork, opGeneralToLife, opGeneralRetractWork, opGeneralRetractUnprov}, " ")
+
+	resWorkDom, err := reader.Recall(ctx, spine.RecallRequest{
+		Query: queryCross, WorkspaceScope: "workspace:general", Domain: "work", NowMs: nowMs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resWorkDom.Receipts) != 2 || resWorkDom.Receipts[0].OpID != opGeneralToWork || resWorkDom.Receipts[1].OpID != opGeneralRetractWork {
+		t.Fatalf("domain=work recall expected [opGeneralToWork, opGeneralRetractWork], got %+v", resWorkDom.Receipts)
+	}
+
+	resWorkScope, err := reader.Recall(ctx, spine.RecallRequest{
+		Query: queryCross, WorkspaceScope: "repo:acme/app", NowMs: nowMs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resWorkScope.Receipts) != 2 || resWorkScope.Receipts[0].OpID != opGeneralToWork || resWorkScope.Receipts[1].OpID != opGeneralRetractWork {
+		t.Fatalf("repo:acme/app recall expected [opGeneralToWork, opGeneralRetractWork], got %+v", resWorkScope.Receipts)
+	}
+
+	resLifeDom, err := reader.Recall(ctx, spine.RecallRequest{
+		Query: queryCross, WorkspaceScope: "workspace:general", Domain: "life", NowMs: nowMs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resLifeDom.Receipts) != 1 || resLifeDom.Receipts[0].OpID != opGeneralToLife {
+		t.Fatalf("domain=life recall expected only [opGeneralToLife] (hiding work and unproven dual-domain retract), got %+v", resLifeDom.Receipts)
+	}
 }
 
 func TestRecallRelaxationCapsAt12NotesAnd8Trunk(t *testing.T) {
