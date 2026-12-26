@@ -35,6 +35,62 @@ func TestMCPToolSchemaBudgetUnder450Tokens(t *testing.T) {
 	}
 }
 
+func TestMCPToolsListAnnotations(t *testing.T) {
+	paths, cfg, _ := setupMCPTestWorkspace(t, time.Now().UnixMilli())
+	reader := spine.NewReader(paths, cfg)
+	defer reader.Close()
+	srv := mcp.NewServer(paths, cfg, reader, mcp.Options{DisableSpawnSync: true})
+
+	var out bytes.Buffer
+	if err := srv.Serve(context.Background(), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n"), &out); err != nil {
+		t.Fatalf("Serve tools/list: %v", err)
+	}
+
+	var resp struct {
+		Result struct {
+			Tools []struct {
+				Name        string          `json:"name"`
+				Annotations map[string]bool `json:"annotations"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &resp); err != nil {
+		t.Fatalf("decode tools/list response %q: %v", out.String(), err)
+	}
+
+	want := map[string]map[string]bool{
+		"h8s_recall": {
+			"readOnlyHint":    true,
+			"destructiveHint": false,
+			"openWorldHint":   false,
+		},
+		"h8s_record": {
+			"readOnlyHint":    false,
+			"destructiveHint": false,
+			"openWorldHint":   false,
+		},
+	}
+
+	if len(resp.Result.Tools) != len(want) {
+		t.Fatalf("expected %d tools, got %d", len(want), len(resp.Result.Tools))
+	}
+	for _, tool := range resp.Result.Tools {
+		expected, ok := want[tool.Name]
+		if !ok {
+			t.Fatalf("unexpected tool %q", tool.Name)
+		}
+		if len(tool.Annotations) != len(expected) {
+			t.Fatalf("tool %q annotations = %v, want %v", tool.Name, tool.Annotations, expected)
+		}
+		for k, v := range expected {
+			got, exists := tool.Annotations[k]
+			if !exists || got != v {
+				t.Errorf("tool %q annotation %q = (%v, exists=%v), want %v", tool.Name, k, got, exists, v)
+			}
+		}
+	}
+}
+
 func TestMCPJSONRPCBothFramingsAndAll5Actions(t *testing.T) {
 	ctx := context.Background()
 	base := t.TempDir()

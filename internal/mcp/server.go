@@ -37,11 +37,19 @@ type Options struct {
 	NowFn            func() time.Time
 }
 
+// ToolAnnotations models standard MCP tool annotation hints.
+type ToolAnnotations struct {
+	ReadOnlyHint    bool `json:"readOnlyHint"`
+	DestructiveHint bool `json:"destructiveHint"`
+	OpenWorldHint   bool `json:"openWorldHint"`
+}
+
 // ToolDefinition models an MCP tools/list entry.
 type ToolDefinition struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"inputSchema"`
+	Name        string           `json:"name"`
+	Description string           `json:"description"`
+	Annotations *ToolAnnotations `json:"annotations,omitempty"`
+	InputSchema json.RawMessage  `json:"inputSchema"`
 }
 
 // ToolDefinitions returns the 2 compact MCP tools (schema + descriptions < 450 tokens).
@@ -49,12 +57,22 @@ func ToolDefinitions() []ToolDefinition {
 	return []ToolDefinition{
 		{
 			Name:        "h8s_recall",
-			Description: "Read-only lookup across local snapshot+outbox (rules, open_works, marks, notes) with domain isolation and lexicon expansion.",
+			Description: "Read-only local snapshot+outbox lookup (rules, open_works, marks, notes), domain-isolated + lexicon.",
+			Annotations: &ToolAnnotations{
+				ReadOnlyHint:    true,
+				DestructiveHint: false,
+				OpenWorldHint:   false,
+			},
 			InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"scope":{"type":"string"},"domain":{"type":"string"},"include_retracted":{"type":"boolean"},"include_superseded":{"type":"boolean"}}}`),
 		},
 		{
 			Name:        "h8s_record",
-			Description: "Explicitly record rule, note, handoff, retract (note ID or slot:<key>), or proposal verdict (approve|reject with expected_created_at). Rune caps: statement<=140, premise<=90 (note<=100); title<=60, decision<=180, tech_why<=180, human_quote<=90; summary<=160, next_step<=140; reason<=120.",
+			Description: "Record rule, note, handoff, retract (id/slot:<k>), or proposal (approve|reject+expected_created_at). Caps: statement<=140,premise<=90(note<=100),title<=60,decision<=180,tech_why<=180,human_quote<=90,summary<=160,next_step<=140,reason<=120.",
+			Annotations: &ToolAnnotations{
+				ReadOnlyHint:    false,
+				DestructiveHint: false,
+				OpenWorldHint:   false,
+			},
 			InputSchema: json.RawMessage(`{"type":"object","required":["action"],"properties":{"action":{"type":"string","enum":["rule","note","handoff","retract","proposal"]},"session_key":{"type":"string"},"scope":{"type":"string"},"domain":{"type":"string"},"slot_key":{"type":"string"},"category":{"type":"string","enum":["redline","intentional","lexicon","preference"]},"scope_filter":{"type":"string"},"statement":{"type":"string"},"premise":{"type":"string"},"kind":{"type":"string"},"status_tag":{"type":"string"},"title":{"type":"string"},"decision":{"type":"string"},"tech_why":{"type":"string"},"human_quote":{"type":"string"},"supersedes_id":{"type":"string"},"work_key":{"type":"string"},"summary":{"type":"string"},"next_step":{"type":"string"},"status":{"type":"string","enum":["open","done"]},"target_id":{"type":"string"},"verdict":{"type":"string","enum":["approve","reject"]},"expected_created_at":{"type":"integer"},"reason":{"type":"string"}}}`),
 		},
 	}
