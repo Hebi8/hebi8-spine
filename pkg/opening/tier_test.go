@@ -32,6 +32,7 @@ func checkOpening(t *testing.T, got opening.Rendered, want, absent []string) {
 }
 
 func TestOpeningTiers(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	cfg.CounterpartHeading = "[理解 · master]"
 	const scope = "repo:example/project"
@@ -106,6 +107,7 @@ func TestOpeningTiers(t *testing.T) {
 }
 
 func TestStaticBudgetOnlyAcknowledgesExportedRules(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	st := &spine.State{Rev: 2}
 	for i := range 24 {
@@ -129,6 +131,7 @@ func TestStaticBudgetOnlyAcknowledgesExportedRules(t *testing.T) {
 }
 
 func TestStaticMarkerRequiresSameScopeAndVisibleDomains(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	st := &spine.State{Rev: 4, Epoch: "sample",
 		CoreFiles: map[string]spine.CoreFile{"root.md": {Content: "Root text"}},
@@ -166,6 +169,7 @@ func TestStaticMarkerRequiresSameScopeAndVisibleDomains(t *testing.T) {
 }
 
 func TestDeltaWithdrawsMissingAndNewlyInvisibleRules(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	opts := opening.Options{Tier: "static", Scope: "repo:sample/app"}
 	st := &spine.State{Rev: 15}
@@ -194,6 +198,7 @@ func TestDeltaWithdrawsMissingAndNewlyInvisibleRules(t *testing.T) {
 }
 
 func TestDeltaTrimsNewPreferencesBeforeDynamicContent(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	opts := opening.Options{Scope: "workspace:general", Tier: "static", Now: now, StackTokens: []string{"go"}}

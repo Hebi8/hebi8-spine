@@ -13,6 +13,7 @@ import (
 )
 
 func TestBudgetFoldingNeverTrimsRedlinesOrCutsMidSentence(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	// Tighten budgets so folding definitely activates.
 	cfg.Budgets.Section1Max = 200
@@ -120,6 +121,7 @@ func TestBudgetFoldingNeverTrimsRedlinesOrCutsMidSentence(t *testing.T) {
 }
 
 func TestCraftProfileProjectionSkipsCoreAndThreads(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCraft)
 	now := time.Date(2026, 12, 5, 15, 0, 0, 0, time.UTC)
 	st := &spine.State{

@@ -7,105 +7,31 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/Hebi8/hebi8-spine/internal/config"
-	"github.com/Hebi8/hebi8-spine/internal/store"
 	"github.com/Hebi8/hebi8-spine/pkg/opening"
 )
 
-func snapshot(t *testing.T, rev int) []byte {
-	t.Helper()
-	ctx := t.Context()
-	root := t.TempDir()
-	paths := config.Paths{ConfigDir: filepath.Join(root, "cfg"), DataDir: filepath.Join(root, "data"), CacheDir: filepath.Join(root, "cache")}
-	w, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	cfg := config.DefaultConfig(config.ProfileCompanion)
-	now := time.Now().UnixMilli()
-	if err := w.Init(ctx, cfg, "Untagged root", now); err != nil {
-		t.Fatal(err)
-	}
-	tx, err := w.DB().BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	if err := store.SetMeta(ctx, tx, "rev", strconv.Itoa(rev)); err != nil {
-		t.Fatal(err)
-	}
-	const anchor = "h8c://fixture/codex:sample#id1"
-	for _, domain := range []string{"work", "life"} {
-		marker := fmt.Sprintf("%s-memo-%d", domain, rev)
-		if _, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
-			SlotKey: "pref:" + domain, Domain: domain, Category: "preference", ScopeFilter: "*", Statement: marker,
-			AuthorityAnchor: anchor, DecidedAt: now,
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := store.InsertEventNote(ctx, tx, cfg, store.EventNoteInput{
-			ID: "n_20261201_" + domain + "01", Scope: "workspace:notes", Domain: domain, Title: "needle " + marker, Decision: marker,
-			OccurredAt: now, Kind: "decision", StatusTag: "decided", ActorKind: "human", AuthorityAnchor: anchor, Anchors: []string{anchor},
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if err := store.UpsertOpenWork(ctx, tx, cfg, store.OpenWorkInput{
-			WorkKey: "wk:" + domain, Scope: "workspace:notes", Domain: domain, NodeID: "fixture", Actor: "human",
-			Summary: marker, Anchor: anchor, UpdatedAt: now, Status: "open",
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err := store.UpsertMark(ctx, tx, cfg, store.MarkInput{
-		TriggerKey: "scope:sample", MatchTokens: "workspace:notes", Valence: .75, Lesson: "Untagged mark", Anchors: []string{anchor},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.ExportSnapshot(ctx); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(paths.SnapshotDB())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return data
-}
-
-func (f *fixture) publish(t *testing.T, data []byte) {
-	t.Helper()
-	tmp := f.opts.DB + ".next"
-	if err := os.WriteFile(tmp, data, 0400); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(tmp, f.opts.DB); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func toolBody(name, args string) string {
-	return fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, name, args)
-}
-
 func TestGrantVisibilityAtBothTools(t *testing.T) {
-	f := setup(t)
-	image := snapshot(t, 41)
-	f.publish(t, image)
+	// Keep serial so config.ResolvePaths() resolves to the sentinel directory root
+	// before constructing the server and throughout all tool calls.
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("H8S_DATA_DIR", root)
+	t.Setenv("H8S_CACHE_DIR", root)
+	t.Setenv("H8S_CONFIG_DIR", root)
 	// Local CLI files must never be opened, even when present next to the explicit snapshot.
 	for _, name := range []string{"spine.db", "outbox.jsonl", "snapshot.db", "config.json"} {
-		if err := os.Mkdir(filepath.Join(filepath.Dir(f.opts.DB), name), 0700); err != nil {
+		if err := os.Mkdir(filepath.Join(root, name), 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
+	f := setupAt(t, root, "")
+	image := snapshot(t, 41)
+	f.publish(t, image)
 	c := f.registerClient(t, "none")
 	for _, bound := range []string{"work", "life", "all"} {
 		h := bearer(f.authorize(t, c, bound).Access)
@@ -187,6 +113,7 @@ func (f *fixture) revision(token, name string) (int, error) {
 }
 
 func TestAtomicSnapshotReplacement(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	token := f.authorize(t, f.registerClient(t, "none"), "work").Access
 	if got := f.request(t, "GET", "/healthz", "", nil, 503).Body.String(); got != "{\"ok\":false}\n" {
@@ -241,6 +168,7 @@ func TestAtomicSnapshotReplacement(t *testing.T) {
 }
 
 func TestRemoteOpeningTiers(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.publish(t, snapshot(t, 67))
 	client := f.registerClient(t, "none")

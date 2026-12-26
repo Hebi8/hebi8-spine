@@ -2,7 +2,6 @@ package hook_test
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,72 +11,48 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/hook"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
+	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 	"github.com/Hebi8/hebi8-spine/internal/store"
 	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
 
-func setupHookEnv(t *testing.T) (config.Paths, *config.Config, string) {
+func emptyEnv(string) string { return "" }
+
+func envWith(pairs ...string) func(string) string {
+	m := make(map[string]string, len(pairs)/2)
+	for i := 0; i+1 < len(pairs); i += 2 {
+		m[pairs[i]] = pairs[i+1]
+	}
+	return func(k string) string { return m[k] }
+}
+
+func setupHookEnv(t *testing.T) (*spinetest.Env, *spine.Reader, string) {
 	t.Helper()
-	base := t.TempDir()
-	t.Setenv("HOME", base)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg-cfg"))
-	t.Setenv("HEBI8XC_DIR", filepath.Join(base, "no-h8c"))
-	t.Setenv("H8S_MODE", "")
-	t.Setenv("H8S_SCOPE", "")
-	t.Setenv("H8S_DOMAIN", "")
-	t.Setenv("H8S_SYNC_URL", "")
-	paths := config.Paths{
-		ConfigDir: filepath.Join(base, "config"),
-		DataDir:   filepath.Join(base, "data"),
-		CacheDir:  filepath.Join(base, "cache"),
-	}
-	cfg := config.DefaultConfig(config.ProfileCompanion)
-	cfg.NodeID = "abcdef0123456789"
-	cfg.NodeName = "laptop-pro"
-	cfg.Sync.Transport = config.SyncTransportNone
-	cfg.ParentSessionIDEnvs = []string{"PARENT_SESSION_TRACE_ID"}
-
-	w, err := store.OpenWriter(context.Background(), paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Init(context.Background(), cfg, "起点不变。", 1796382000000); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.ExportSnapshot(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	_ = w.Close()
-
-	repoDir := filepath.Join(base, "sync-bus")
-	if err := os.MkdirAll(filepath.Join(repoDir, ".git"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.WriteFile(filepath.Join(repoDir, ".git", "config"), []byte("[remote \"origin\"]\n\turl = https://github.com/acme/sync-bus.git\n"), 0o600)
-	return paths, cfg, repoDir
+	env := spinetest.NewEnv(t,
+		spinetest.WithRoot("起点不变。"),
+		spinetest.WithNode("abcdef0123456789", "laptop-pro"),
+		spinetest.WithNowMs(1796382000000),
+	)
+	env.Config.ParentSessionIDEnvs = []string{"PARENT_SESSION_TRACE_ID"}
+	env.SeedAndExport(nil)
+	repoDir := env.MakeGitRepo("sync-bus", "acme/sync-bus")
+	return env, env.Reader(), repoDir
 }
 
 func TestThreeHostEnvelopesAndStrictCodexSchema(t *testing.T) {
-	ctx := context.Background()
-	paths, cfg, repoDir := setupHookEnv(t)
-	reader := spine.NewReader(paths, cfg)
-	defer reader.Close()
+	t.Parallel()
+	ctx := t.Context()
+	env, reader, repoDir := setupHookEnv(t)
 
-	// 1. Claude SessionStart + ParentSessionIDEnv MUST NOT downgrade interactive to worker!
+	// 1. Claude SessionStart + ParentSessionIDEnv must not downgrade interactive to worker.
 	var claudeOut bytes.Buffer
-	res, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
-		Host:   hook.HostClaude,
-		Stdin:  strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"9cfd2ab1","cwd":"` + repoDir + `"}`),
-		Stdout: &claudeOut,
-		Getenv: func(k string) string {
-			if k == "PARENT_SESSION_TRACE_ID" {
-				return "parent-coord-123"
-			}
-			return ""
-		},
+	res, err := hook.Run(ctx, env.Paths, env.Config, reader, hook.Options{
+		Host:             hook.HostClaude,
+		Stdin:            strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"9cfd2ab1","cwd":"` + repoDir + `"}`),
+		Stdout:           &claudeOut,
+		Getenv:           envWith("PARENT_SESSION_TRACE_ID", "parent-coord-123"),
 		DisableSpawnSync: true,
 	})
 	if err != nil {
@@ -95,12 +70,13 @@ func TestThreeHostEnvelopesAndStrictCodexSchema(t *testing.T) {
 		t.Fatalf("unexpected claude envelope: %+v", claudeEnv)
 	}
 
-	// 2. Claude SubagentStart with agent_id -> claude-code:agent-<agent_id> and worker mode
+	// 2. Claude SubagentStart with agent_id -> claude-code:agent-<agent_id> and worker mode.
 	var claudeSubOut bytes.Buffer
-	resSub, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+	resSub, err := hook.Run(ctx, env.Paths, env.Config, reader, hook.Options{
 		Host:             hook.HostClaude,
 		Stdin:            strings.NewReader(`{"hook_event_name":"SubagentStart","session_id":"9cfd2ab1","agent_id":"sub42","cwd":"` + repoDir + `"}`),
 		Stdout:           &claudeSubOut,
+		Getenv:           emptyEnv,
 		DisableSpawnSync: true,
 	})
 	if err != nil {
@@ -110,13 +86,14 @@ func TestThreeHostEnvelopesAndStrictCodexSchema(t *testing.T) {
 		t.Fatalf("unexpected claude subagent outcome: %+v", resSub)
 	}
 
-	// 3. Codex strict additionalProperties: false schema + verbatim hookEventName echo
+	// 3. Codex strict additionalProperties: false schema + verbatim hookEventName echo.
 	for _, evName := range []string{"SessionStart", "SubagentStart"} {
 		var codexOut bytes.Buffer
-		_, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+		_, err := hook.Run(ctx, env.Paths, env.Config, reader, hook.Options{
 			Host:             hook.HostCodex,
 			Stdin:            strings.NewReader(`{"hook_event_name":"` + evName + `","session_id":"3503b3","cwd":"` + repoDir + `"}`),
 			Stdout:           &codexOut,
+			Getenv:           emptyEnv,
 			DisableSpawnSync: true,
 		})
 		if err != nil {
@@ -126,7 +103,7 @@ func TestThreeHostEnvelopesAndStrictCodexSchema(t *testing.T) {
 		if err := json.Unmarshal(codexOut.Bytes(), &top); err != nil {
 			t.Fatalf("parse codex stdout: %v", err)
 		}
-		// Exact top-level key set check: continue, suppressOutput, hookSpecificOutput ONLY
+		// Exact top-level key set check: continue, suppressOutput, hookSpecificOutput ONLY.
 		if len(top) != 3 || top["continue"] != true || top["suppressOutput"] != true {
 			t.Fatalf("codex top-level schema violation: %+v", top)
 		}
@@ -136,12 +113,13 @@ func TestThreeHostEnvelopesAndStrictCodexSchema(t *testing.T) {
 		}
 	}
 
-	// 4. Antigravity injectSteps + workspacePaths[0] CWD resolution
+	// 4. Antigravity injectSteps + workspacePaths[0] CWD resolution.
 	var agyOut bytes.Buffer
-	resAgy, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+	resAgy, err := hook.Run(ctx, env.Paths, env.Config, reader, hook.Options{
 		Host:             hook.HostAntigravity,
 		Stdin:            strings.NewReader(`{"conversationId":"551e70","workspacePaths":["` + repoDir + `"]}`),
 		Stdout:           &agyOut,
+		Getenv:           emptyEnv,
 		DisableSpawnSync: true,
 	})
 	if err != nil {
@@ -166,23 +144,18 @@ func TestThreeHostEnvelopesAndStrictCodexSchema(t *testing.T) {
 }
 
 func TestPersonaModeOffSilentAndLockFreeDedup(t *testing.T) {
-	ctx := context.Background()
-	paths, cfg, repoDir := setupHookEnv(t)
-	reader := spine.NewReader(paths, cfg)
-	defer reader.Close()
+	t.Parallel()
+	ctx := t.Context()
+	env, reader, repoDir := setupHookEnv(t)
+	offEnv := envWith("H8S_MODE", "off")
 
-	// 1. H8S_MODE=off writes session_bind(persona_mode='off') and emits 0 stdout bytes
+	// 1. H8S_MODE=off writes session_bind(persona_mode='off') and emits 0 stdout bytes.
 	var offOut bytes.Buffer
-	resOff, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
-		Host:   hook.HostClaude,
-		Stdin:  strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"priv01","cwd":"` + repoDir + `"}`),
-		Stdout: &offOut,
-		Getenv: func(k string) string {
-			if k == "H8S_MODE" {
-				return "off"
-			}
-			return ""
-		},
+	resOff, err := hook.Run(ctx, env.Paths, env.Config, reader, hook.Options{
+		Host:             hook.HostClaude,
+		Stdin:            strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"priv01","cwd":"` + repoDir + `"}`),
+		Stdout:           &offOut,
+		Getenv:           offEnv,
 		DisableSpawnSync: true,
 	})
 	if err != nil {
@@ -195,21 +168,16 @@ func TestPersonaModeOffSilentAndLockFreeDedup(t *testing.T) {
 		t.Fatalf("expected session_bind written in off mode: %+v", resOff)
 	}
 
-	// 2. Second invocation with same session -> 0 disk writes (deduped lock-free against outbox.jsonl)
-	info1, err := os.Stat(paths.OutboxFile())
+	// 2. Second invocation with same session -> 0 disk writes (deduped lock-free against outbox.jsonl).
+	info1, err := os.Stat(env.Paths.OutboxFile())
 	if err != nil {
 		t.Fatal(err)
 	}
-	resOff2, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
-		Host:   hook.HostClaude,
-		Stdin:  strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"priv01","cwd":"` + repoDir + `"}`),
-		Stdout: &offOut,
-		Getenv: func(k string) string {
-			if k == "H8S_MODE" {
-				return "off"
-			}
-			return ""
-		},
+	resOff2, err := hook.Run(ctx, env.Paths, env.Config, reader, hook.Options{
+		Host:             hook.HostClaude,
+		Stdin:            strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"priv01","cwd":"` + repoDir + `"}`),
+		Stdout:           &offOut,
+		Getenv:           offEnv,
 		DisableSpawnSync: true,
 	})
 	if err != nil {
@@ -218,7 +186,7 @@ func TestPersonaModeOffSilentAndLockFreeDedup(t *testing.T) {
 	if resOff2.BindWritten {
 		t.Fatalf("2nd hook call must NOT rewrite duplicate session_bind")
 	}
-	info2, err := os.Stat(paths.OutboxFile())
+	info2, err := os.Stat(env.Paths.OutboxFile())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,40 +194,33 @@ func TestPersonaModeOffSilentAndLockFreeDedup(t *testing.T) {
 		t.Fatalf("outbox.jsonl size changed on duplicate bind: %d -> %d", info1.Size(), info2.Size())
 	}
 
-	// 3. After applying to spine.db, exporting snapshot, and pruning outbox.jsonl -> 3rd call STILL 0 disk writes (deduped against processed_ops!)
-	ops, err := outbox.ReadAll(paths.OutboxFile())
+	// 3. After applying to spine.db, exporting snapshot, and pruning outbox.jsonl -> 3rd call still 0 disk writes.
+	ops, err := outbox.ReadAll(env.Paths.OutboxFile())
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.ApplyOutboxOps(ctx, cfg, ops, time.Now().UnixMilli()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.ExportSnapshot(ctx); err != nil {
-		t.Fatal(err)
-	}
-	processed, err := w.ReadProcessedOps(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = w.Close()
-	if _, _, err := outbox.Prune(paths.OutboxLock(), paths.OutboxFile(), processed, nil); err != nil {
+	var processed map[string]outbox.ProcessedEntry
+	env.WithWriter(func(w *store.Writer) {
+		if _, err := w.ApplyOutboxOps(ctx, env.Config, ops, time.Now().UnixMilli()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.ExportSnapshot(ctx); err != nil {
+			t.Fatal(err)
+		}
+		processed, err = w.ReadProcessedOps(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	if _, _, err := outbox.Prune(env.Paths.OutboxLock(), env.Paths.OutboxFile(), processed, nil); err != nil {
 		t.Fatal(err)
 	}
 
-	resOff3, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
-		Host:   hook.HostClaude,
-		Stdin:  strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"priv01","cwd":"` + repoDir + `"}`),
-		Stdout: &offOut,
-		Getenv: func(k string) string {
-			if k == "H8S_MODE" {
-				return "off"
-			}
-			return ""
-		},
+	resOff3, err := hook.Run(ctx, env.Paths, env.Config, reader, hook.Options{
+		Host:             hook.HostClaude,
+		Stdin:            strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"priv01","cwd":"` + repoDir + `"}`),
+		Stdout:           &offOut,
+		Getenv:           offEnv,
 		DisableSpawnSync: true,
 	})
 	if err != nil {
@@ -271,19 +232,18 @@ func TestPersonaModeOffSilentAndLockFreeDedup(t *testing.T) {
 }
 
 func TestConcurrent20HooksOpenAndPruneRace(t *testing.T) {
-	ctx := context.Background()
-	paths, cfg, repoDir := setupHookEnv(t)
-	reader := spine.NewReader(paths, cfg)
-	defer reader.Close()
+	t.Parallel()
+	ctx := t.Context()
+	env, reader, repoDir := setupHookEnv(t)
 
 	// Seed a dummy op that will be pruned concurrently while 20 subagent hooks fan out.
 	seedPayload, _ := outbox.MarshalPayload(outbox.HandoffPayload{
 		WorkKey: "wk:prune", Scope: "repo:acme/sync-bus", Domain: "work", NodeID: "laptop-pro",
 		Actor: "human", Summary: "seed", Anchor: "cli://laptop-pro@t1796382000001", UpdatedAt: 1796382000001, Status: "open",
 	})
-	if err := outbox.Append(paths.OutboxLock(), paths.OutboxFile(), outbox.Op{
+	if err := outbox.Append(env.Paths.OutboxLock(), env.Paths.OutboxFile(), outbox.Op{
 		V: 1, OpID: "op_to_prune", Kind: outbox.KindHandoff, Origin: outbox.OriginCLI,
-		NodeID: cfg.NodeID, CreatedAt: 1796382000001, Payload: seedPayload,
+		NodeID: env.Config.NodeID, CreatedAt: 1796382000001, Payload: seedPayload,
 	}, true); err != nil {
 		t.Fatal(err)
 	}
@@ -291,18 +251,19 @@ func TestConcurrent20HooksOpenAndPruneRace(t *testing.T) {
 	var wg sync.WaitGroup
 	errCh := make(chan error, 30)
 
-	// 20 concurrent hook invocations (simulating massive subagent fan-out)
+	// 20 concurrent hook invocations (simulating subagent fan-out).
 	for i := 0; i < 20; i++ {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
 			var buf bytes.Buffer
 			stdin := fmt.Sprintf(`{"hook_event_name":"SubagentStart","session_id":"main","agent_id":"sub%02d","cwd":%q}`, idx, repoDir)
-			_, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+			_, err := hook.Run(ctx, env.Paths, env.Config, reader, hook.Options{
 				Host:             hook.HostClaude,
 				Subagent:         true,
 				Stdin:            strings.NewReader(stdin),
 				Stdout:           &buf,
+				Getenv:           emptyEnv,
 				DisableSpawnSync: true,
 			})
 			if err != nil {
@@ -315,7 +276,7 @@ func TestConcurrent20HooksOpenAndPruneRace(t *testing.T) {
 		}(i)
 	}
 
-	// Concurrent readers (simulating h8s open)
+	// Concurrent readers (simulating h8s open).
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		go func(idx int) {
@@ -329,14 +290,14 @@ func TestConcurrent20HooksOpenAndPruneRace(t *testing.T) {
 		}(i)
 	}
 
-	// Concurrent Prune removing op_to_prune (tests outbox.lock protecting against orphaned inode loss!)
+	// Concurrent Prune removing op_to_prune (tests outbox.lock protecting against orphaned inode loss).
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		processed := map[string]outbox.ProcessedEntry{
 			"op_to_prune": {OpID: "op_to_prune", Kind: outbox.KindHandoff, Status: "applied", ProcessedAt: 1796382000002},
 		}
-		if _, _, err := outbox.Prune(paths.OutboxLock(), paths.OutboxFile(), processed, nil); err != nil {
+		if _, _, err := outbox.Prune(env.Paths.OutboxLock(), env.Paths.OutboxFile(), processed, nil); err != nil {
 			errCh <- fmt.Errorf("prune: %w", err)
 		}
 	}()
@@ -347,8 +308,8 @@ func TestConcurrent20HooksOpenAndPruneRace(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// ALL 20 unique subagent session_bind ops must be intact in outbox.jsonl (ZERO lost during concurrent Prune rename)!
-	ops, err := outbox.ReadAll(paths.OutboxFile())
+	// All 20 unique subagent session_bind ops must be intact in outbox.jsonl.
+	ops, err := outbox.ReadAll(env.Paths.OutboxFile())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -367,10 +328,9 @@ func TestConcurrent20HooksOpenAndPruneRace(t *testing.T) {
 }
 
 func TestSubagentStartNeverOverwritesParentSessionBinding(t *testing.T) {
-	ctx := context.Background()
-	paths, cfg, repoDir := setupHookEnv(t)
-	reader := spine.NewReader(paths, cfg)
-	defer reader.Close()
+	t.Parallel()
+	ctx := t.Context()
+	env, reader, repoDir := setupHookEnv(t)
 
 	for _, tc := range []struct {
 		host        string
@@ -380,12 +340,13 @@ func TestSubagentStartNeverOverwritesParentSessionBinding(t *testing.T) {
 		{hook.HostClaude, "claude-code:parent-1", "claude-code:agent-child-1"},
 		{hook.HostCodex, "codex:parent-1", "codex:agent-child-1"},
 	} {
-		// 1. Parent SessionStart writes interactive binding
+		// 1. Parent SessionStart writes interactive binding.
 		var parentOut bytes.Buffer
-		resParent, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+		resParent, err := hook.Run(ctx, env.Paths, env.Config, reader, hook.Options{
 			Host:             tc.host,
 			Stdin:            strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"parent-1","cwd":"` + repoDir + `"}`),
 			Stdout:           &parentOut,
+			Getenv:           emptyEnv,
 			DisableSpawnSync: true,
 		})
 		if err != nil {
@@ -395,12 +356,13 @@ func TestSubagentStartNeverOverwritesParentSessionBinding(t *testing.T) {
 			t.Fatalf("%s unexpected parent outcome: %+v", tc.host, resParent)
 		}
 
-		// 2. SubagentStart WITH agent_id -> independent agent-<id> key with worker mode
+		// 2. SubagentStart with agent_id -> independent agent-<id> key with worker mode.
 		var subWithIDOut bytes.Buffer
-		resSubID, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+		resSubID, err := hook.Run(ctx, env.Paths, env.Config, reader, hook.Options{
 			Host:             tc.host,
 			Stdin:            strings.NewReader(`{"hook_event_name":"SubagentStart","session_id":"parent-1","agent_id":"child-1","cwd":"` + repoDir + `"}`),
 			Stdout:           &subWithIDOut,
+			Getenv:           emptyEnv,
 			DisableSpawnSync: true,
 		})
 		if err != nil {
@@ -410,13 +372,14 @@ func TestSubagentStartNeverOverwritesParentSessionBinding(t *testing.T) {
 			t.Fatalf("%s unexpected subagent-with-id outcome: %+v", tc.host, resSubID)
 		}
 
-		// 3. SubagentStart WITHOUT agent_id (only parent session_id) -> outputs worker opening, SKIPS session_bind!
+		// 3. SubagentStart without agent_id (only parent session_id) -> outputs worker opening, skips session_bind.
 		var subNoIDOut bytes.Buffer
-		resSubNoID, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
+		resSubNoID, err := hook.Run(ctx, env.Paths, env.Config, reader, hook.Options{
 			Host:             tc.host,
 			Subagent:         true,
 			Stdin:            strings.NewReader(`{"hook_event_name":"SubagentStart","session_id":"parent-1","cwd":"` + repoDir + `"}`),
 			Stdout:           &subNoIDOut,
+			Getenv:           emptyEnv,
 			DisableSpawnSync: true,
 		})
 		if err != nil {
@@ -439,45 +402,40 @@ func TestSubagentStartNeverOverwritesParentSessionBinding(t *testing.T) {
 		}
 	}
 
-	// Apply all outbox ops to spine.db and assert parent session_bindings remain 'interactive' for both hosts!
-	ops, err := outbox.ReadAll(paths.OutboxFile())
+	// Apply all outbox ops to spine.db and assert parent session_bindings remain 'interactive' for both hosts.
+	ops, err := outbox.ReadAll(env.Paths.OutboxFile())
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	if _, err := w.ApplyOutboxOps(ctx, cfg, ops, time.Now().UnixMilli()); err != nil {
-		t.Fatal(err)
-	}
-
-	for _, want := range []struct {
-		key  string
-		mode string
-	}{
-		{"claude-code:parent-1", "interactive"},
-		{"claude-code:agent-child-1", "worker"},
-		{"codex:parent-1", "interactive"},
-		{"codex:agent-child-1", "worker"},
-	} {
-		var gotMode string
-		if err := w.DB().QueryRowContext(ctx, `SELECT persona_mode FROM session_bindings WHERE node_id = ? AND session_key = ?`, cfg.NodeID, want.key).Scan(&gotMode); err != nil {
-			t.Fatalf("query session_bindings for %s: %v", want.key, err)
+	env.WithWriter(func(w *store.Writer) {
+		if _, err := w.ApplyOutboxOps(ctx, env.Config, ops, time.Now().UnixMilli()); err != nil {
+			t.Fatal(err)
 		}
-		if gotMode != want.mode {
-			t.Fatalf("session_bindings[%s] persona_mode = %q, want %q", want.key, gotMode, want.mode)
+		for _, want := range []struct {
+			key  string
+			mode string
+		}{
+			{"claude-code:parent-1", "interactive"},
+			{"claude-code:agent-child-1", "worker"},
+			{"codex:parent-1", "interactive"},
+			{"codex:agent-child-1", "worker"},
+		} {
+			var gotMode string
+			if err := w.DB().QueryRowContext(ctx, `SELECT persona_mode FROM session_bindings WHERE node_id = ? AND session_key = ?`, env.Config.NodeID, want.key).Scan(&gotMode); err != nil {
+				t.Fatalf("query session_bindings for %s: %v", want.key, err)
+			}
+			if gotMode != want.mode {
+				t.Fatalf("session_bindings[%s] persona_mode = %q, want %q", want.key, gotMode, want.mode)
+			}
 		}
-	}
+	})
 }
 
 func TestHookRecentSessionsCacheRefreshOffOverwriteAndCap(t *testing.T) {
-	ctx := context.Background()
-	paths, cfg, repoDir := setupHookEnv(t)
-	cfg.HostSessionIDEnvs = []string{"TEST_HOST_SID"}
-	reader := spine.NewReader(paths, cfg)
-	defer reader.Close()
+	t.Parallel()
+	ctx := t.Context()
+	env, reader, repoDir := setupHookEnv(t)
+	env.Config.HostSessionIDEnvs = []string{"TEST_HOST_SID"}
 
 	t1 := time.UnixMilli(1796500001000)
 	t2 := time.UnixMilli(1796500005000)
@@ -485,16 +443,11 @@ func TestHookRecentSessionsCacheRefreshOffOverwriteAndCap(t *testing.T) {
 
 	// 1. First interactive hook writes outbox + recent_sessions.json.
 	var out1 bytes.Buffer
-	res1, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
-		Host:   hook.HostClaude,
-		Stdin:  strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"rec-01","cwd":"` + repoDir + `"}`),
-		Stdout: &out1,
-		Getenv: func(k string) string {
-			if k == "TEST_HOST_SID" {
-				return "host-conv-1"
-			}
-			return ""
-		},
+	res1, err := hook.Run(ctx, env.Paths, env.Config, reader, hook.Options{
+		Host:             hook.HostClaude,
+		Stdin:            strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"rec-01","cwd":"` + repoDir + `"}`),
+		Stdout:           &out1,
+		Getenv:           envWith("TEST_HOST_SID", "host-conv-1"),
 		Now:              t1,
 		DisableSpawnSync: true,
 	})
@@ -502,25 +455,20 @@ func TestHookRecentSessionsCacheRefreshOffOverwriteAndCap(t *testing.T) {
 		t.Fatalf("first hook failed: res=%+v err=%v", res1, err)
 	}
 
-	// 2. Second hook on same session: outbox deduped (BindWritten=false), yet recent_sessions.json updated_at refreshes!
+	// 2. Second hook on same session: outbox deduped (BindWritten=false), yet recent_sessions.json updated_at refreshes.
 	var out2 bytes.Buffer
-	res2, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
-		Host:   hook.HostClaude,
-		Stdin:  strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"rec-01","cwd":"` + repoDir + `"}`),
-		Stdout: &out2,
-		Getenv: func(k string) string {
-			if k == "TEST_HOST_SID" {
-				return "host-conv-1"
-			}
-			return ""
-		},
+	res2, err := hook.Run(ctx, env.Paths, env.Config, reader, hook.Options{
+		Host:             hook.HostClaude,
+		Stdin:            strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"rec-01","cwd":"` + repoDir + `"}`),
+		Stdout:           &out2,
+		Getenv:           envWith("TEST_HOST_SID", "host-conv-1"),
 		Now:              t2,
 		DisableSpawnSync: true,
 	})
 	if err != nil || res2.BindWritten {
 		t.Fatalf("second hook expected BindWritten=false: res=%+v err=%v", res2, err)
 	}
-	entries, err := outbox.ReadRecentSessions(paths.RecentSessionsFile())
+	entries, err := outbox.ReadRecentSessions(env.Paths.RecentSessionsFile())
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("expected 1 recent session, got %+v (err=%v)", entries, err)
 	}
@@ -534,25 +482,20 @@ func TestHookRecentSessionsCacheRefreshOffOverwriteAndCap(t *testing.T) {
 		t.Fatalf("unexpected refreshed recent session entry: %+v", entries[0])
 	}
 
-	// 3. Late persona_mode="off" on same session MUST overwrite cached entry to "off" before early return.
+	// 3. Late persona_mode="off" on same session must overwrite cached entry to "off" before early return.
 	var out3 bytes.Buffer
-	res3, err := hook.Run(ctx, paths, cfg, reader, hook.Options{
-		Host:   hook.HostClaude,
-		Stdin:  strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"rec-01","cwd":"` + repoDir + `"}`),
-		Stdout: &out3,
-		Getenv: func(k string) string {
-			if k == "H8S_MODE" {
-				return "off"
-			}
-			return ""
-		},
+	res3, err := hook.Run(ctx, env.Paths, env.Config, reader, hook.Options{
+		Host:             hook.HostClaude,
+		Stdin:            strings.NewReader(`{"hook_event_name":"SessionStart","session_id":"rec-01","cwd":"` + repoDir + `"}`),
+		Stdout:           &out3,
+		Getenv:           envWith("H8S_MODE", "off"),
 		Now:              t3,
 		DisableSpawnSync: true,
 	})
 	if err != nil || out3.Len() != 0 || res3.PersonaMode != "off" {
 		t.Fatalf("off hook failed: res=%+v out=%q err=%v", res3, out3.String(), err)
 	}
-	entries, err = outbox.ReadRecentSessions(paths.RecentSessionsFile())
+	entries, err = outbox.ReadRecentSessions(env.Paths.RecentSessionsFile())
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("expected 1 entry after off overwrite, got %+v (err=%v)", entries, err)
 	}
@@ -562,8 +505,8 @@ func TestHookRecentSessionsCacheRefreshOffOverwriteAndCap(t *testing.T) {
 
 	// 4. Verify 64-entry retention cap ordered by updated_at DESC.
 	for i := 0; i < 70; i++ {
-		if err := outbox.UpsertRecentSession(paths.RecentSessionsLock(), paths.RecentSessionsFile(), outbox.RecentSession{
-			NodeID:      cfg.NodeID,
+		if err := outbox.UpsertRecentSession(env.Paths.RecentSessionsLock(), env.Paths.RecentSessionsFile(), outbox.RecentSession{
+			NodeID:      env.Config.NodeID,
 			SessionKey:  fmt.Sprintf("codex:cap-%02d", i),
 			PersonaMode: "interactive",
 			BoundAt:     t3.UnixMilli() + int64(i+1)*1000,
@@ -572,7 +515,7 @@ func TestHookRecentSessionsCacheRefreshOffOverwriteAndCap(t *testing.T) {
 			t.Fatalf("upsert cap %d: %v", i, err)
 		}
 	}
-	entries, err = outbox.ReadRecentSessions(paths.RecentSessionsFile())
+	entries, err = outbox.ReadRecentSessions(env.Paths.RecentSessionsFile())
 	if err != nil {
 		t.Fatal(err)
 	}

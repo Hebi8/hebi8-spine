@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"net"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -18,43 +17,8 @@ import (
 	"time"
 )
 
-func mockH8C(t *testing.T, handle http.HandlerFunc) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "control.sock")
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "" {
-			t.Error("expected a read-only GET without OAuth credentials")
-		}
-		handle.ServeHTTP(w, r)
-	})}
-	go srv.Serve(ln)
-	t.Cleanup(func() { srv.Close() })
-	return path
-}
-
-func (f *fixture) h8cCall(t *testing.T, token, name, args string) json.RawMessage {
-	t.Helper()
-	type response struct {
-		Result struct {
-			IsError           bool
-			Content           []struct{ Type, Text string }
-			StructuredContent json.RawMessage
-		}
-	}
-	w := f.request(t, "POST", "/mcp", toolBody(name, args), bearer(token), 200)
-	res := decode[response](t, w).Result
-	if res.IsError || len(res.Content) != 1 || res.Content[0].Type != "text" ||
-		res.Content[0].Text != string(res.StructuredContent) || len(res.StructuredContent) > h8cMaxResultBytes {
-		t.Fatalf("%s: unexpected result %.300s", name, w.Body.String())
-	}
-	return res.StructuredContent
-}
-
 func TestH8CGrantIsolation(t *testing.T) {
+	t.Parallel()
 	fields := map[string]string{
 		"h8c_sessions": "after agent limit node project query since text",
 		"h8c_search":   "agent by_session errors failed file kind limit node op project query since terms tool until",
@@ -144,6 +108,7 @@ func TestH8CGrantIsolation(t *testing.T) {
 }
 
 func TestH8CControlRoutes(t *testing.T) {
+	t.Parallel()
 	requests := make(chan *url.URL, 1)
 	f := setupWithH8C(t, mockH8C(t, func(w http.ResponseWriter, r *http.Request) {
 		requests <- r.URL
@@ -217,6 +182,7 @@ func TestH8CControlRoutes(t *testing.T) {
 }
 
 func TestH8CWhen(t *testing.T) {
+	t.Parallel()
 	loc := time.FixedZone("test", -5*3600)
 	now := time.Date(2026, 10, 2, 1, 0, 0, 0, loc)
 	for value, want := range map[string]int64{
@@ -232,6 +198,7 @@ func TestH8CWhen(t *testing.T) {
 }
 
 func TestH8CInvalidArguments(t *testing.T) {
+	t.Parallel()
 	f := setupWithH8C(t, mockH8C(t, func(w http.ResponseWriter, r *http.Request) {
 		t.Error("invalid arguments reached the socket", r.URL)
 	}))
@@ -260,6 +227,7 @@ func TestH8CInvalidArguments(t *testing.T) {
 }
 
 func TestH8CShowBudgets(t *testing.T) {
+	t.Parallel()
 	long := strings.Repeat("\u20ac", 3000)
 	call := map[string]any{"tool": "read", "input": long, "output": long}
 	f := setupWithH8C(t, mockH8C(t, func(w http.ResponseWriter, r *http.Request) {
@@ -314,6 +282,7 @@ func TestH8CShowBudgets(t *testing.T) {
 }
 
 func TestH8CFileLists(t *testing.T) {
+	t.Parallel()
 	files := make([]string, 500)
 	for i := range files {
 		files[i] = fmt.Sprintf("src/%s/%d.go", strings.Repeat("deep/", 24), i)
@@ -345,6 +314,7 @@ func TestH8CFileLists(t *testing.T) {
 }
 
 func TestH8CErrors(t *testing.T) {
+	t.Parallel()
 	f := setupWithH8C(t, mockH8C(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Query().Get("project") {
 		case "redirect":
@@ -389,6 +359,7 @@ func TestH8CErrors(t *testing.T) {
 }
 
 func TestH8CUnavailable(t *testing.T) {
+	t.Parallel()
 	f := setupWithH8C(t, filepath.Join(t.TempDir(), "missing.sock"))
 	f.publish(t, snapshot(t, 71))
 	h := bearer(f.authorize(t, f.registerClient(t, "none"), "all").Access)

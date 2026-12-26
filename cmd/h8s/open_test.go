@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -13,36 +12,20 @@ import (
 	"github.com/Hebi8/hebi8-spine/pkg/opening"
 )
 
-func openingCLI(t *testing.T) (config.Paths, func(...string) string) {
+func initOpeningCLI(t *testing.T) (*cliHarness, func(...string) string) {
 	t.Helper()
-	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	t.Setenv("HEBI8XC_DIR", filepath.Join(dir, "external"))
-	for _, d := range []string{"CONFIG", "DATA", "CACHE"} {
-		t.Setenv("H8S_"+d+"_DIR", filepath.Join(dir, d))
-	}
-	for _, k := range []string{"H8S_SCOPE", "H8S_DOMAIN", "H8S_MODE", "H8S_SYNC_URL"} {
-		t.Setenv(k, "")
-	}
-	ctx := t.Context()
-	paths, err := config.ResolvePaths()
-	if err != nil {
-		t.Fatal(err)
-	}
+	h := newCLIHarness(t)
 	exec := func(args ...string) string {
 		t.Helper()
-		var out strings.Builder
-		if err := run(ctx, args, strings.NewReader("{}"), &out, io.Discard); err != nil {
-			t.Fatal(args, err)
-		}
-		return out.String()
+		return h.MustRunWithStdin("{}", args...)
 	}
 	exec("init", "--root", "Example root", "--node-id", "test", "--sync-transport", "none")
-	return paths, exec
+	return h, exec
 }
 
 func TestStaticExportAndLocalDefaults(t *testing.T) {
-	paths, exec := openingCLI(t)
+	h, exec := initOpeningCLI(t)
+	paths := h.Paths
 	ctx := t.Context()
 	exec("record", "rule", "--slot-key", "rl:check", "--category", "redline", "--domain", "work", "--statement", "Review first", "--apply")
 	file := paths.SnapshotDB() + ".static.json"
@@ -105,7 +88,8 @@ func TestStaticExportAndLocalDefaults(t *testing.T) {
 }
 
 func TestOpenRestrictsExplicitDomainAndBindsMarker(t *testing.T) {
-	paths, exec := openingCLI(t)
+	h, exec := initOpeningCLI(t)
+	paths := h.Paths
 	for _, domain := range []string{"work", "life"} {
 		exec("record", "rule", "--slot-key", "rl:"+domain, "--category", "redline", "--domain", domain, "--statement", "Guard "+domain, "--apply")
 	}

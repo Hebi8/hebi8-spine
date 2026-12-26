@@ -2,6 +2,7 @@ package syncer
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/lock"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
+	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 	"github.com/Hebi8/hebi8-spine/internal/store"
 )
 
@@ -25,13 +27,14 @@ func queueSample(t *testing.T, p config.Paths, id string) {
 }
 
 func TestUnlockBoundaryIncludesNewIDsOnce(t *testing.T) {
-	p := config.Paths{DataDir: t.TempDir(), CacheDir: t.TempDir()}
+	t.Parallel()
+	p := spinetest.NewEnv(t).Paths
 	queueSample(t, p, "awaiting-receipt")
 	reads := 0
 	read := func(path string) ([]outbox.Op, error) {
 		reads++
 		if reads == 2 {
-			// This is the first post-send read. Prove the lock was actually released,
+			// First post-send read: prove the lock was actually released,
 			// then append in the gap before the owner observes the outbox again.
 			fl, ok, err := lock.TryAcquireExclusive(p.SyncLock())
 			if err != nil || !ok {
@@ -61,12 +64,11 @@ func TestRemoteSyncCoalescesWritesDuringEachBatch(t *testing.T) {
 	t.Setenv("H8S_SYNC_TOKEN", "")
 	for _, transport := range []string{"http", "ssh"} {
 		t.Run(transport, func(t *testing.T) {
-			p := config.Paths{DataDir: t.TempDir(), CacheDir: t.TempDir()}
-			cfg := config.DefaultConfig(config.ProfileCraft)
-			cfg.Sync.Transport = transport
-			cfg.Sync.SSHTarget = "fake"
+			env := spinetest.NewEnv(t, spinetest.WithProfile(config.ProfileCraft))
+			env.Config.Sync.Transport = transport
+			env.Config.Sync.SSHTarget = "fake"
 			opts := RunOptions{RemoteOnly: true, Quiet: true}
-			queueSample(t, p, "first")
+			queueSample(t, env.Paths, "first")
 			var received [][]string
 			handle := func(req SyncRequest) []byte {
 				var ids []string
@@ -76,10 +78,10 @@ func TestRemoteSyncCoalescesWritesDuringEachBatch(t *testing.T) {
 				received = append(received, ids)
 				switch len(received) {
 				case 1:
-					queueSample(t, p, "second")
-					queueSample(t, p, "third")
+					queueSample(t, env.Paths, "second")
+					queueSample(t, env.Paths, "third")
 				case 2:
-					queueSample(t, p, "fourth")
+					queueSample(t, env.Paths, "fourth")
 				case 3:
 					return []byte(`{"accepted_ops":1}`)
 				default:
@@ -87,7 +89,7 @@ func TestRemoteSyncCoalescesWritesDuringEachBatch(t *testing.T) {
 					return []byte("{}")
 				}
 				// The write-side kick must return without waiting on the active send.
-				r, err := RunWithOptions(t.Context(), p, cfg, opts)
+				r, err := RunWithOptions(t.Context(), env.Paths, env.Config, opts)
 				if err != nil || !r.Locked {
 					t.Errorf("contending kick: %+v %v", r, err)
 				}
@@ -102,7 +104,7 @@ func TestRemoteSyncCoalescesWritesDuringEachBatch(t *testing.T) {
 					_, _ = w.Write(handle(req))
 				}))
 				defer srv.Close()
-				cfg.Sync.URL = srv.URL
+				env.Config.Sync.URL = srv.URL
 				opts.HTTPClient = srv.Client()
 			} else {
 				opts.SSHRunner = func(_ context.Context, _, _ string, b []byte) ([]byte, error) {
@@ -113,7 +115,7 @@ func TestRemoteSyncCoalescesWritesDuringEachBatch(t *testing.T) {
 					return handle(req), nil
 				}
 			}
-			res, err := RunWithOptions(t.Context(), p, cfg, opts)
+			res, err := RunWithOptions(t.Context(), env.Paths, env.Config, opts)
 			if err != nil || res.AcceptedOps != 4 || res.Remaining != 4 || fmt.Sprint(received) != "[[first] [second third] [fourth]]" {
 				t.Fatalf("batches=%v result=%+v err=%v", received, res, err)
 			}
@@ -122,92 +124,78 @@ func TestRemoteSyncCoalescesWritesDuringEachBatch(t *testing.T) {
 }
 
 func TestFollowUpFailureBacksOffWithoutLosingPendingOps(t *testing.T) {
-	p := config.Paths{DataDir: t.TempDir(), CacheDir: t.TempDir()}
-	cfg := config.DefaultConfig(config.ProfileCraft)
-	cfg.Sync.Transport = "ssh"
-	cfg.Sync.SSHTarget = "fake"
+	t.Parallel()
+	env := spinetest.NewEnv(t, spinetest.WithProfile(config.ProfileCraft))
+	env.Config.Sync.Transport = "ssh"
+	env.Config.Sync.SSHTarget = "fake"
 	calls := 0
 	opts := RunOptions{RemoteOnly: true, Quiet: true, NowMs: 1800000000000, SSHRunner: func(ctx context.Context, _, _ string, b []byte) ([]byte, error) {
 		calls++
 		if calls == 1 {
-			queueSample(t, p, "late")
+			queueSample(t, env.Paths, "late")
 			return []byte("{}"), nil
 		}
 		return nil, errors.New("offline")
 	}}
-	res, err := RunWithOptions(t.Context(), p, cfg, opts)
+	res, err := RunWithOptions(t.Context(), env.Paths, env.Config, opts)
 	if err == nil || calls != 2 {
 		t.Fatalf("missing error or extra retry: %+v %v", res, err)
 	}
 	opts.NowMs += 500
-	res, err = RunWithOptions(t.Context(), p, cfg, opts)
+	res, err = RunWithOptions(t.Context(), env.Paths, env.Config, opts)
 	if err != nil || !res.BackedOff || calls != 2 {
 		t.Fatalf("no backoff: %+v %v", res, err)
 	}
-	got, err := outbox.ReadAll(p.OutboxFile())
+	got, err := outbox.ReadAll(env.Paths.OutboxFile())
 	if err != nil || len(got) != 1 || got[0].OpID != "late" {
 		t.Fatal(got, err)
 	}
 }
+
 func TestLocalInboxCountsNewOpsAndSkipsTerminalReplay(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	p := config.Paths{ConfigDir: t.TempDir(), DataDir: t.TempDir(), CacheDir: t.TempDir()}
-	cfg := config.DefaultConfig(config.ProfileCraft)
+	env := spinetest.NewEnv(t, spinetest.WithProfile(config.ProfileCraft))
+	env.Config.Sync.Transport = config.SyncTransportLocal
+
 	for _, id := range []string{"applied", "rejected"} {
-		queueSample(t, p, id)
+		queueSample(t, env.Paths, id)
 	}
 	for i, want := range []int{2, 0} {
-		got, err := RunWithOptions(ctx, p, cfg, RunOptions{NowMs: int64(100 + i)})
+		got, err := RunWithOptions(ctx, env.Paths, env.Config, RunOptions{NowMs: int64(100 + i)})
 		if err != nil || got.AcceptedOps != want || got.Deferred != 2 {
 			t.Errorf("sync %d: %+v %v", i, got, err)
 		}
 	}
-	items, err := outbox.ReadInbox(p.InboxDir())
+	items, err := outbox.ReadInbox(env.Paths.InboxDir())
 	if err != nil || len(items) != 2 || items[0].ReceivedAt != 100 || items[1].ReceivedAt != 100 {
 		t.Fatal(items, err)
 	}
 	// Snapshot the pending batch as sync does before acquiring compile.lock.
-	stale, err := outbox.ReadAll(p.OutboxFile())
+	stale, err := outbox.ReadAll(env.Paths.OutboxFile())
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err := store.OpenWriter(ctx, p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	tx, err := w.DB().BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
+	env.SeedAndExport(func(tx *sql.Tx) {
+		for _, op := range stale {
+			if err := store.RecordProcessedOp(ctx, tx, op.OpID, op.Kind, op.OpID, "", 200); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := store.BumpRev(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+	})
 	for _, op := range stale {
-		if err = store.RecordProcessedOp(ctx, tx, op.OpID, op.Kind, op.OpID, "", 200); err != nil {
+		if err := outbox.RemoveInboxOp(env.Paths.InboxDir(), op.OpID); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err = store.BumpRev(ctx, tx); err != nil {
-		t.Fatal(err)
-	}
-	if err = tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = w.ExportSnapshot(ctx); err != nil {
-		t.Fatal(err)
-	}
-	for _, op := range stale {
-		if err = outbox.RemoveInboxOp(p.InboxDir(), op.OpID); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err = w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	got, err := runLocalSync(ctx, p, cfg, 300, stale)
+	got, err := runLocalSync(ctx, env.Paths, env.Config, 300, stale)
 	if err != nil || got.AcceptedOps != 0 || got.Deferred != 0 || got.Pruned != 2 || got.Remaining != 0 {
 		t.Fatal(got, err)
 	}
-	items, err = outbox.ReadInbox(p.InboxDir())
+	items, err = outbox.ReadInbox(env.Paths.InboxDir())
 	if err != nil || len(items) != 0 {
 		t.Fatalf("terminal operation re-enqueued: %+v %v", items, err)
 	}

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,43 +8,39 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 )
 
 func TestServeMCPSnapshotOnlyCLI(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	t.Setenv("HEBI8XC_DIR", filepath.Join(dir, "external"))
-	for _, d := range []string{"CONFIG", "DATA", "CACHE"} {
-		t.Setenv("H8S_"+d+"_DIR", filepath.Join(dir, d))
-	}
+	h := newCLIHarness(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 	for _, args := range [][]string{{"--help"}, {"serve-mcp", "--help"}} {
-		var out strings.Builder
-		if err := run(ctx, args, nil, &out, io.Discard); err != nil || !strings.Contains(out.String(), "serve-mcp") || !strings.Contains(out.String(), "state-dir") || !strings.Contains(out.String(), "h8c-sock") {
-			t.Fatal(err, out.String())
+		out, err := h.RunWithContext(ctx, "", args...)
+		if err != nil || !strings.Contains(out, "serve-mcp") || !strings.Contains(out, "state-dir") || !strings.Contains(out, "h8c-sock") {
+			t.Fatal(err, out)
 		}
 	}
-	if err := run(ctx, []string{"init", "--root", "Test", "--node-id", "test", "--sync-transport", "none"}, nil, io.Discard, io.Discard); err != nil {
+	if _, err := h.RunWithContext(ctx, "", "init", "--root", "Test", "--node-id", "test", "--sync-transport", "none"); err != nil {
 		t.Fatal(err)
 	}
-	db := filepath.Join(dir, "published.db")
-	if err := os.Rename(filepath.Join(dir, "CACHE", "snapshot.db"), db); err != nil {
+	db := filepath.Join(h.Root, "published.db")
+	if err := os.Rename(h.Paths.SnapshotDB(), db); err != nil {
 		t.Fatal(err)
 	}
 	// Starting the reader must not require local configuration, even a HOME.
 	t.Setenv("HOME", "")
-	if err := os.WriteFile(filepath.Join(dir, "CONFIG", "config.json"), []byte("unreadable"), 0600); err != nil {
+	if err := os.WriteFile(h.Paths.ConfigFile(), []byte("unreadable"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	base := startServeMCP(t, dir, db)
+	base := startServeMCP(t, h.Root, db)
 	req, err := http.NewRequestWithContext(ctx, "GET", base+"/healthz", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -61,51 +56,23 @@ func TestServeMCPSnapshotOnlyCLI(t *testing.T) {
 	}
 }
 
-func startServeMCP(t *testing.T, dir, db string, extra ...string) string {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	args := append([]string{"serve-mcp", "--listen", "127.0.0.1:0", "--db", db, "--state-dir", filepath.Join(dir, "oauth"), "--public-url", "https://spine.example"}, extra...)
-	pr, pw := io.Pipe()
-	defer pr.Close()
-	done := make(chan error, 1)
-	go func() {
-		err := run(ctx, args, nil, pw, io.Discard)
-		pw.CloseWithError(err)
-		done <- err
-	}()
-	t.Cleanup(func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Error(err)
-		}
-	})
-	line, err := bufio.NewReader(pr).ReadString('\n')
-	if err != nil {
-		t.Fatal(err)
-	}
-	base := strings.TrimSpace(strings.TrimPrefix(line, "h8s serve-mcp listening on "))
-	if !strings.HasPrefix(base, "http://127.0.0.1:") || strings.Contains(line, dir) {
-		t.Fatal("unexpected startup output")
-	}
-	return base
-}
-
 func TestServeMCPH8CFlag(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("HEBI8XC_DIR", root)
-	sock := filepath.Join(root, "control.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	upstream := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := newCLIHarness(t)
+	sock := spinetest.ListenUnixHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.URL.Path != "/v1/sessions" || r.URL.Query().Get("limit") != "20" {
 			t.Error("unexpected control request", r.URL)
 		}
 		io.WriteString(w, `{"nodes":[],"sessions":[{"ref":"desk/cli:sample"}]}`)
-	})}
-	go upstream.Serve(ln)
-	defer upstream.Close()
+	}))
+	// Expose a live control.sock inside HEBI8XC_DIR to verify serve-mcp never auto-discovers it.
+	hebi8xcDir := filepath.Join(h.Root, "hebi8xc")
+	if err := os.MkdirAll(hebi8xcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sock, filepath.Join(hebi8xcDir, "control.sock")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HEBI8XC_DIR", hebi8xcDir)
 
 	for _, tc := range []struct {
 		name string

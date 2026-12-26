@@ -14,6 +14,7 @@ import (
 )
 
 func TestParseStringArrayJSON(t *testing.T) {
+	t.Parallel()
 	for _, raw := range []string{
 		`[]`, `[""]`, `["h8c://desk/codex:sample#id1"]`,
 		`["h8c://desk/codex:sample#id1","git://example/demo@abc1234"]`,
@@ -40,6 +41,7 @@ func BenchmarkParseStringArrayJSON(b *testing.B) {
 }
 
 func TestReaderRejectsInvalidSnapshot(t *testing.T) {
+	t.Parallel()
 	paths := config.Paths{CacheDir: t.TempDir(), DataDir: t.TempDir()}
 	if err := os.WriteFile(paths.SnapshotDB(), []byte("invalid snapshot"), 0o600); err != nil {
 		t.Fatal(err)
@@ -58,6 +60,7 @@ func TestReaderRejectsInvalidSnapshot(t *testing.T) {
 }
 
 func TestSnapshotReaderFileIdentity(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "standalone.db")
 	if err := os.WriteFile(path, nil, 0600); err != nil {
 		t.Fatal(err)

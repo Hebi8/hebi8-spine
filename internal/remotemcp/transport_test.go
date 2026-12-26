@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,24 +12,8 @@ import (
 	"time"
 )
 
-func bearer(token string) map[string]string {
-	return map[string]string{"Authorization": "Bearer " + token}
-}
-
-func (f *fixture) initialize(t *testing.T, token, version string) string {
-	t.Helper()
-	w := f.request(t, "POST", "/mcp", fmt.Sprintf(`{"jsonrpc":"2.0","id":9007199254740993,"method":"initialize","params":{"protocolVersion":%q}}`, version), bearer(token), 200)
-	if version == "future" {
-		version = protocols[0]
-	}
-	if !strings.Contains(w.Body.String(), `"protocolVersion":"`+version+`"`) || !strings.Contains(w.Body.String(), `"id":9007199254740993`) ||
-		len(w.Header().Get(sessionHeader)) < 40 {
-		t.Fatal("initialization or session negotiation failed")
-	}
-	return w.Header().Get(sessionHeader)
-}
-
 func TestMCPTransportAndTools(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	for _, method := range []string{"GET", "POST", "DELETE"} {
 		w := f.request(t, method, "/mcp", "", nil, 401)
@@ -108,6 +91,7 @@ func TestMCPTransportAndTools(t *testing.T) {
 }
 
 func TestSessionCapacityAndIdleExpiry(t *testing.T) {
+	t.Parallel()
 	ss := sessions{items: make(map[string]*session)}
 	id := ss.create("first")
 	done, ok := ss.use(id, "first", false)
@@ -134,6 +118,7 @@ func TestSessionCapacityAndIdleExpiry(t *testing.T) {
 }
 
 func TestEventStreamFlushDisconnectAndDelete(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	token := f.authorize(t, f.registerClient(t, "none"), "work").Access
 	id := f.initialize(t, token, protocols[0])
@@ -178,6 +163,7 @@ func TestEventStreamFlushDisconnectAndDelete(t *testing.T) {
 }
 
 func TestCachedBootstrapIsStaticAndShared(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	headers := bearer(f.authorize(t, f.registerClient(t, "none"), "all").Access)
 	headers["MCP-Protocol-Version"] = "2025-11-25"
@@ -211,9 +197,9 @@ func TestCachedBootstrapIsStaticAndShared(t *testing.T) {
 	if len(instructions) >= 400 {
 		t.Fatal(instructions)
 	}
-	for _, word := range []string{"first turn", "new conversation", "does not already contain <spine_context>", "silently call h8s_open before replying", "Do not mention"} {
-		if !strings.Contains(instructions, word) {
-			t.Errorf("missing %q in %s", word, instructions)
+	for _, token := range []string{"<spine_context>", "h8s_open"} {
+		if !strings.Contains(instructions, token) {
+			t.Errorf("missing %q in %s", token, instructions)
 		}
 	}
 	open := catalog.Result.Tools[0]

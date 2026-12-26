@@ -7,9 +7,11 @@ import (
 	"testing"
 
 	"github.com/Hebi8/hebi8-spine/internal/source"
+	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 )
 
 func TestRecordSearchRequiresCoverageOnTheRequestedNode(t *testing.T) {
+	t.Parallel()
 	const id = "0000000000000001"
 	cases := map[string]struct {
 		nodes string
@@ -26,7 +28,7 @@ func TestRecordSearchRequiresCoverageOnTheRequestedNode(t *testing.T) {
 		"no-id":    {`[{"name":"desk","searched":"live"}]`, false, 0},
 		"absent":   {`[]`, false, 0},
 	}
-	sock := startUnixTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	sock := spinetest.ListenUnixHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		if r.URL.Path != "/v1/sessions/search" || q.Get("node") != id {
 			t.Errorf("unexpected route %s", r.URL)

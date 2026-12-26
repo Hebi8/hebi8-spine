@@ -1,8 +1,8 @@
 package opening_test
 
 import (
+	"database/sql"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -10,6 +10,7 @@ import (
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/guard"
+	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 	"github.com/Hebi8/hebi8-spine/internal/store"
 	"github.com/Hebi8/hebi8-spine/pkg/opening"
 	"github.com/Hebi8/hebi8-spine/pkg/spine"
@@ -18,61 +19,42 @@ import (
 func largeScope(tb testing.TB) (*config.Config, *spine.State, opening.Options, *spine.Reader) {
 	tb.Helper()
 	ctx := tb.Context()
-	base := tb.TempDir()
-	paths := config.Paths{ConfigDir: filepath.Join(base, "config"), DataDir: filepath.Join(base, "data"), CacheDir: filepath.Join(base, "cache")}
-	cfg := config.DefaultConfig(config.ProfileCompanion)
 	opts := opening.Options{Scope: "repo:example/demo", Domain: "work", StackTokens: []string{"go"}, Now: time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)}
 	now := opts.Now.UnixMilli()
-	w, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	defer w.Close()
-	if err := w.Init(ctx, cfg, "起点 α😀", now); err != nil {
-		tb.Fatal(err)
-	}
-	tx, err := w.DB().BeginTx(ctx, nil)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	defer tx.Rollback()
-	for i := range 80 {
-		anchors := make([]string, 20)
-		for j := range anchors {
-			anchors[j] = fmt.Sprintf("h8c://desk/codex:session-%d#id%d", i, j+1)
-		}
-		anchors[19] = fmt.Sprintf("git://example/demo@%07x", i+1)
-		at := now - int64(i)*3600000
-		nid, err := store.InsertEventNote(ctx, tx, cfg, store.EventNoteInput{
-			OccurredAt: at, SealedAt: now, Domain: "work", Scope: opts.Scope, ActorKind: "human", StatusTag: "decided", Kind: "decision",
-			Title: fmt.Sprintf("决策 %02d", i), Decision: "确定读写分离，保留完整的回溯记录。", Premise: "离线模式",
-			AuthorityAnchor: anchors[17], Anchors: anchors,
-		})
-		if err != nil {
-			tb.Fatal(err)
-		}
-		if _, err := store.InsertTrunkNode(ctx, tx, cfg, store.TrunkNodeInput{
-			ID: fmt.Sprintf("t_%02d", i), OccurredAt: at, Domain: "work", SummaryText: "按域完整导出快照，并校验版本与校验和。", Anchors: anchors, CoveredIDs: []string{nid},
-		}); err != nil {
-			tb.Fatal(err)
-		}
-		if i < 40 {
-			_, err = store.UpsertMark(ctx, tx, cfg, store.MarkInput{
-				TriggerKey: fmt.Sprintf("mech:probe-%d", i), MatchTokens: fmt.Sprintf("go,topic%d", i), Valence: -0.8, HitCount: 3, LastHitAt: now, Lesson: "检查连接是否释放", Anchors: anchors,
+	env := spinetest.NewEnv(tb, spinetest.WithRoot("起点 α😀"), spinetest.WithNowMs(now))
+	cfg := env.Config
+
+	env.SeedAndExport(func(tx *sql.Tx) {
+		for i := range 80 {
+			anchors := make([]string, 20)
+			for j := range anchors {
+				anchors[j] = fmt.Sprintf("h8c://desk/codex:session-%d#id%d", i, j+1)
+			}
+			anchors[19] = fmt.Sprintf("git://example/demo@%07x", i+1)
+			at := now - int64(i)*3600000
+			nid, err := store.InsertEventNote(ctx, tx, cfg, store.EventNoteInput{
+				OccurredAt: at, SealedAt: now, Domain: "work", Scope: opts.Scope, ActorKind: "human", StatusTag: "decided", Kind: "decision",
+				Title: fmt.Sprintf("决策 %02d", i), Decision: "确定读写分离，保留完整的回溯记录。", Premise: "离线模式",
+				AuthorityAnchor: anchors[17], Anchors: anchors,
 			})
 			if err != nil {
 				tb.Fatal(err)
 			}
+			if _, err := store.InsertTrunkNode(ctx, tx, cfg, store.TrunkNodeInput{
+				ID: fmt.Sprintf("t_%02d", i), OccurredAt: at, Domain: "work", SummaryText: "按域完整导出快照，并校验版本与校验和。", Anchors: anchors, CoveredIDs: []string{nid},
+			}); err != nil {
+				tb.Fatal(err)
+			}
+			if i < 40 {
+				if _, err = store.UpsertMark(ctx, tx, cfg, store.MarkInput{
+					TriggerKey: fmt.Sprintf("mech:probe-%d", i), MatchTokens: fmt.Sprintf("go,topic%d", i), Valence: -0.8, HitCount: 3, LastHitAt: now, Lesson: "检查连接是否释放", Anchors: anchors,
+				}); err != nil {
+					tb.Fatal(err)
+				}
+			}
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		tb.Fatal(err)
-	}
-	if _, err := w.ExportSnapshot(ctx); err != nil {
-		tb.Fatal(err)
-	}
-	reader := spine.NewReader(paths, cfg)
-	tb.Cleanup(func() { reader.Close() })
+	})
+	reader := env.Reader()
 	st, err := reader.LoadState(ctx, now)
 	if err != nil {
 		tb.Fatal(err)
@@ -141,6 +123,7 @@ func BenchmarkLoadAndRenderLargeScope(b *testing.B) {
 }
 
 func TestNewestScopeNotesOutrankGlobalPreferences(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	cfg.Budgets.Section2Max = 850
 	opts := opening.Options{Scope: "repo:example/demo", Domain: "work", Now: time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)}
@@ -210,6 +193,7 @@ func TestNewestScopeNotesOutrankGlobalPreferences(t *testing.T) {
 }
 
 func TestInlineAnchorsAndExactBudgetBoundaries(t *testing.T) {
+	t.Parallel()
 	const source = "h8c://desk/codex:sample#id1"
 	const other = "legacy://archive#L3"
 	const commit = "git://example/demo@abc1234"

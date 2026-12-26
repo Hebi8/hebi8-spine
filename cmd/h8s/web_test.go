@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,42 +16,30 @@ import (
 
 	"github.com/Hebi8/hebi8-spine/internal/compile"
 	"github.com/Hebi8/hebi8-spine/internal/config"
+	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 )
 
 // Exercise the actual CLI path including config reload, the h8c control socket,
 // the local JSONL reader and an offline exec fixture for extraction and folding.
 func TestWebToCompile(t *testing.T) {
-	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	t.Setenv("HEBI8XC_DIR", filepath.Join(dir, "external"))
-	for _, d := range []string{"CONFIG", "DATA", "CACHE"} {
-		t.Setenv("H8S_"+d+"_DIR", filepath.Join(dir, d))
-	}
+	h := newCLIHarness(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	cli := func(args ...string) string {
 		t.Helper()
-		var out strings.Builder
-		if err := run(ctx, args, nil, &out, io.Discard); err != nil {
+		out, err := h.RunWithContext(ctx, "", args...)
+		if err != nil {
 			t.Fatalf("%v: %v", args, err)
 		}
-		return strings.TrimSpace(out.String())
+		return strings.TrimSpace(out)
 	}
 	cli("init", "--node-id", "test", "--root", "ONLY_IN_OPENING")
-	paths, err := config.ResolvePaths()
-	if err != nil {
-		t.Fatal(err)
-	}
+	paths := h.Paths
 	cfg, err := config.Load(paths.ConfigFile())
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.Source.ControlSock = filepath.Join(dir, "control.sock")
-	ln, err := net.Listen("unix", cfg.Source.ControlSock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	upstream := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	cfg.Source.ControlSock = spinetest.ListenUnixHTTP(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/sessions/purged":
 			fmt.Fprint(w, `{"sessions":[{"node_id":"test","key":"cli:forgotten","purged":true}]}`)
@@ -65,9 +52,7 @@ func TestWebToCompile(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"messages":[{"seq":0,"id":1,"role":"user","text":"hello"}]}`)
 		}
-	})}
-	go upstream.Serve(ln)
-	defer upstream.Close()
+	}))
 	cfg.LLM = config.LLMConfig{Driver: "exec", Command: []string{"sh", "-c", `
 input=$(cat)
 case "$input" in
@@ -83,7 +68,7 @@ esac`}}
 	if err := run(ctx, []string{"web", "--listen", "0.0.0.0:0"}, nil, io.Discard, io.Discard); err == nil {
 		t.Fatal("non-loopback accepted")
 	}
-	tokenFile := filepath.Join(dir, "test.token")
+	tokenFile := filepath.Join(h.Root, "test.token")
 	token := cli("web", "--print-token", "--token-file", tokenFile)
 	pr, pw := io.Pipe()
 	defer pr.Close()

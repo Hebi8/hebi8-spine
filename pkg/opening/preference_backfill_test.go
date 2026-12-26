@@ -13,6 +13,7 @@ import (
 )
 
 func TestPreferenceOrderingScopeAndRecencyBeatAlphabeticalSlotKey(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	cfg.Budgets.Section2Max = 540
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
@@ -107,6 +108,7 @@ func TestPreferenceOrderingScopeAndRecencyBeatAlphabeticalSlotKey(t *testing.T) 
 }
 
 func TestWorkspaceGeneralFoldsCatchAllNotesAndBackfillsPreferences(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	cfg.Budgets.Section2Max = 850
 	now := time.Date(2026, 12, 16, 15, 0, 0, 0, time.UTC)
@@ -259,6 +261,7 @@ func TestWorkspaceGeneralFoldsCatchAllNotesAndBackfillsPreferences(t *testing.T)
 }
 
 func TestBalancedLensUnderPressure(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	now := time.UnixMilli(1800000000000)
 	const repo = "repo:example/engine"
@@ -326,6 +329,7 @@ func TestBalancedLensUnderPressure(t *testing.T) {
 	}
 }
 func TestGeneralNotesYieldBeforeHandoffAtTotalCap(t *testing.T) {
+	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCraft)
 	now := time.UnixMilli(1800000000000)
 	opts := opening.Options{Scope: "workspace:general", Now: now}

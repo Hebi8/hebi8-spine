@@ -1,71 +1,62 @@
 package spine_test
 
 import (
+	"database/sql"
 	"fmt"
 	"testing"
 
-	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
+	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 	"github.com/Hebi8/hebi8-spine/internal/store"
 	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
 
 func TestSlotHistoryNeverMovesBetweenDomains(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
-	cfg := config.DefaultConfig(config.ProfileCompanion)
-	paths := config.Paths{ConfigDir: t.TempDir(), CacheDir: t.TempDir(), DataDir: t.TempDir()}
-	w, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	if err := w.Init(ctx, cfg, "", 1); err != nil {
-		t.Fatal(err)
-	}
-	r := spine.NewReader(paths, cfg)
-	defer r.Close()
-	save := func(key, domain, text string, at int64) {
+	env := spinetest.NewEnv(t, spinetest.WithNowMs(1))
+	cfg := env.Config
+
+	save := func(tx *sql.Tx, key, domain, text string, at int64) {
 		t.Helper()
-		tx, err := w.DB().BeginTx(ctx, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tx.Rollback()
 		if text == "" {
 			if ok, err := store.RetractSlotRule(ctx, tx, "slot:"+key, fmt.Sprintf("cli://desk@t%d", at), at); err != nil || !ok {
 				t.Fatal(ok, err)
 			}
-		} else if ok, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{SlotKey: key, Domain: domain, Category: "preference", Statement: text, AuthorityAnchor: fmt.Sprintf("cli://desk@t%d", at), DecidedAt: at}); err != nil || !ok {
+			return
+		}
+		if ok, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
+			SlotKey: key, Domain: domain, Category: "preference", Statement: text,
+			AuthorityAnchor: fmt.Sprintf("cli://desk@t%d", at), DecidedAt: at,
+		}); err != nil || !ok {
 			t.Fatal(ok, err)
 		}
-		if err := tx.Commit(); err != nil {
+	}
+
+	env.SeedAndExport(func(tx *sql.Tx) {
+		save(tx, "inactive", "life", "sensitive inactive", 10)
+		save(tx, "inactive", "life", "", 11)
+		save(tx, "move", "life", "sensitive move", 10)
+		save(tx, "same", "life", "sensitive old", 10)
+		save(tx, "same", "life", "current", 11)
+		save(tx, "retained", "work", "old work", 10)
+		save(tx, "retained", "work", "new work", 11)
+		save(tx, "retained", "work", "new work", 12)
+		save(tx, "legacy", "work", "untyped legacy", 10)
+		save(tx, "legacy", "work", "legacy current", 11)
+		if _, err := tx.ExecContext(ctx, `DELETE FROM meta WHERE k='slot_history:legacy'`); err != nil {
 			t.Fatal(err)
 		}
-	}
-	publish := func() {
-		t.Helper()
-		if _, err := w.ExportSnapshot(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-	save("inactive", "life", "sensitive inactive", 10)
-	save("inactive", "life", "", 11)
-	save("move", "life", "sensitive move", 10)
-	save("same", "life", "sensitive old", 10)
-	save("same", "life", "current", 11)
-	save("retained", "work", "old work", 10)
-	save("retained", "work", "new work", 11)
-	save("retained", "work", "new work", 12)
-	save("legacy", "work", "untyped legacy", 10)
-	save("legacy", "work", "legacy current", 11)
-	if _, err := w.DB().Exec(`DELETE FROM meta WHERE k='slot_history:legacy'`); err != nil {
-		t.Fatal(err)
-	}
-	save("legacy", "work", "legacy current", 12)
-	publish()
+		save(tx, "legacy", "work", "legacy current", 12)
+	})
+
+	r := env.Reader()
 	queue := func(key, domain, text string, at int64, visible ...string) {
 		t.Helper()
-		payload, err := outbox.MarshalPayload(outbox.RulePayload{SlotKey: key, Domain: domain, Category: "preference", Statement: text, DecidedAt: at, AuthorityAnchor: "h8c://desk/codex:sample@t20"})
+		payload, err := outbox.MarshalPayload(outbox.RulePayload{
+			SlotKey: key, Domain: domain, Category: "preference", Statement: text,
+			DecidedAt: at, AuthorityAnchor: "h8c://desk/codex:sample@t20",
+		})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -74,9 +65,7 @@ func TestSlotHistoryNeverMovesBetweenDomains(t *testing.T) {
 			op.Origin, op.NodeID, op.SessionKey = outbox.OriginMCP, "desk", "codex:"+domain
 			op.Caller = &outbox.Caller{Scope: "workspace:general", Domain: domain, PersonaMode: "interactive", VisibleDomains: visible}
 		}
-		if err := outbox.Append(paths.OutboxLock(), paths.OutboxFile(), op, true); err != nil {
-			t.Fatal(err)
-		}
+		appendOutboxOp(t, env.Paths, op)
 	}
 	queue("inactive", "work", "denied edit", 20, "work")
 	queue("parallel", "life", "sensitive concurrent", 21, "life")
@@ -85,6 +74,7 @@ func TestSlotHistoryNeverMovesBetweenDomains(t *testing.T) {
 	queue("permitted", "work", "moved pending", 24, "work", "life")
 	queue("move", "work", "moved by cli", 25)
 	queue("same", "work", "current", 25)
+
 	check := func(reader *spine.Reader, q string, want map[string]string) {
 		t.Helper()
 		got, err := reader.Recall(ctx, spine.RecallRequest{WorkspaceScope: "repo:example/team", AllowedDomains: []string{"work"}, Query: q})
@@ -108,11 +98,13 @@ func TestSlotHistoryNeverMovesBetweenDomains(t *testing.T) {
 			t.Fatalf("lost authorized original: %s %+v %v", query, got.Rules, err)
 		}
 	}
-	save("move", "work", "moved by cli", 25)
-	save("same", "work", "current", 25)
-	save("inactive", "work", "revived", 25)
-	publish()
-	snapshot := spine.NewSnapshotReader(paths.SnapshotDB(), cfg)
+
+	env.SeedAndExport(func(tx *sql.Tx) {
+		save(tx, "move", "work", "moved by cli", 25)
+		save(tx, "same", "work", "current", 25)
+		save(tx, "inactive", "work", "revived", 25)
+	})
+	snapshot := spine.NewSnapshotReader(env.Paths.SnapshotDB(), cfg)
 	defer snapshot.Close()
 	check(snapshot, "sensitive", nil)
 	check(snapshot, "untyped", nil)
@@ -122,7 +114,9 @@ func TestSlotHistoryNeverMovesBetweenDomains(t *testing.T) {
 	if err != nil || len(all.Rules) != 0 {
 		t.Fatal(all.Rules, err)
 	}
-	save("move", "work", "latest", 26)
-	publish()
+
+	env.SeedAndExport(func(tx *sql.Tx) {
+		save(tx, "move", "work", "latest", 26)
+	})
 	check(snapshot, "moved by cli", map[string]string{"move": "moved by cli"})
 }

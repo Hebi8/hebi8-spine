@@ -16,7 +16,7 @@ import (
 )
 
 func TestVersionAndHelp(t *testing.T) {
-	paths, cli := setupIsolatedCLIEnv(t)
+	h := newCLIHarness(t)
 	originalVersion, originalCommit := version, commit
 	t.Cleanup(func() { version, commit = originalVersion, originalCommit })
 	version, commit = "v0.1.0", " ABCDEF0123456789 "
@@ -27,11 +27,11 @@ func TestVersionAndHelp(t *testing.T) {
 		{[]string{"version"}, "h8s v0.1.0\ncommit abcdef012345\nschema 1\n"},
 		{[]string{"version", "--json"}, `{"version":"v0.1.0","commit":"abcdef012345","schema_version":1}` + "\n"},
 	} {
-		if out, err := cli(tc.args...); err != nil || out != tc.want {
+		if out, err := h.Run(tc.args...); err != nil || out != tc.want {
 			t.Fatalf("%v: %q %v", tc.args, out, err)
 		}
 	}
-	out, err := cli("--help")
+	out, err := h.Run("--help")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,23 +41,23 @@ func TestVersionAndHelp(t *testing.T) {
 		}
 	}
 	for _, args := range [][]string{{"setup", "wrong"}, {"setup", "claude", "codex"}, {"version", "bad"}, {"update", "extra"}, {"update", "--version", "v1"}} {
-		if _, err := cli(args...); err == nil {
+		if _, err := h.Run(args...); err == nil {
 			t.Errorf("accepted %v", args)
 		}
 	}
-	assertNoH8SDirsCreated(t, paths)
+	h.AssertNoDirsCreated()
 }
 
 func TestSetupCLI(t *testing.T) {
-	paths, cli := setupIsolatedCLIEnv(t)
+	h := newCLIHarness(t)
 	for _, key := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CONFIG_DIR"} {
 		t.Setenv(key, "")
 	}
-	home := os.Getenv("HOME")
+	home := h.Root
 	bin := filepath.Join(home, "bin", "h8s")
 	call := func(args ...string) setup.Result {
 		t.Helper()
-		out, err := cli(append([]string{"setup", "--json"}, args...)...)
+		out, err := h.Run(append([]string{"setup", "--json"}, args...)...)
 		var res setup.Result
 		if err != nil || json.Unmarshal([]byte(out), &res) != nil {
 			t.Fatalf("setup %v: %s %v", args, out, err)
@@ -83,12 +83,12 @@ func TestSetupCLI(t *testing.T) {
 	if call("--bin", bin).Changed || !call("all", "--bin", bin, "--uninstall").Changed || call("--uninstall", "--bin", bin).Changed {
 		t.Fatal("unexpected automatic setup result")
 	}
-	assertNoH8SDirsCreated(t, paths)
+	h.AssertNoDirsCreated()
 }
 
 func TestLifecycleCLI(t *testing.T) {
-	paths, cli := setupIsolatedCLIEnv(t)
-	home := os.Getenv("HOME")
+	h := newCLIHarness(t)
+	home := h.Root
 	t.Setenv("USERPROFILE", home)
 	for _, key := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_CONFIG_DIR", "H8S_HOME"} {
 		t.Setenv(key, "")
@@ -98,12 +98,12 @@ func TestLifecycleCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{{"enable", "--uninstall"}, {"disable", "claude", "codex"}, {"enable", "wrong"}, {"uninstall", "--bin", exe, "all"}} {
-		if _, err := cli(args...); err == nil {
+		if _, err := h.Run(args...); err == nil {
 			t.Fatalf("accepted %v", args)
 		}
 	}
 	for _, args := range [][]string{{"enable", "--dry-run"}, {"disable", "all"}} {
-		out, err := cli(args...)
+		out, err := h.Run(args...)
 		if err != nil || strings.Count(out, "skipped") != 3 {
 			t.Fatalf("%v: %s %v", args, out, err)
 		}
@@ -116,7 +116,7 @@ func TestLifecycleCLI(t *testing.T) {
 		if cmd == "setup" {
 			version = "v0.2.0-rc.2"
 		}
-		out, err := cli(cmd, "--json", "antigravity", "--bin", exe)
+		out, err := h.Run(cmd, "--json", "antigravity", "--bin", exe)
 		var res setup.Result
 		if err != nil || json.Unmarshal([]byte(out), &res) != nil || !res.Changed {
 			t.Fatalf("%s: %s %v", cmd, out, err)
@@ -126,16 +126,16 @@ func TestLifecycleCLI(t *testing.T) {
 			t.Fatalf("manifest %s %v", raw, err)
 		}
 	}
-	if out, err := cli("disable", "--bin", exe, "all", "--json"); err != nil || !json.Valid([]byte(out)) || !strings.Contains(out, `"changed":true`) {
+	if out, err := h.Run("disable", "--bin", exe, "all", "--json"); err != nil || !json.Valid([]byte(out)) || !strings.Contains(out, `"changed":true`) {
 		t.Fatalf("disable %s %v", out, err)
 	}
-	if out, err := cli("enable", "antigravity"); err != nil || !strings.Contains(out, "config.json") {
+	if out, err := h.Run("enable", "antigravity"); err != nil || !strings.Contains(out, "config.json") {
 		t.Fatalf("enable %s %v", out, err)
 	}
-	if out, err := cli("uninstall", "--bin", exe, "--purge", "--json"); err == nil || out != "" || !strings.Contains(err.Error(), "--yes") {
+	if out, err := h.Run("uninstall", "--bin", exe, "--purge", "--json"); err == nil || out != "" || !strings.Contains(err.Error(), "--yes") {
 		t.Fatalf("unconfirmed: %s %v", out, err)
 	}
-	out, err := cli("uninstall", "--bin", exe, "--dry-run", "--json")
+	out, err := h.Run("uninstall", "--bin", exe, "--dry-run", "--json")
 	var res setup.UninstallResult
 	if err != nil || json.Unmarshal([]byte(out), &res) != nil || !res.DryRun || res.Executable != exe || len(res.PreservedPaths) != 2 || len(res.Clients) != 3 || !res.Clients[2].Changed {
 		t.Fatalf("uninstall: %s %v", out, err)
@@ -143,8 +143,8 @@ func TestLifecycleCLI(t *testing.T) {
 	if _, err := os.Stat(manifest); err != nil {
 		t.Fatal(err)
 	}
-	out, err = cli("uninstall", "--bin", exe, "--keep-configs")
-	for _, want := range []string{exe, paths.ConfigDir, paths.DataDir, "--purge"} {
+	out, err = h.Run("uninstall", "--bin", exe, "--keep-configs")
+	for _, want := range []string{exe, h.Paths.ConfigDir, h.Paths.DataDir, "--purge"} {
 		if err != nil || !strings.Contains(out, want) {
 			t.Fatalf("uninstall: %s %v", out, err)
 		}
@@ -155,7 +155,7 @@ func TestLifecycleCLI(t *testing.T) {
 	if _, err := os.Stat(manifest); err != nil {
 		t.Fatal(err)
 	}
-	assertNoH8SDirsCreated(t, paths)
+	h.AssertNoDirsCreated()
 }
 
 type releaseTransport func(*http.Request) (*http.Response, error)
@@ -163,7 +163,7 @@ type releaseTransport func(*http.Request) (*http.Response, error)
 func (f releaseTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func TestUpdateCheckCLI(t *testing.T) {
-	paths, cli := setupIsolatedCLIEnv(t)
+	h := newCLIHarness(t)
 	original := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = original })
 	http.DefaultTransport = releaseTransport(func(req *http.Request) (*http.Response, error) {
@@ -176,10 +176,10 @@ func TestUpdateCheckCLI(t *testing.T) {
 		}})
 		return &http.Response{StatusCode: 200, ContentLength: int64(len(payload)), Body: io.NopCloser(strings.NewReader(string(payload)))}, nil
 	})
-	out, err := cli("update", "--check", "--json", "--force", "--version", "99.0.0")
+	out, err := h.Run("update", "--check", "--json", "--force", "--version", "99.0.0")
 	var res update.Result
 	if err != nil || json.Unmarshal([]byte(out), &res) != nil || res.TargetVersion != "v99.0.0" || !res.CheckOnly || res.Updated {
 		t.Fatalf("update --check: %s %v", out, err)
 	}
-	assertNoH8SDirsCreated(t, paths)
+	h.AssertNoDirsCreated()
 }

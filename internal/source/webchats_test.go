@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,9 +13,11 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/guard"
 	"github.com/Hebi8/hebi8-spine/internal/source"
+	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 )
 
 func TestWebChatMergeAndRouting(t *testing.T) {
+	t.Parallel()
 	paths := config.Paths{DataDir: t.TempDir()}
 	cfg := config.DefaultConfig("companion")
 	cfg.WebAccounts = []config.WebAccount{{Provider: "gemini", AccountKey: "art", Scope: "craft:art", CompilePolicy: "archive_only"}}
@@ -98,6 +99,7 @@ func TestWebChatMergeAndRouting(t *testing.T) {
 }
 
 func TestWebChatPathsAndConcurrentSync(t *testing.T) {
+	t.Parallel()
 	paths := config.Paths{DataDir: t.TempDir()}
 	cfg := config.DefaultConfig("craft")
 	chat := source.WebChat{WebChatMeta: source.WebChatMeta{Provider: "claude", AccountKey: "claude:default", ConversationID: "abc"}, Messages: []source.WebMessage{{ID: "a", Role: "user", Text: "first"}}}
@@ -153,6 +155,7 @@ func TestWebChatPathsAndConcurrentSync(t *testing.T) {
 }
 
 func TestWebChatVirtualWindows(t *testing.T) {
+	t.Parallel()
 	paths := config.Paths{DataDir: t.TempDir()}
 	cfg := config.DefaultConfig("companion")
 	chat := source.WebChat{WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "main", ConversationID: "windows"}}
@@ -206,13 +209,7 @@ func TestWebChatVirtualWindows(t *testing.T) {
 }
 
 func TestH8CReaderWebChatRouting(t *testing.T) {
-	sock := filepath.Join(t.TempDir(), "control.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-
+	t.Parallel()
 	sessions := []map[string]any{
 		{
 			"node_id":      "n1",
@@ -261,9 +258,7 @@ func TestH8CReaderWebChatRouting(t *testing.T) {
 			"next":     0,
 		})
 	})
-	srv := &http.Server{Handler: mux}
-	go srv.Serve(ln)
-	defer srv.Close()
+	sock := spinetest.ListenUnixHTTP(t, mux)
 
 	cfg := config.DefaultConfig(config.ProfileCompanion)
 	cfg.WebAccounts = []config.WebAccount{

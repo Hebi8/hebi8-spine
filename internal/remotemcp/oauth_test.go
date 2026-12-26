@@ -2,16 +2,12 @@ package remotemcp
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -19,154 +15,8 @@ import (
 	"time"
 )
 
-const issuer = "https://spine.example"
-const callback = "https://client.example/return?src=connector"
-const proof = "abcdefghijklmnopqrstuvwxyz_0123456789-abcdefghijk"
-
-type fixture struct {
-	*server
-	opts  Options
-	admin string
-}
-
-func setup(t *testing.T) *fixture {
-	t.Helper()
-	return setupWithH8C(t, "")
-}
-
-func setupWithH8C(t *testing.T, sock string) *fixture {
-	t.Helper()
-	root := t.TempDir()
-	t.Setenv("HOME", root)
-	t.Setenv("H8S_DATA_DIR", root)
-	t.Setenv("H8S_CACHE_DIR", root)
-	t.Setenv("H8S_CONFIG_DIR", root)
-	opts := Options{DB: filepath.Join(root, "published snapshot.db"), StateDir: filepath.Join(root, "private"), PublicURL: issuer, H8CSock: sock}
-	s, err := newServer(opts)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f := &fixture{server: s, opts: opts}
-	t.Cleanup(func() { f.reader.Close() })
-	key, err := privateFile(filepath.Join(opts.StateDir, "admin.key"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.admin = strings.TrimSpace(string(key))
-	if len(f.admin) < 40 {
-		t.Fatal("short admin key")
-	}
-	return f
-}
-
-func (f *fixture) request(t *testing.T, method, path, body string, headers map[string]string, want int) *httptest.ResponseRecorder {
-	t.Helper()
-	r := httptest.NewRequest(method, issuer+path, strings.NewReader(body))
-	r.Header.Set("Content-Type", "application/json")
-	for k, v := range headers {
-		r.Header.Set(k, v)
-	}
-	w := httptest.NewRecorder()
-	f.ServeHTTP(w, r)
-	if w.Code != want || w.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("%s %s: got %d, want %d", method, strings.Split(path, "?")[0], w.Code, want)
-	}
-	return w
-}
-
-func decode[T any](t *testing.T, w *httptest.ResponseRecorder) T {
-	t.Helper()
-	var value T
-	if err := json.Unmarshal(w.Body.Bytes(), &value); err != nil {
-		t.Fatal(err)
-	}
-	return value
-}
-
-type credentials struct {
-	ID     string `json:"client_id"`
-	Secret string `json:"client_secret"`
-	Method string `json:"token_endpoint_auth_method"`
-}
-type tokens struct {
-	Access  string `json:"access_token"`
-	Refresh string `json:"refresh_token"`
-}
-
-func (f *fixture) registerClient(t *testing.T, method string) credentials {
-	t.Helper()
-	body := fmt.Sprintf(`{"client_name":"<script>test</script>","redirect_uris":[%q],"token_endpoint_auth_method":%q}`, callback, method)
-	c := decode[credentials](t, f.request(t, "POST", "/oauth/register", body, nil, 201))
-	if c.ID == "" || (c.Method != "none") != (c.Secret != "") {
-		t.Fatal("invalid registration response")
-	}
-	return c
-}
-
-func authorizeQuery(c credentials) url.Values {
-	hash := sha256.Sum256([]byte(proof))
-	return url.Values{"client_id": {c.ID}, "redirect_uri": {callback}, "state": {"a+b&c"}, "response_type": {"code"},
-		"code_challenge": {base64.RawURLEncoding.EncodeToString(hash[:])}, "code_challenge_method": {"S256"}, "resource": {issuer + "/mcp"}}
-}
-
-func (f *fixture) consentForm(t *testing.T, c credentials) (url.Values, map[string]string) {
-	t.Helper()
-	w := f.request(t, "GET", "/oauth/authorize?"+authorizeQuery(c).Encode(), "", nil, 200)
-	if !strings.Contains(w.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") || w.Header().Get("X-Frame-Options") != "DENY" ||
-		strings.Contains(w.Body.String(), "<script>") || strings.Contains(w.Body.String(), f.admin) {
-		t.Fatal("unsafe consent page")
-	}
-	cookie := w.Result().Cookies()[0]
-	if !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteStrictMode {
-		t.Fatal("unsafe approval cookie")
-	}
-	match := regexp.MustCompile(`name="csrf" value="([^"]+)"`).FindStringSubmatch(w.Body.String())
-	if len(match) != 2 {
-		t.Fatal("missing csrf field")
-	}
-	return url.Values{"admin_key": {f.admin}, "csrf": {match[1]}}, map[string]string{
-		"Content-Type": "application/x-www-form-urlencoded", "Cookie": cookie.Name + "=" + cookie.Value}
-}
-
-func (f *fixture) approvalCode(t *testing.T, c credentials, domain string) url.Values {
-	t.Helper()
-	body, headers := f.consentForm(t, c)
-	body.Set("domain", domain)
-	w := f.request(t, "POST", "/oauth/authorize", body.Encode(), headers, 303)
-	dst, err := url.Parse(w.Header().Get("Location"))
-	if err != nil || dst.Host != "client.example" || dst.Query().Get("state") != "a+b&c" || dst.Query().Get("src") != "connector" || dst.Query().Get("code") == "" {
-		t.Fatal("incorrect OAuth redirect")
-	}
-	f.request(t, "POST", "/oauth/authorize", body.Encode(), headers, 403)
-	return url.Values{"grant_type": {"authorization_code"}, "redirect_uri": {callback}, "code": {dst.Query().Get("code")},
-		"code_verifier": {proof}, "resource": {issuer + "/mcp"}}
-}
-
-func (f *fixture) exchange(t *testing.T, c credentials, values url.Values, want int) tokens {
-	t.Helper()
-	headers := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
-	if c.Method == "client_secret_basic" {
-		headers["Authorization"] = "Basic " + base64.StdEncoding.EncodeToString([]byte(c.ID+":"+c.Secret))
-	} else {
-		values.Set("client_id", c.ID)
-		if c.Method == "client_secret_post" {
-			values.Set("client_secret", c.Secret)
-		}
-	}
-	w := f.request(t, "POST", "/oauth/token", values.Encode(), headers, want)
-	pair := decode[tokens](t, w)
-	if want == 200 && (len(pair.Access) < 40 || len(pair.Refresh) < 40 || pair.Access == pair.Refresh) {
-		t.Fatal("missing token pair")
-	}
-	return pair
-}
-
-func (f *fixture) authorize(t *testing.T, c credentials, domain string) tokens {
-	t.Helper()
-	return f.exchange(t, c, f.approvalCode(t, c, domain), 200)
-}
-
 func TestDiscoveryAndRedirectURIs(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	for _, path := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"} {
 		var m struct {
@@ -211,6 +61,7 @@ func TestDiscoveryAndRedirectURIs(t *testing.T) {
 }
 
 func TestApprovalFormCapacity(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	c := f.registerClient(t, "none")
 	first, headers := f.consentForm(t, c)
@@ -227,6 +78,7 @@ func TestApprovalFormCapacity(t *testing.T) {
 }
 
 func TestResourceAndEndpointAliases(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	c := f.registerClient(t, "none")
 	q := authorizeQuery(c)
@@ -250,6 +102,7 @@ func TestResourceAndEndpointAliases(t *testing.T) {
 }
 
 func TestApprovalBindsClientRedirectProofAndResource(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	c := f.registerClient(t, "none")
 	for k, v := range map[string]string{"client_id": "absent", "redirect_uri": callback + "&other=1", "response_type": "token", "code_challenge_method": "plain", "code_challenge": "bad", "resource": issuer + "/other"} {
@@ -285,8 +138,10 @@ func TestApprovalBindsClientRedirectProofAndResource(t *testing.T) {
 }
 
 func TestOAuthRotationAndRestart(t *testing.T) {
+	t.Parallel()
 	for _, method := range []string{"none", "client_secret_basic", "client_secret_post"} {
 		t.Run(method, func(t *testing.T) {
+			t.Parallel()
 			f := setup(t)
 			c := f.registerClient(t, method)
 			args := f.approvalCode(t, c, "life")
@@ -340,6 +195,7 @@ func TestOAuthRotationAndRestart(t *testing.T) {
 }
 
 func TestConcurrentCodeUseAndClientCapacity(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	c := f.registerClient(t, "none")
 	args := f.approvalCode(t, c, "work")
@@ -381,6 +237,7 @@ func TestConcurrentCodeUseAndClientCapacity(t *testing.T) {
 }
 
 func TestPrivateAuthorizationFiles(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	f.registerClient(t, "none")
 	for _, path := range []string{f.auth.path, filepath.Join(f.opts.StateDir, "admin.key")} {
@@ -397,6 +254,7 @@ func TestPrivateAuthorizationFiles(t *testing.T) {
 }
 
 func TestGrantAndApprovalExpiry(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	c := f.registerClient(t, "none")
 	body, headers := f.consentForm(t, c)

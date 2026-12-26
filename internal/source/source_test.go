@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,29 +13,11 @@ import (
 
 	"github.com/Hebi8/hebi8-spine/internal/guard"
 	"github.com/Hebi8/hebi8-spine/internal/source"
+	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 )
 
-func startUnixTestServer(t *testing.T, handler http.Handler) string {
-	t.Helper()
-	sockPath := filepath.Join(t.TempDir(), "control.sock")
-	ln, err := net.Listen("unix", sockPath)
-	if err != nil {
-		t.Fatalf("listen unix %s: %v", sockPath, err)
-	}
-	srv := &http.Server{Handler: handler}
-	go func() {
-		_ = srv.Serve(ln)
-	}()
-	t.Cleanup(func() {
-		_ = srv.Close()
-		_ = ln.Close()
-	})
-	return sockPath
-}
-
-func TestH8CReaderScanCandidatesMessagesPaginationAndPurged(t *testing.T) {
-	var revFlipCalls atomic.Int32
-
+func TestH8CReaderScanCandidatesAndLoadMessages(t *testing.T) {
+	t.Parallel()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/sessions", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -89,46 +70,98 @@ func TestH8CReaderScanCandidatesMessagesPaginationAndPurged(t *testing.T) {
 		q := r.URL.Query()
 		key := q.Get("key")
 		after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
-
-		switch key {
-		case "claude-code:sess1":
-			// Simulate byte-budget short page: limit=500, but page 1 returns 2 msgs and next=5!
-			w.Header().Set("Content-Type", "application/json")
-			if after == 0 {
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"rev":  12,
-					"next": 5,
-					"session": map[string]any{
-						"node_id": "0123456789abcdef",
-						"node":    "desk",
-						"key":     key,
-					},
-					"messages": []map[string]any{
-						{"id": 1, "seq": 0, "role": "user", "time": 1796374800000, "text": "先确认方案"},
-						{
-							"id": 5, "seq": 1, "role": "assistant", "time": 1796374860000, "text": "建议选 B",
-							"truncated": true, "calls_dropped": 1,
-							"calls": []map[string]any{
-								{"tool": "bash", "input": "go test", "output": "ok", "error": false, "truncated": true},
-							},
+		if key != "claude-code:sess1" {
+			http.NotFound(w, r)
+			return
+		}
+		// Simulate byte-budget short page: limit=500, but page 1 returns 2 msgs and next=5.
+		w.Header().Set("Content-Type", "application/json")
+		if after == 0 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"rev":  12,
+				"next": 5,
+				"session": map[string]any{
+					"node_id": "0123456789abcdef",
+					"node":    "desk",
+					"key":     key,
+				},
+				"messages": []map[string]any{
+					{"id": 1, "seq": 0, "role": "user", "time": 1796374800000, "text": "先确认方案"},
+					{
+						"id": 5, "seq": 1, "role": "assistant", "time": 1796374860000, "text": "建议选 B",
+						"truncated": true, "calls_dropped": 1,
+						"calls": []map[string]any{
+							{"tool": "bash", "input": "go test", "output": "ok", "error": false, "truncated": true},
 						},
 					},
-				})
-				return
-			}
-			if after == 5 {
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"rev":  12,
-					"next": 0,
-					"messages": []map[string]any{
-						{"id": 9, "seq": 2, "role": "user", "time": 1796374920000, "text": "按照b吧", "kind": ""},
-					},
-				})
-				return
-			}
+				},
+			})
+			return
+		}
+		if after == 5 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"rev":  12,
+				"next": 0,
+				"messages": []map[string]any{
+					{"id": 9, "seq": 2, "role": "user", "time": 1796374920000, "text": "按照b吧", "kind": ""},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	})
 
+	sockPath := spinetest.ListenUnixHTTP(t, mux)
+	reader := source.NewH8CReader(sockPath)
+	ctx := t.Context()
+
+	// 1. ScanCandidates pagination + RFC3339Nano parsing
+	cands, err := reader.ScanCandidates(ctx, 1796000000000)
+	if err != nil {
+		t.Fatalf("ScanCandidates: %v", err)
+	}
+	if len(cands) != 2 {
+		t.Fatalf("expected 2 candidates across 2 pages, got %d", len(cands))
+	}
+	if cands[0].Ref.NodeID != "0123456789abcdef" || cands[0].Ref.NodeName != "desk" || cands[0].CreatedAtMs <= 0 || cands[0].UpdatedAtMs <= cands[0].CreatedAtMs {
+		t.Fatalf("unexpected candidate[0]: %+v", cands[0])
+	}
+	if !cands[1].Gone || cands[1].MessageCount != 5 {
+		t.Fatalf("unexpected candidate[1]: %+v", cands[1])
+	}
+
+	// 2. LoadMessages follows byte-budgeted short page next != 0
+	batch, err := reader.LoadMessages(ctx, cands[0].Ref, 0, 0)
+	if err != nil {
+		t.Fatalf("LoadMessages sess1: %v", err)
+	}
+	if batch.Rev != 12 || len(batch.Messages) != 3 {
+		t.Fatalf("expected rev=12 and 3 messages across 2 pages, got rev=%d len=%d", batch.Rev, len(batch.Messages))
+	}
+	if batch.Messages[1].Truncated != true || batch.Messages[1].CallsDropped != 1 || len(batch.Messages[1].Calls) != 1 || !batch.Messages[1].Calls[0].Truncated {
+		t.Fatalf("message metadata/calls not preserved: %+v", batch.Messages[1])
+	}
+	if batch.Messages[2].Anchor != "h8c://desk/claude-code:sess1#id9" {
+		t.Fatalf("unexpected anchor: %q", batch.Messages[2].Anchor)
+	}
+	if err := guard.ValidateAnchor(batch.Messages[2].Anchor, false); err != nil {
+		t.Fatalf("generated anchor failed guard validation: %v", err)
+	}
+}
+
+func TestH8CReaderRevFlipAndErrorClassification(t *testing.T) {
+	t.Parallel()
+	var revFlipCalls atomic.Int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/sessions/messages", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		key := q.Get("key")
+		after, _ := strconv.ParseInt(q.Get("after"), 10, 64)
+
+		switch key {
 		case "codex:revflip":
-			// First attempt changes rev on page 2 -> reader MUST retry from scratch and succeed on attempt 2!
+			// First attempt changes rev on page 2 -> reader must retry from scratch and succeed on attempt 2.
 			n := revFlipCalls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
 			if after == 0 && n == 1 {
@@ -143,7 +176,7 @@ func TestH8CReaderScanCandidatesMessagesPaginationAndPurged(t *testing.T) {
 			}
 			if after == 2 && n == 2 {
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"rev":  2, // Changed mid-pagination!
+					"rev":  2,
 					"next": 0,
 					"messages": []map[string]any{
 						{"id": 3, "seq": 1, "role": "assistant", "time": 1796374810000, "text": "mismatch"},
@@ -151,7 +184,6 @@ func TestH8CReaderScanCandidatesMessagesPaginationAndPurged(t *testing.T) {
 				})
 				return
 			}
-			// Second attempt: consistent rev=2 across both pages
 			if after == 0 {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"rev":  2,
@@ -204,6 +236,39 @@ func TestH8CReaderScanCandidatesMessagesPaginationAndPurged(t *testing.T) {
 		http.NotFound(w, r)
 	})
 
+	sockPath := spinetest.ListenUnixHTTP(t, mux)
+	reader := source.NewH8CReader(sockPath)
+	ctx := t.Context()
+
+	// Cross-page rev flip retries cleanly and succeeds.
+	revBatch, err := reader.LoadMessages(ctx, source.SessionRef{NodeID: "0123456789abcdef", NodeName: "desk", SessionKey: "codex:revflip"}, 0, 0)
+	if err != nil {
+		t.Fatalf("LoadMessages revflip should succeed on retry: %v", err)
+	}
+	if revBatch.Rev != 2 || len(revBatch.Messages) != 2 || revBatch.Messages[0].Text != "consistent page 1" {
+		t.Fatalf("unexpected revflip result: %+v", revBatch)
+	}
+
+	// stale / incomplete -> ErrSessionIncomplete (never treated as forgotten).
+	if staleBatch, err := reader.LoadMessages(ctx, source.SessionRef{NodeID: "0123456789abcdef", SessionKey: "codex:stale"}, 0, 0); !errors.Is(err, source.ErrSessionIncomplete) || !staleBatch.Stale {
+		t.Fatalf("expected ErrSessionIncomplete for stale, got batch=%+v err=%v", staleBatch, err)
+	}
+	if incBatch, err := reader.LoadMessages(ctx, source.SessionRef{NodeID: "0123456789abcdef", SessionKey: "codex:incomplete"}, 0, 0); !errors.Is(err, source.ErrSessionIncomplete) || !incBatch.Incomplete {
+		t.Fatalf("expected ErrSessionIncomplete for incomplete, got batch=%+v err=%v", incBatch, err)
+	}
+
+	// HTTP 503 (uncached gone) & 404 -> ErrSessionUnavailable (never treated as forgotten).
+	if b503, err := reader.LoadMessages(ctx, source.SessionRef{NodeID: "0123456789abcdef", SessionKey: "codex:gone503"}, 0, 0); !errors.Is(err, source.ErrSessionUnavailable) || !b503.Unavailable || b503.UnavailableStatus != 503 {
+		t.Fatalf("expected ErrSessionUnavailable 503, got batch=%+v err=%v", b503, err)
+	}
+	if b404, err := reader.LoadMessages(ctx, source.SessionRef{NodeID: "0123456789abcdef", SessionKey: "codex:missing404"}, 0, 0); !errors.Is(err, source.ErrSessionUnavailable) || !b404.Unavailable || b404.UnavailableStatus != 404 {
+		t.Fatalf("expected ErrSessionUnavailable 404, got batch=%+v err=%v", b404, err)
+	}
+}
+
+func TestH8CReaderScanForgotten(t *testing.T) {
+	t.Parallel()
+	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/sessions/purged", func(w http.ResponseWriter, r *http.Request) {
 		after := r.URL.Query().Get("after")
 		w.Header().Set("Content-Type", "application/json")
@@ -211,7 +276,7 @@ func TestH8CReaderScanCandidatesMessagesPaginationAndPurged(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"sessions": []map[string]any{
 					{"node_id": "0123456789abcdef", "node": "desk", "key": "claude-code:forgot1", "purged": true, "pending_forget": false},
-					// Non-purged safety filter check: must be ignored
+					// Non-purged safety filter check: must be ignored.
 					{"node_id": "0123456789abcdef", "node": "desk", "key": "claude-code:not-purged", "purged": false, "pending_forget": false},
 				},
 				"next": "p2",
@@ -225,70 +290,10 @@ func TestH8CReaderScanCandidatesMessagesPaginationAndPurged(t *testing.T) {
 		})
 	})
 
-	sockPath := startUnixTestServer(t, mux)
+	sockPath := spinetest.ListenUnixHTTP(t, mux)
 	reader := source.NewH8CReader(sockPath)
-	ctx := context.Background()
 
-	// 1. ScanCandidates pagination + RFC3339Nano parsing
-	cands, err := reader.ScanCandidates(ctx, 1796000000000)
-	if err != nil {
-		t.Fatalf("ScanCandidates: %v", err)
-	}
-	if len(cands) != 2 {
-		t.Fatalf("expected 2 candidates across 2 pages, got %d", len(cands))
-	}
-	if cands[0].Ref.NodeID != "0123456789abcdef" || cands[0].Ref.NodeName != "desk" || cands[0].CreatedAtMs <= 0 || cands[0].UpdatedAtMs <= cands[0].CreatedAtMs {
-		t.Fatalf("unexpected candidate[0]: %+v", cands[0])
-	}
-	if !cands[1].Gone || cands[1].MessageCount != 5 {
-		t.Fatalf("unexpected candidate[1]: %+v", cands[1])
-	}
-
-	// 2. LoadMessages follows byte-budgeted short page next != 0
-	batch, err := reader.LoadMessages(ctx, cands[0].Ref, 0, 0)
-	if err != nil {
-		t.Fatalf("LoadMessages sess1: %v", err)
-	}
-	if batch.Rev != 12 || len(batch.Messages) != 3 {
-		t.Fatalf("expected rev=12 and 3 messages across 2 pages, got rev=%d len=%d", batch.Rev, len(batch.Messages))
-	}
-	if batch.Messages[1].Truncated != true || batch.Messages[1].CallsDropped != 1 || len(batch.Messages[1].Calls) != 1 || !batch.Messages[1].Calls[0].Truncated {
-		t.Fatalf("message metadata/calls not preserved: %+v", batch.Messages[1])
-	}
-	if batch.Messages[2].Anchor != "h8c://desk/claude-code:sess1#id9" {
-		t.Fatalf("unexpected anchor: %q", batch.Messages[2].Anchor)
-	}
-	if err := guard.ValidateAnchor(batch.Messages[2].Anchor, false); err != nil {
-		t.Fatalf("generated anchor failed guard validation: %v", err)
-	}
-
-	// 3. Cross-page rev flip retries cleanly and succeeds
-	revBatch, err := reader.LoadMessages(ctx, source.SessionRef{NodeID: "0123456789abcdef", NodeName: "desk", SessionKey: "codex:revflip"}, 0, 0)
-	if err != nil {
-		t.Fatalf("LoadMessages revflip should succeed on retry: %v", err)
-	}
-	if revBatch.Rev != 2 || len(revBatch.Messages) != 2 || revBatch.Messages[0].Text != "consistent page 1" {
-		t.Fatalf("unexpected revflip result: %+v", revBatch)
-	}
-
-	// 4. stale / incomplete -> ErrSessionIncomplete (never treated as forgotten)
-	if staleBatch, err := reader.LoadMessages(ctx, source.SessionRef{NodeID: "0123456789abcdef", SessionKey: "codex:stale"}, 0, 0); !errors.Is(err, source.ErrSessionIncomplete) || !staleBatch.Stale {
-		t.Fatalf("expected ErrSessionIncomplete for stale, got batch=%+v err=%v", staleBatch, err)
-	}
-	if incBatch, err := reader.LoadMessages(ctx, source.SessionRef{NodeID: "0123456789abcdef", SessionKey: "codex:incomplete"}, 0, 0); !errors.Is(err, source.ErrSessionIncomplete) || !incBatch.Incomplete {
-		t.Fatalf("expected ErrSessionIncomplete for incomplete, got batch=%+v err=%v", incBatch, err)
-	}
-
-	// 5. HTTP 503 (uncached gone) & 404 -> ErrSessionUnavailable (never treated as forgotten)
-	if b503, err := reader.LoadMessages(ctx, source.SessionRef{NodeID: "0123456789abcdef", SessionKey: "codex:gone503"}, 0, 0); !errors.Is(err, source.ErrSessionUnavailable) || !b503.Unavailable || b503.UnavailableStatus != 503 {
-		t.Fatalf("expected ErrSessionUnavailable 503, got batch=%+v err=%v", b503, err)
-	}
-	if b404, err := reader.LoadMessages(ctx, source.SessionRef{NodeID: "0123456789abcdef", SessionKey: "codex:missing404"}, 0, 0); !errors.Is(err, source.ErrSessionUnavailable) || !b404.Unavailable || b404.UnavailableStatus != 404 {
-		t.Fatalf("expected ErrSessionUnavailable 404, got batch=%+v err=%v", b404, err)
-	}
-
-	// 6. ScanForgotten paginates /v1/sessions/purged and filters strictly to purged || pending_forget
-	forgotten, err := reader.ScanForgotten(ctx)
+	forgotten, err := reader.ScanForgotten(t.Context())
 	if err != nil {
 		t.Fatalf("ScanForgotten: %v", err)
 	}
@@ -304,6 +309,7 @@ func TestH8CReaderScanCandidatesMessagesPaginationAndPurged(t *testing.T) {
 }
 
 func TestJSONLReaderScanAndLoadMessages(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	sub := filepath.Join(dir, "local")
 	if err := os.MkdirAll(sub, 0o700); err != nil {
@@ -328,7 +334,7 @@ func TestJSONLReaderScanAndLoadMessages(t *testing.T) {
 		t.Fatalf("unexpected jsonl candidates: %+v", cands)
 	}
 
-	// Incremental read after line 1
+	// Incremental read after line 1.
 	batch, err := reader.LoadMessages(ctx, cands[0].Ref, 1, 0)
 	if err != nil {
 		t.Fatalf("LoadMessages jsonl: %v", err)
@@ -343,7 +349,7 @@ func TestJSONLReaderScanAndLoadMessages(t *testing.T) {
 		t.Fatalf("jsonl anchor failed guard validation: %v", err)
 	}
 
-	// Since filter excludes older file
+	// Since filter excludes older file.
 	older, err := reader.ScanCandidates(ctx, 1796390000000)
 	if err != nil {
 		t.Fatal(err)
@@ -354,28 +360,29 @@ func TestJSONLReaderScanAndLoadMessages(t *testing.T) {
 }
 
 func TestJSONLReaderPartialLineCorruptIsolationAndEscapedLocator(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	sub := filepath.Join(dir, "my notes")
 	if err := os.MkdirAll(sub, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	// 1. File with spaces/brackets/commas in path + corrupt middle line + unterminated trailing half-line!
+	// 1. File with spaces/brackets/commas in path + corrupt middle line + unterminated trailing half-line.
 	spacedPath := filepath.Join(sub, "chat [1], draft.jsonl")
 	spacedContent := `{"role":"user","text":"定下来用方案 B","time":1796382000000}` + "\n" +
 		`{corrupt json line` + "\n" +
 		`{"role":"assistant","text":"收到","time":1796382060000}` + "\n" +
-		`{"role":"user","text":"half written line without newline` // no trailing \n!
+		`{"role":"user","text":"half written line without newline` // no trailing \n
 	if err := os.WriteFile(spacedPath, []byte(spacedContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// 2. Completely corrupted JSONL file must NOT fail ScanCandidates or block other files!
+	// 2. Completely corrupted JSONL file must NOT fail ScanCandidates or block other files.
 	if err := os.WriteFile(filepath.Join(dir, "broken.jsonl"), []byte("not-json-at-all\n{also-broken\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// 3. Normal healthy file alongside broken files
+	// 3. Normal healthy file alongside broken files.
 	goodContent := `{"role":"user","text":"正常会话文件","time":1796382100000}` + "\n"
 	if err := os.WriteFile(filepath.Join(dir, "good.jsonl"), []byte(goodContent), 0o600); err != nil {
 		t.Fatal(err)
@@ -397,7 +404,7 @@ func TestJSONLReaderPartialLineCorruptIsolationAndEscapedLocator(t *testing.T) {
 		t.Fatalf("expected non-fatal warnings recorded for corrupt lines")
 	}
 
-	// Find the spaced filename candidate and verify LoadMessages + URL-escaped anchor validity
+	// Find the spaced filename candidate and verify LoadMessages + URL-escaped anchor validity.
 	var spacedCand source.SessionCandidate
 	for _, c := range cands {
 		if c.Ref.Locator == "my notes/chat [1], draft.jsonl" {
@@ -426,7 +433,7 @@ func TestJSONLReaderPartialLineCorruptIsolationAndEscapedLocator(t *testing.T) {
 	if err := guard.ValidateAuthorityAnchor(batch.Messages[0].Anchor, false); err != nil {
 		t.Fatalf("escaped jsonl anchor failed guard validation: %v", err)
 	}
-	// Also verify LoadMessages resolves URL-escaped locator cleanly if passed via SessionKey
+	// Also verify LoadMessages resolves URL-escaped locator cleanly if passed via SessionKey.
 	batchByEscaped, err := reader.LoadMessages(ctx, source.SessionRef{
 		SessionKey: "jsonl:my%20notes/chat%20%5B1%5D%2C%20draft.jsonl",
 	}, 0, 0)

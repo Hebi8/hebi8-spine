@@ -2,54 +2,25 @@ package record_test
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/record"
+	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 	"github.com/Hebi8/hebi8-spine/internal/store"
-	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
-
-func setupRecordFixture(t *testing.T, nowMs int64) (config.Paths, *config.Config, *spine.Reader) {
-	t.Helper()
-	base := t.TempDir()
-	paths := config.Paths{
-		ConfigDir: filepath.Join(base, "config"),
-		DataDir:   filepath.Join(base, "data"),
-		CacheDir:  filepath.Join(base, "cache"),
-	}
-	cfg := config.DefaultConfig(config.ProfileCompanion)
-	cfg.NodeID = "node0123456789ab"
-	cfg.NodeName = "desk"
-	cfg.Sync.Transport = config.SyncTransportNone
-
-	w, err := store.OpenWriter(context.Background(), paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Init(context.Background(), cfg, "", nowMs); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.ExportSnapshot(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	_ = w.Close()
-
-	reader := spine.NewReader(paths, cfg)
-	t.Cleanup(func() { reader.Close() })
-	return paths, cfg, reader
-}
 
 func TestExecuteAggregatesMultipleValidationErrors(t *testing.T) {
 	t.Parallel()
 	nowMs := time.Now().UnixMilli()
-	paths, cfg, reader := setupRecordFixture(t, nowMs)
+	env := spinetest.NewEnv(t, spinetest.WithNode("node0123456789ab", "desk"), spinetest.WithNowMs(nowMs))
+	env.SeedAndExport(nil)
+	paths, cfg, reader := env.Paths, env.Config, env.Reader()
 
 	t.Run("note_aggregates_all_quota_and_secret_violations", func(t *testing.T) {
 		_, err := record.Execute(context.Background(), paths, cfg, reader, record.Request{
@@ -204,33 +175,11 @@ func TestExecuteAggregatesMultipleValidationErrors(t *testing.T) {
 
 func TestProposalApproveForegroundPreCheck(t *testing.T) {
 	t.Parallel()
-	ctx := context.Background()
+	ctx := t.Context()
 	nowMs := int64(1797000000000)
-	paths, cfg, reader := setupRecordFixture(t, nowMs)
-	cfg.Quotas.ProposalPendingMaxCount = 10
-
-	// Seed active redlines totaling 220 CJK tokens (leaving only 30 tokens of the 250-token budget).
-	w, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tx, err := w.DB().BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for i := range 2 {
-		if _, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
-			SlotKey:         fmt.Sprintf("rl:base-%d", i),
-			Domain:          "work",
-			Category:        "redline",
-			ScopeFilter:     "*",
-			Statement:       strings.Repeat("规", 110),
-			AuthorityAnchor: "cli://desk@t1796999000000",
-			DecidedAt:       nowMs - 5000,
-		}); err != nil {
-			t.Fatal(err)
-		}
-	}
+	env := spinetest.NewEnv(t, spinetest.WithNode("node0123456789ab", "desk"), spinetest.WithNowMs(nowMs))
+	env.Config.Quotas.ProposalPendingMaxCount = 10
+	paths, cfg := env.Paths, env.Config
 
 	marshalRule := func(cat, scope, stmt string) string {
 		b, err := json.Marshal(store.RulePayload{
@@ -245,61 +194,75 @@ func TestProposalApproveForegroundPreCheck(t *testing.T) {
 	}
 
 	propCreated := nowMs - 2000
-	overBudgetID, err := store.InsertProposal(ctx, tx, cfg, store.ProposalInput{
-		ID: "prop_over_budget", Domain: "work", Kind: "rule_add", Reason: "stable_pattern",
-		TargetKey: "rl:too-big", Summary: "exceeds redline budget",
-		PayloadJSON: marshalRule("redline", "*", strings.Repeat("超", 40)),
-		Anchors:     []string{"cli://desk@t1796999000001"}, CreatedAt: propCreated,
+	var overBudgetID, withinBudgetID, updateOverID, alreadyResolvedID, lifeProposalID string
+
+	// Seed active redlines totaling 220 CJK tokens (leaving only 30 tokens of the 250-token budget).
+	env.SeedAndExport(func(tx *sql.Tx) {
+		for i := range 2 {
+			if _, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
+				SlotKey:         fmt.Sprintf("rl:base-%d", i),
+				Domain:          "work",
+				Category:        "redline",
+				ScopeFilter:     "*",
+				Statement:       strings.Repeat("规", 110),
+				AuthorityAnchor: "cli://desk@t1796999000000",
+				DecidedAt:       nowMs - 5000,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		var err error
+		overBudgetID, err = store.InsertProposal(ctx, tx, cfg, store.ProposalInput{
+			ID: "prop_over_budget", Domain: "work", Kind: "rule_add", Reason: "stable_pattern",
+			TargetKey: "rl:too-big", Summary: "exceeds redline budget",
+			PayloadJSON: marshalRule("redline", "*", strings.Repeat("超", 40)),
+			Anchors:     []string{"cli://desk@t1796999000001"}, CreatedAt: propCreated,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		withinBudgetID, err = store.InsertProposal(ctx, tx, cfg, store.ProposalInput{
+			ID: "prop_within_budget", Domain: "work", Kind: "rule_add", Reason: "stable_pattern",
+			TargetKey: "rl:small-ok", Summary: "fits redline budget",
+			PayloadJSON: marshalRule("redline", "*", strings.Repeat("小", 20)),
+			Anchors:     []string{"cli://desk@t1796999000002"}, CreatedAt: propCreated,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		updateOverID, err = store.InsertProposal(ctx, tx, cfg, store.ProposalInput{
+			ID: "prop_update_over", Domain: "work", Kind: "rule_update", Reason: "stable_pattern",
+			TargetKey: "rl:base-0", Summary: "update pushes over budget",
+			PayloadJSON: marshalRule("redline", "*", strings.Repeat("改", 145)),
+			Anchors:     []string{"cli://desk@t1796999000003"}, CreatedAt: propCreated,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		alreadyResolvedID, err = store.InsertProposal(ctx, tx, cfg, store.ProposalInput{
+			ID: "prop_already_done", Domain: "work", Kind: "manual_tune", Reason: "stable_pattern",
+			TargetKey: "cfg:tune", Summary: "already resolved",
+			PayloadJSON: `{}`,
+			Anchors:     []string{"cli://desk@t1796999000004"}, CreatedAt: propCreated,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.ResolveProposal(ctx, tx, cfg, alreadyResolvedID, "reject", propCreated, "no", "cli://desk@t1796999000005", nowMs-1000); err != nil {
+			t.Fatal(err)
+		}
+		lifeProposalID, err = store.InsertProposal(ctx, tx, cfg, store.ProposalInput{
+			ID: "prop_life_hidden", Domain: "life", Kind: "manual_tune", Reason: "stable_pattern",
+			TargetKey: "cfg:life", Summary: "life-only proposal",
+			PayloadJSON: `{}`,
+			Anchors:     []string{"cli://desk@t1796999000006"}, CreatedAt: propCreated,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	withinBudgetID, err := store.InsertProposal(ctx, tx, cfg, store.ProposalInput{
-		ID: "prop_within_budget", Domain: "work", Kind: "rule_add", Reason: "stable_pattern",
-		TargetKey: "rl:small-ok", Summary: "fits redline budget",
-		PayloadJSON: marshalRule("redline", "*", strings.Repeat("小", 20)),
-		Anchors:     []string{"cli://desk@t1796999000002"}, CreatedAt: propCreated,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	updateOverID, err := store.InsertProposal(ctx, tx, cfg, store.ProposalInput{
-		ID: "prop_update_over", Domain: "work", Kind: "rule_update", Reason: "stable_pattern",
-		TargetKey: "rl:base-0", Summary: "update pushes over budget",
-		PayloadJSON: marshalRule("redline", "*", strings.Repeat("改", 145)),
-		Anchors:     []string{"cli://desk@t1796999000003"}, CreatedAt: propCreated,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	alreadyResolvedID, err := store.InsertProposal(ctx, tx, cfg, store.ProposalInput{
-		ID: "prop_already_done", Domain: "work", Kind: "manual_tune", Reason: "stable_pattern",
-		TargetKey: "cfg:tune", Summary: "already resolved",
-		PayloadJSON: `{}`,
-		Anchors:     []string{"cli://desk@t1796999000004"}, CreatedAt: propCreated,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := store.ResolveProposal(ctx, tx, cfg, alreadyResolvedID, "reject", propCreated, "no", "cli://desk@t1796999000005", nowMs-1000); err != nil {
-		t.Fatal(err)
-	}
-	lifeProposalID, err := store.InsertProposal(ctx, tx, cfg, store.ProposalInput{
-		ID: "prop_life_hidden", Domain: "life", Kind: "manual_tune", Reason: "stable_pattern",
-		TargetKey: "cfg:life", Summary: "life-only proposal",
-		PayloadJSON: `{}`,
-		Anchors:     []string{"cli://desk@t1796999000006"}, CreatedAt: propCreated,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.ExportSnapshot(ctx); err != nil {
-		t.Fatal(err)
-	}
-	_ = w.Close()
+	reader := env.Reader()
 
 	// 1. Over-budget rule_add approval MUST fail immediately without queueing.
 	if _, err := record.Execute(ctx, paths, cfg, reader, record.Request{

@@ -18,6 +18,7 @@ import (
 )
 
 func TestPasskeyRegistrationAndApproval(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -125,6 +126,7 @@ func TestPasskeyRegistrationAndApproval(t *testing.T) {
 }
 
 func TestPasskeyRegChallengesBoundedAt256(t *testing.T) {
+	t.Parallel()
 	f := setup(t)
 	now := time.Now()
 	f.auth.mu.Lock()

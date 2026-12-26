@@ -1,13 +1,9 @@
 package main
 
 import (
-	"bytes"
-	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,31 +11,13 @@ import (
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/guard"
-	"github.com/Hebi8/hebi8-spine/internal/store"
 )
 
 func TestCLIEndToEndWorkflow(t *testing.T) {
-	base := t.TempDir()
-	t.Setenv("HOME", base)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg-cfg"))
-	t.Setenv("H8S_CONFIG_DIR", filepath.Join(base, "config"))
-	t.Setenv("H8S_DATA_DIR", filepath.Join(base, "data"))
-	t.Setenv("H8S_CACHE_DIR", filepath.Join(base, "cache"))
-	t.Setenv("HEBI8XC_DIR", filepath.Join(base, "nonexistent-h8c"))
-	t.Setenv("H8S_SYNC_URL", "")
-	t.Setenv("H8S_MODE", "")
-	t.Setenv("H8S_SCOPE", "")
-	t.Setenv("H8S_DOMAIN", "")
+	h := newCLIHarness(t)
 
-	ctx := context.Background()
-	execCLI := func(stdin string, args ...string) (string, error) {
-		var out, errBuf bytes.Buffer
-		err := run(ctx, args, strings.NewReader(stdin), &out, &errBuf)
-		return out.String(), err
-	}
-
-	// 1. init (craft with empty root -> preserves root.md uninitialized)
-	out, err := execCLI("", "init", "--type", "companion", "--root", "从真实协作中沉淀判断。", "--node-id", "desk0001", "--node-name", "desk", "--sync-transport", "local")
+	// 1. init (companion with root)
+	out, err := h.Run("init", "--type", "companion", "--root", "从真实协作中沉淀判断。", "--node-id", "desk0001", "--node-name", "desk", "--sync-transport", "local")
 	if err != nil {
 		t.Fatalf("init: %v", err)
 	}
@@ -48,49 +26,49 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	}
 
 	// 2. record rule + handoff + note with --apply
-	if out, err := execCLI("", "record", "rule",
+	if out, err := h.Run("record", "rule",
 		"--slot-key", "rl:no-push", "--category", "redline", "--domain", "work",
 		"--statement", "未经确认禁止推送远端", "--apply"); err != nil {
 		t.Fatalf("record rule: %v", err)
 	} else if !strings.HasPrefix(out, "applied rule ") {
 		t.Fatalf("missing applied receipt: %s", out)
 	}
-	if _, err := execCLI("", "record", "note",
+	if _, err := h.Run("record", "note",
 		"--scope", "repo:acme/sync-bus", "--domain", "work",
 		"--title", "单写者纪律", "--decision", "所有写操作经单写者锁串行化", "--apply"); err != nil {
 		t.Fatalf("record note: %v", err)
 	}
-	if _, err := execCLI("", "record", "handoff",
+	if _, err := h.Run("record", "handoff",
 		"--work-key", "wk:phase1", "--scope", "repo:acme/sync-bus", "--domain", "work",
 		"--summary", "Phase 1 M1 核心编码中", "--next-step", "跑全量单测", "--apply"); err != nil {
 		t.Fatalf("record handoff: %v", err)
 	}
 
 	// 3. core edit rejects root.md, succeeds on self.md via --file
-	selfFile := filepath.Join(base, "self.md")
+	selfFile := filepath.Join(h.Root, "self.md")
 	if err := os.WriteFile(selfFile, []byte("- 保持直接说清结构取舍，不堆防御包装。\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := execCLI("", "core", "edit", "--target", "root.md", "--file", selfFile); err == nil {
+	if _, err := h.Run("core", "edit", "--target", "root.md", "--file", selfFile); err == nil {
 		t.Fatalf("core edit on root.md must fail")
 	}
-	if _, err := execCLI("", "core", "edit", "--target", "self.md", "--file", selfFile); err != nil {
+	if _, err := h.Run("core", "edit", "--target", "self.md", "--file", selfFile); err != nil {
 		t.Fatalf("core edit self.md: %v", err)
 	}
-	exported, err := execCLI("", "core", "export", "--target", "self.md")
+	exported, err := h.Run("core", "export", "--target", "self.md")
 	if err != nil || !strings.Contains(exported, "保持直接说清结构取舍") {
 		t.Fatalf("core export self.md failed: out=%q err=%v", exported, err)
 	}
 
 	// 4. open (xml and json)
-	openXML, err := execCLI("", "open", "--scope", "repo:acme/sync-bus", "--format", "xml")
+	openXML, err := h.Run("open", "--scope", "repo:acme/sync-bus", "--format", "xml")
 	if err != nil {
 		t.Fatalf("open xml: %v", err)
 	}
 	if !strings.Contains(openXML, "从真实协作中沉淀判断") || !strings.Contains(openXML, "未经确认禁止推送远端") || !strings.Contains(openXML, "单写者纪律") {
 		t.Fatalf("open xml missing expected sections:\n%s", openXML)
 	}
-	openJSON, err := execCLI("", "open", "--scope", "repo:acme/sync-bus", "--format", "json")
+	openJSON, err := h.Run("open", "--scope", "repo:acme/sync-bus", "--format", "json")
 	if err != nil {
 		t.Fatalf("open json: %v", err)
 	}
@@ -99,8 +77,8 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("open json invalid: %v", err)
 	}
 
-	// 5. recall with positional query before flags!
-	recOut, err := execCLI("", "recall", "单写者", "--scope", "repo:acme/sync-bus", "--json")
+	// 5. recall with positional query before flags
+	recOut, err := h.Run("recall", "单写者", "--scope", "repo:acme/sync-bus", "--json")
 	if err != nil {
 		t.Fatalf("recall: %v", err)
 	}
@@ -109,18 +87,18 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 	}
 
 	// 6. import JSONL file
-	seedPath := filepath.Join(base, "seed.jsonl")
+	seedPath := filepath.Join(h.Root, "seed.jsonl")
 	seedLine := `{"kind":"rule","slot_key":"lex:sp","domain":"work","category":"lexicon","statement":"脊椎=hebi8-spine","authority_anchor":"legacy://seed.jsonl#L1","decided_at":1796382000000}` + "\n"
 	if err := os.WriteFile(seedPath, []byte(seedLine), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	impOut, err := execCLI("", "import", seedPath)
+	impOut, err := h.Run("import", seedPath)
 	if err != nil || !strings.Contains(impOut, "rules=1") {
 		t.Fatalf("import failed: out=%q err=%v", impOut, err)
 	}
 
 	// 7. status --json
-	statusOut, err := execCLI("", "status", "--json")
+	statusOut, err := h.Run("status", "--json")
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}
@@ -131,29 +109,15 @@ func TestCLIEndToEndWorkflow(t *testing.T) {
 }
 
 func TestInitPreservesExistingConfigAndValidatesDBFirst(t *testing.T) {
-	base := t.TempDir()
-	cfgDir := filepath.Join(base, "config")
-	t.Setenv("HOME", base)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg-cfg"))
-	t.Setenv("H8S_CONFIG_DIR", cfgDir)
-	t.Setenv("H8S_DATA_DIR", filepath.Join(base, "data"))
-	t.Setenv("H8S_CACHE_DIR", filepath.Join(base, "cache"))
-	t.Setenv("HEBI8XC_DIR", filepath.Join(base, "nonexistent-h8c"))
-
-	ctx := context.Background()
-	execCLI := func(args ...string) (string, error) {
-		var out, errBuf bytes.Buffer
-		err := run(ctx, args, strings.NewReader(""), &out, &errBuf)
-		return out.String(), err
-	}
+	h := newCLIHarness(t)
 
 	// 1. Initial craft setup (no root.md)
-	if _, err := execCLI("init", "--type", "craft", "--timezone", "Asia/Tokyo", "--node-id", "desk01", "--node-name", "desk"); err != nil {
+	if _, err := h.Run("init", "--type", "craft", "--timezone", "Asia/Tokyo", "--node-id", "desk01", "--node-name", "desk"); err != nil {
 		t.Fatalf("initial craft init: %v", err)
 	}
 
 	// 2. Customize config.json with custom domains, path_rules, domain_routes, llm, and sync settings.
-	cfgPath := filepath.Join(cfgDir, "config.json")
+	cfgPath := h.Paths.ConfigFile()
 	rawBytes, err := os.ReadFile(cfgPath)
 	if err != nil {
 		t.Fatal(err)
@@ -170,8 +134,8 @@ func TestInitPreservesExistingConfigAndValidatesDBFirst(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 3. Upgrade craft -> companion and set one-time root.md: MUST preserve all custom config fields!
-	if _, err := execCLI("init", "--type", "companion", "--root", "升级为完整跨壳主体后的起点。"); err != nil {
+	// 3. Upgrade craft -> companion and set one-time root.md: must preserve all custom config fields.
+	if _, err := h.Run("init", "--type", "companion", "--root", "升级为完整跨壳主体后的起点。"); err != nil {
 		t.Fatalf("upgrade init: %v", err)
 	}
 	upgradedBytes, err := os.ReadFile(cfgPath)
@@ -191,8 +155,8 @@ func TestInitPreservesExistingConfigAndValidatesDBFirst(t *testing.T) {
 		t.Fatalf("re-running init clobbered user custom config fields:\n%s", string(upgradedBytes))
 	}
 
-	// 4. Attempting a second --root with --type craft MUST fail in DB and leave config.json UNTOUCHED ("companion")!
-	if _, err := execCLI("init", "--type", "craft", "--root", "企图篡改起点"); err == nil {
+	// 4. Attempting a second --root with --type craft must fail in DB and leave config.json untouched ("companion").
+	if _, err := h.Run("init", "--type", "craft", "--root", "企图篡改起点"); err == nil {
 		t.Fatalf("expected second --root init to fail on immutable root.md")
 	}
 	afterFailBytes, err := os.ReadFile(cfgPath)
@@ -209,37 +173,18 @@ func TestInitPreservesExistingConfigAndValidatesDBFirst(t *testing.T) {
 }
 
 func TestCLICompileJSONLAndStdioSyncEndToEnd(t *testing.T) {
-	base := t.TempDir()
-	cfgDir := filepath.Join(base, "config")
-	dataDir := filepath.Join(base, "data")
-	cacheDir := filepath.Join(base, "cache")
-	jsonlDir := filepath.Join(base, "transcripts")
+	h := newCLIHarness(t)
+	jsonlDir := filepath.Join(h.Root, "transcripts")
 	if err := os.MkdirAll(jsonlDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 
-	t.Setenv("HOME", base)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg-cfg"))
-	t.Setenv("H8S_CONFIG_DIR", cfgDir)
-	t.Setenv("H8S_DATA_DIR", dataDir)
-	t.Setenv("H8S_CACHE_DIR", cacheDir)
-	t.Setenv("HEBI8XC_DIR", filepath.Join(base, "nonexistent-h8c"))
-	t.Setenv("H8S_SYNC_URL", "")
-	t.Setenv("H8S_MODE", "")
-
-	ctx := context.Background()
-	execCLI := func(stdin string, args ...string) (string, error) {
-		var out, errBuf bytes.Buffer
-		err := run(ctx, args, strings.NewReader(stdin), &out, &errBuf)
-		return out.String(), err
-	}
-
-	if _, err := execCLI("", "init", "--type", "companion", "--timezone", "UTC", "--node-id", "hub01", "--node-name", "hub"); err != nil {
+	if _, err := h.Run("init", "--type", "companion", "--timezone", "UTC", "--node-id", "hub01", "--node-name", "hub"); err != nil {
 		t.Fatalf("init: %v", err)
 	}
 
 	// Write fake exec wrapper that handles both extract_episode and fold_trunk.
-	wrapper := filepath.Join(base, "llm-wrapper.sh")
+	wrapper := filepath.Join(h.Root, "llm-wrapper.sh")
 	wrapperBody := `#!/bin/sh
 REQ=$(cat)
 case "$REQ" in
@@ -255,15 +200,15 @@ esac
 		t.Fatal(err)
 	}
 
-	// Write a JSONL transcript
+	// Write a JSONL transcript.
 	transcript := `{"role":"user","text":"定下来采用纯 Go 零 CGO 实现 M2 编译与同步，不要依赖外挂数据库插件。","time":1796382000000,"scope":"repo:acme/sync-bus"}` + "\n" +
 		`{"role":"assistant","text":"收到，已按纯 Go 方案执行。","time":1796382060000}` + "\n"
 	if err := os.WriteFile(filepath.Join(jsonlDir, "s1.jsonl"), []byte(transcript), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Patch config.json with source=jsonl and llm=exec
-	cfgPath := filepath.Join(cfgDir, "config.json")
+	// Patch config.json with source=jsonl and llm=exec.
+	cfgPath := h.Paths.ConfigFile()
 	rawCfg, err := os.ReadFile(cfgPath)
 	if err != nil {
 		t.Fatal(err)
@@ -279,8 +224,8 @@ esac
 		t.Fatal(err)
 	}
 
-	// 1. Run `h8s compile --ignore-quiet-window --json`
-	compOut, err := execCLI("", "compile", "--ignore-quiet-window", "--json")
+	// 1. Run `h8s compile --ignore-quiet-window --json`.
+	compOut, err := h.Run("compile", "--ignore-quiet-window", "--json")
 	if err != nil {
 		t.Fatalf("h8s compile: %v", err)
 	}
@@ -291,17 +236,16 @@ esac
 	if compRes["episodes_compiled"] != float64(1) || compRes["notes_inserted"] != float64(1) || compRes["trunk_l0_folded"] != float64(1) {
 		t.Fatalf("unexpected compile result: %+v", compRes)
 	}
-
 	if compRes["stage2_triggered"] != false || compRes["stage2_items_stripped"] != float64(0) {
 		t.Fatalf("missing stage 2 diagnostics: %+v", compRes)
 	}
-	summary, err := execCLI("", "compile", "--stage0-only")
+	summary, err := h.Run("compile", "--stage0-only")
 	if err != nil || !strings.Contains(summary, "stage2(triggered=false") {
 		t.Fatalf("compile summary: %s (%v)", summary, err)
 	}
 
-	// 2. Run `h8s stdio-sync` over stdin/stdout
-	syncOut, err := execCLI(`{"client_epoch":"","client_rev":0,"ops":[]}`, "stdio-sync")
+	// 2. Run `h8s stdio-sync` over stdin/stdout.
+	syncOut, err := h.RunWithStdin(`{"client_epoch":"","client_rev":0,"ops":[]}`, "stdio-sync")
 	if err != nil {
 		t.Fatalf("h8s stdio-sync: %v", err)
 	}
@@ -314,75 +258,10 @@ esac
 	}
 }
 
-func setupIsolatedCLIEnv(t *testing.T) (config.Paths, func(args ...string) (string, error)) {
-	t.Helper()
-	base := t.TempDir()
-	cfgDir := filepath.Join(base, "config")
-	dataDir := filepath.Join(base, "data")
-	cacheDir := filepath.Join(base, "cache")
-	t.Setenv("HOME", base)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "xdg-cfg"))
-	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "xdg-data"))
-	t.Setenv("XDG_CACHE_HOME", filepath.Join(base, "xdg-cache"))
-	t.Setenv("H8S_CONFIG_DIR", cfgDir)
-	t.Setenv("H8S_DATA_DIR", dataDir)
-	t.Setenv("H8S_CACHE_DIR", cacheDir)
-	t.Setenv("HEBI8XC_DIR", filepath.Join(base, "nonexistent-h8c"))
-	t.Setenv("H8S_SYNC_URL", "")
-	t.Setenv("H8S_MODE", "")
-	t.Setenv("H8S_SCOPE", "")
-	t.Setenv("H8S_DOMAIN", "")
-
-	paths := config.Paths{
-		ConfigDir: cfgDir,
-		DataDir:   dataDir,
-		CacheDir:  cacheDir,
-	}
-	ctx := context.Background()
-	execCLI := func(args ...string) (string, error) {
-		var out, errBuf bytes.Buffer
-		err := run(ctx, args, strings.NewReader(""), &out, &errBuf)
-		return out.String(), err
-	}
-	return paths, execCLI
-}
-
-func assertNoH8SDirsCreated(t *testing.T, paths config.Paths) {
-	t.Helper()
-	for _, dir := range []string{paths.ConfigDir, paths.DataDir, paths.CacheDir} {
-		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected %s not to exist (zero side effects), stat err=%v", dir, err)
-		}
-	}
-}
-
-func readRootState(t *testing.T, paths config.Paths) (rootContent string, hasRoot bool, rootSHA string, hasSHA bool) {
-	t.Helper()
-	ctx := context.Background()
-	w, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatalf("OpenWriter: %v", err)
-	}
-	defer w.Close()
-
-	err = w.DB().QueryRowContext(ctx, `SELECT content FROM core_files WHERE name = 'root.md'`).Scan(&rootContent)
-	if err == nil {
-		hasRoot = true
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("query core_files root.md: %v", err)
-	}
-
-	rootSHA, hasSHA, err = w.GetMeta(ctx, "root_sha256")
-	if err != nil {
-		t.Fatalf("GetMeta root_sha256: %v", err)
-	}
-	return rootContent, hasRoot, rootSHA, hasSHA
-}
-
 func TestInitListPresetsZeroSideEffects(t *testing.T) {
-	paths, execCLI := setupIsolatedCLIEnv(t)
+	h := newCLIHarness(t)
 
-	out, err := execCLI("init", "--list-presets")
+	out, err := h.Run("init", "--list-presets")
 	if err != nil {
 		t.Fatalf("init --list-presets: %v", err)
 	}
@@ -401,16 +280,16 @@ func TestInitListPresetsZeroSideEffects(t *testing.T) {
 			}
 		}
 	}
-	assertNoH8SDirsCreated(t, paths)
+	h.AssertNoDirsCreated()
 }
 
 func TestInitPresetsProfilesImmutabilityAndOpening(t *testing.T) {
 	for _, p := range config.ListRootPresets() {
 		p := p
 		t.Run("fresh_"+p.Slug, func(t *testing.T) {
-			paths, execCLI := setupIsolatedCLIEnv(t)
+			h := newCLIHarness(t)
 
-			out, err := execCLI("init", "--preset", p.Slug, "--node-id", "desk01", "--node-name", "desk")
+			out, err := h.Run("init", "--preset", p.Slug, "--node-id", "desk01", "--node-name", "desk")
 			if err != nil {
 				t.Fatalf("init --preset %s: %v", p.Slug, err)
 			}
@@ -418,7 +297,7 @@ func TestInitPresetsProfilesImmutabilityAndOpening(t *testing.T) {
 				t.Fatalf("unexpected init output: %s", out)
 			}
 
-			cfg, err := config.Load(paths.ConfigFile())
+			cfg, err := config.Load(h.Paths.ConfigFile())
 			if err != nil {
 				t.Fatalf("load config: %v", err)
 			}
@@ -432,7 +311,7 @@ func TestInitPresetsProfilesImmutabilityAndOpening(t *testing.T) {
 				t.Fatalf("config switches mismatch for preset %s: got %+v, want profile %s", p.Slug, cfg, p.RecommendedProfile)
 			}
 
-			gotRoot, hasRoot, gotSHA, hasSHA := readRootState(t, paths)
+			gotRoot, hasRoot, gotSHA, hasSHA := h.ReadRootState()
 			wantSum := sha256.Sum256([]byte(p.RootContent))
 			wantSHA := hex.EncodeToString(wantSum[:])
 			if !hasRoot || gotRoot != p.RootContent {
@@ -443,17 +322,17 @@ func TestInitPresetsProfilesImmutabilityAndOpening(t *testing.T) {
 			}
 
 			// Immutable trigger rejects rewriting with a different --root or --preset and keeps config.json intact.
-			if _, err := execCLI("init", "--type", "custom", "--root", "尝试覆盖不可变起点"); err == nil {
+			if _, err := h.Run("init", "--type", "custom", "--root", "尝试覆盖不可变起点"); err == nil {
 				t.Fatalf("expected second --root init to be rejected by immutable trigger")
 			}
 			otherSlug := "sparring"
 			if p.Slug == "sparring" {
 				otherSlug = "explorer"
 			}
-			if _, err := execCLI("init", "--preset", otherSlug); err == nil {
+			if _, err := h.Run("init", "--preset", otherSlug); err == nil {
 				t.Fatalf("expected second --preset init to be rejected by immutable trigger")
 			}
-			afterCfg, err := config.Load(paths.ConfigFile())
+			afterCfg, err := config.Load(h.Paths.ConfigFile())
 			if err != nil {
 				t.Fatalf("reload config after failed init: %v", err)
 			}
@@ -462,7 +341,7 @@ func TestInitPresetsProfilesImmutabilityAndOpening(t *testing.T) {
 			}
 
 			if p.RecommendedProfile == config.ProfileCompanion {
-				openXML, err := execCLI("open", "--scope", "workspace:notes", "--format", "xml")
+				openXML, err := h.Run("open", "--scope", "workspace:notes", "--format", "xml")
 				if err != nil {
 					t.Fatalf("h8s open: %v", err)
 				}
@@ -474,14 +353,14 @@ func TestInitPresetsProfilesImmutabilityAndOpening(t *testing.T) {
 	}
 
 	t.Run("upgrade_existing_craft_to_companion_via_preset", func(t *testing.T) {
-		paths, execCLI := setupIsolatedCLIEnv(t)
-		if _, err := execCLI("init", "--type", "craft", "--timezone", "Asia/Tokyo", "--node-id", "desk01", "--node-name", "desk"); err != nil {
+		h := newCLIHarness(t)
+		if _, err := h.Run("init", "--type", "craft", "--timezone", "Asia/Tokyo", "--node-id", "desk01", "--node-name", "desk"); err != nil {
 			t.Fatalf("initial craft init: %v", err)
 		}
-		if _, err := execCLI("init", "--preset", "explorer"); err != nil {
+		if _, err := h.Run("init", "--preset", "explorer"); err != nil {
 			t.Fatalf("upgrade via --preset explorer: %v", err)
 		}
-		cfg, err := config.Load(paths.ConfigFile())
+		cfg, err := config.Load(h.Paths.ConfigFile())
 		if err != nil {
 			t.Fatalf("load upgraded config: %v", err)
 		}
@@ -489,21 +368,21 @@ func TestInitPresetsProfilesImmutabilityAndOpening(t *testing.T) {
 			t.Fatalf("unexpected upgraded config: %+v", cfg)
 		}
 		explorer, _ := config.LookupRootPreset("explorer")
-		gotRoot, hasRoot, _, hasSHA := readRootState(t, paths)
+		gotRoot, hasRoot, _, hasSHA := h.ReadRootState()
 		if !hasRoot || !hasSHA || gotRoot != explorer.RootContent {
 			t.Fatalf("upgraded root.md mismatch: hasRoot=%v hasSHA=%v got=%q", hasRoot, hasSHA, gotRoot)
 		}
 	})
 
 	t.Run("upgrade_existing_companion_to_craft_via_preset", func(t *testing.T) {
-		paths, execCLI := setupIsolatedCLIEnv(t)
-		if _, err := execCLI("init", "--type", "companion", "--timezone", "Asia/Tokyo", "--node-id", "desk01", "--node-name", "desk"); err != nil {
+		h := newCLIHarness(t)
+		if _, err := h.Run("init", "--type", "companion", "--timezone", "Asia/Tokyo", "--node-id", "desk01", "--node-name", "desk"); err != nil {
 			t.Fatalf("initial blank companion init: %v", err)
 		}
-		if _, err := execCLI("init", "--preset", "craftsman"); err != nil {
+		if _, err := h.Run("init", "--preset", "craftsman"); err != nil {
 			t.Fatalf("switch via --preset craftsman: %v", err)
 		}
-		cfg, err := config.Load(paths.ConfigFile())
+		cfg, err := config.Load(h.Paths.ConfigFile())
 		if err != nil {
 			t.Fatalf("load config: %v", err)
 		}
@@ -515,11 +394,11 @@ func TestInitPresetsProfilesImmutabilityAndOpening(t *testing.T) {
 
 func TestInitPresetExplicitTypeOverride(t *testing.T) {
 	t.Run("explorer_with_explicit_craft", func(t *testing.T) {
-		paths, execCLI := setupIsolatedCLIEnv(t)
-		if _, err := execCLI("init", "--preset", "explorer", "--type", "craft"); err != nil {
+		h := newCLIHarness(t)
+		if _, err := h.Run("init", "--preset", "explorer", "--type", "craft"); err != nil {
 			t.Fatalf("init --preset explorer --type craft: %v", err)
 		}
-		cfg, err := config.Load(paths.ConfigFile())
+		cfg, err := config.Load(h.Paths.ConfigFile())
 		if err != nil {
 			t.Fatalf("load config: %v", err)
 		}
@@ -527,18 +406,18 @@ func TestInitPresetExplicitTypeOverride(t *testing.T) {
 			t.Fatalf("expected explicit --type craft to override preset default: %+v", cfg)
 		}
 		explorer, _ := config.LookupRootPreset("explorer")
-		gotRoot, hasRoot, _, hasSHA := readRootState(t, paths)
+		gotRoot, hasRoot, _, hasSHA := h.ReadRootState()
 		if !hasRoot || !hasSHA || gotRoot != explorer.RootContent {
 			t.Fatalf("root.md mismatch: hasRoot=%v hasSHA=%v got=%q", hasRoot, hasSHA, gotRoot)
 		}
 	})
 
 	t.Run("craftsman_with_explicit_companion", func(t *testing.T) {
-		paths, execCLI := setupIsolatedCLIEnv(t)
-		if _, err := execCLI("init", "--preset", "craftsman", "--type", "companion"); err != nil {
+		h := newCLIHarness(t)
+		if _, err := h.Run("init", "--preset", "craftsman", "--type", "companion"); err != nil {
 			t.Fatalf("init --preset craftsman --type companion: %v", err)
 		}
-		cfg, err := config.Load(paths.ConfigFile())
+		cfg, err := config.Load(h.Paths.ConfigFile())
 		if err != nil {
 			t.Fatalf("load config: %v", err)
 		}
@@ -546,7 +425,7 @@ func TestInitPresetExplicitTypeOverride(t *testing.T) {
 			t.Fatalf("expected explicit --type companion to override preset default: %+v", cfg)
 		}
 		craftsman, _ := config.LookupRootPreset("craftsman")
-		openXML, err := execCLI("open", "--scope", "workspace:notes", "--format", "xml")
+		openXML, err := h.Run("open", "--scope", "workspace:notes", "--format", "xml")
 		if err != nil {
 			t.Fatalf("h8s open: %v", err)
 		}
@@ -592,15 +471,15 @@ func TestInitPresetErrorsZeroSideEffects(t *testing.T) {
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			paths, execCLI := setupIsolatedCLIEnv(t)
-			_, err := execCLI(tc.args...)
+			h := newCLIHarness(t)
+			_, err := h.Run(tc.args...)
 			if err == nil {
 				t.Fatalf("expected error for args %v, got nil", tc.args)
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("error %q missing expected substring %q", err.Error(), tc.wantErr)
 			}
-			assertNoH8SDirsCreated(t, paths)
+			h.AssertNoDirsCreated()
 		})
 	}
 }
@@ -617,18 +496,18 @@ func TestInitDefaultLeavesRootBlank(t *testing.T) {
 	for _, tc := range cases {
 		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			paths, execCLI := setupIsolatedCLIEnv(t)
-			if _, err := execCLI(tc.args...); err != nil {
+			h := newCLIHarness(t)
+			if _, err := h.Run(tc.args...); err != nil {
 				t.Fatalf("init %v: %v", tc.args, err)
 			}
-			_, hasRoot, _, hasSHA := readRootState(t, paths)
+			_, hasRoot, _, hasSHA := h.ReadRootState()
 			if hasRoot {
 				t.Fatalf("expected core_files root.md to remain absent on blank init")
 			}
 			if hasSHA {
 				t.Fatalf("expected meta root_sha256 to remain absent on blank init")
 			}
-			openXML, err := execCLI("open", "--scope", "workspace:notes", "--format", "xml")
+			openXML, err := h.Run("open", "--scope", "workspace:notes", "--format", "xml")
 			if err != nil {
 				t.Fatalf("h8s open: %v", err)
 			}
@@ -640,9 +519,9 @@ func TestInitDefaultLeavesRootBlank(t *testing.T) {
 }
 
 func TestRunMCPRejectsInvalidSessionKeyFlag(t *testing.T) {
-	_, execCLI := setupIsolatedCLIEnv(t)
+	h := newCLIHarness(t)
 	for _, bad := range []string{"nocolon", "claude-code:bad/slash", "claude-code:bad space", "   "} {
-		if _, err := execCLI("mcp", "--session-key", bad); err == nil {
+		if _, err := h.Run("mcp", "--session-key", bad); err == nil {
 			t.Fatalf("expected `h8s mcp --session-key %q` to fail validation", bad)
 		}
 	}

@@ -18,42 +18,52 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/guard"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
+	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 	"github.com/Hebi8/hebi8-spine/internal/store"
 	"github.com/Hebi8/hebi8-spine/internal/syncer"
 	"github.com/Hebi8/hebi8-spine/pkg/opening"
-	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
 
 const extension = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 type fixture struct {
 	*httptest.Server
+	env   *spinetest.Env
+	srv   *server
 	cfg   *config.Config
 	paths config.Paths
 	token string
 }
 
-func bridge(t *testing.T) fixture {
+func bridge(t *testing.T, opts ...spinetest.Option) fixture {
 	t.Helper()
-	dir := t.TempDir()
-	t.Setenv("HOME", dir)
-	t.Setenv("HEBI8XC_DIR", filepath.Join(dir, "external"))
-	paths := config.Paths{ConfigDir: filepath.Join(dir, "config"), DataDir: filepath.Join(dir, "data"), CacheDir: filepath.Join(dir, "cache")}
-	cfg := config.DefaultConfig("companion")
-	cfg.NodeID, cfg.NodeName = "test", "test"
-	if err := config.Save(paths.ConfigFile(), cfg); err != nil {
+	allOpts := append([]spinetest.Option{spinetest.WithNode("test", "test")}, opts...)
+	env := spinetest.NewEnv(t, allOpts...)
+	// Isolate process env before newServer calls config.ResolveNodeIdentity so tests
+	// never probe external host node.json files.
+	t.Setenv("HOME", env.Root)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(env.Root, "xdg-cfg"))
+	t.Setenv("HEBI8XC_DIR", filepath.Join(env.Root, "external"))
+	t.Setenv("H8S_SYNC_URL", "")
+	// Remove pre-created DataDir so read-only tests verify reads create zero side effects.
+	if err := os.RemoveAll(env.Paths.DataDir); err != nil {
 		t.Fatal(err)
 	}
-	token, err := PairingToken(paths.WebTokenFile())
+	if err := config.Save(env.Paths.ConfigFile(), env.Config); err != nil {
+		t.Fatal(err)
+	}
+	token, err := PairingToken(env.Paths.WebTokenFile())
 	if err != nil {
 		t.Fatal(err)
 	}
 	ts := httptest.NewUnstartedServer(nil)
-	s := newServer(paths, cfg, ts.Listener.Addr().String(), token)
+	s := newServer(env.Paths, env.Config, ts.Listener.Addr().String(), token)
+	s.getenv = func(string) string { return "" }
+	s.spawnSyncFn = nil
 	ts.Config.Handler = s
 	ts.Start()
 	t.Cleanup(func() { ts.Close(); s.reader.Close() })
-	return fixture{ts, cfg, paths, token}
+	return fixture{Server: ts, env: env, srv: s, cfg: env.Config, paths: env.Paths, token: token}
 }
 
 func (f fixture) request(t *testing.T, method, path, body string, want int) []byte {
@@ -242,35 +252,21 @@ func TestWebLensUsesSnapshotAndPendingVisibility(t *testing.T) {
 }
 
 func TestInspectorOnlyQueuesEdits(t *testing.T) {
-	f := bridge(t)
-	ctx := t.Context()
-	w, err := store.OpenWriter(ctx, f.paths)
-	if err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now().UnixMilli() - 1000
-	if err := w.Init(ctx, f.cfg, "Immutable", now); err != nil {
-		t.Fatal(err)
-	}
-	tx, err := w.DB().BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, id := range []string{"yes", "no"} {
-		_, err = store.InsertProposal(ctx, tx, f.cfg, store.ProposalInput{ID: id, Domain: "work", Kind: "rule_add", Reason: "stable_pattern", TargetKey: "slot-" + id, Summary: "Keep a clean desk", PayloadJSON: `{"category":"preference","scope_filter":"*","statement":"Keep a clean desk"}`, Anchors: []string{"cli://test@t1"}, CreatedAt: now})
-		if err != nil {
-			t.Fatal(err)
+	f := bridge(t, spinetest.WithRoot("Immutable"), spinetest.WithNowMs(now))
+	ctx := t.Context()
+	f.env.SeedAndExport(func(tx *sql.Tx) {
+		for _, id := range []string{"yes", "no"} {
+			if _, err := store.InsertProposal(ctx, tx, f.cfg, store.ProposalInput{
+				ID: id, Domain: "work", Kind: "rule_add", Reason: "stable_pattern",
+				TargetKey: "slot-" + id, Summary: "Keep a clean desk",
+				PayloadJSON: `{"category":"preference","scope_filter":"*","statement":"Keep a clean desk"}`,
+				Anchors:     []string{"cli://test@t1"}, CreatedAt: now,
+			}); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	if err := tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.ExportSnapshot(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
+	})
 	before, err := os.ReadFile(f.paths.SpineDB())
 	if err != nil {
 		t.Fatal(err)
@@ -373,19 +369,10 @@ func TestInspectorOnlyQueuesEdits(t *testing.T) {
 }
 
 func TestOpeningTiersAndLiveMarker(t *testing.T) {
-	f := bridge(t)
+	now := time.Now().UnixMilli()
+	f := bridge(t, spinetest.WithRoot("Browser root"), spinetest.WithNowMs(now))
 	ctx := t.Context()
-	w, err := store.OpenWriter(ctx, f.paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	if err := w.Init(ctx, f.cfg, "Browser root", time.Now().UnixMilli()); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.ExportSnapshot(ctx); err != nil {
-		t.Fatal(err)
-	}
+	f.env.SeedAndExport(nil)
 	get := func(suffix string) string {
 		t.Helper()
 		var got struct {
@@ -408,9 +395,7 @@ func TestOpeningTiersAndLiveMarker(t *testing.T) {
 	if got := get("?tier=delta"); strings.Contains(got, "Browser root") || !strings.Contains(got, "snapshot rev=") {
 		t.Fatal(got)
 	}
-	reader := spine.NewReader(f.paths, f.cfg)
-	defer reader.Close()
-	st, err := reader.LoadOpeningState(ctx, time.Now().UnixMilli(), "workspace:general")
+	st, err := f.env.Reader().LoadOpeningState(ctx, time.Now().UnixMilli(), "workspace:general")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -438,7 +423,7 @@ func TestOpeningTiersAndLiveMarker(t *testing.T) {
 }
 
 func TestWebReportsRejectionAfterSnapshotPrune(t *testing.T) {
-	f := bridge(t)
+	f := bridge(t, spinetest.WithNowMs(1))
 	res := f.request(t, "PUT", "core", `{"target_file":"self.md","content":"Check the snapshot."}`, 200)
 	var op struct {
 		ID string `json:"op_id"`
@@ -446,27 +431,11 @@ func TestWebReportsRejectionAfterSnapshotPrune(t *testing.T) {
 	if json.Unmarshal(res, &op) != nil || op.ID == "" {
 		t.Fatal("no queue id")
 	}
-	w, err := store.OpenWriter(t.Context(), f.paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	if err := w.Init(t.Context(), f.cfg, "", 1); err != nil {
-		t.Fatal(err)
-	}
-	tx, err := w.DB().BeginTx(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = store.RecordProcessedOp(t.Context(), tx, op.ID, "core_edit", "rejected", "example", 2); err != nil {
-		t.Fatal(err)
-	}
-	if err = tx.Commit(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := w.ExportSnapshot(t.Context()); err != nil {
-		t.Fatal(err)
-	}
+	f.env.SeedAndExport(func(tx *sql.Tx) {
+		if err := store.RecordProcessedOp(t.Context(), tx, op.ID, "core_edit", "rejected", "example", 2); err != nil {
+			t.Fatal(err)
+		}
+	})
 	if _, _, err := outbox.Prune(f.paths.OutboxLock(), f.paths.OutboxFile(), map[string]outbox.ProcessedEntry{op.ID: {Status: "rejected"}}, nil); err != nil {
 		t.Fatal(err)
 	}
