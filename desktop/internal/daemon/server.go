@@ -224,19 +224,34 @@ func (s *Server) ShutdownAndWait() {
 }
 
 func (s *Server) runStartupBootstrap() {
-	if s.disableAutoBootstrap || s.stack == nil || s.stack.IsH8SInstalled() {
+	if s.disableAutoBootstrap || s.stack == nil {
 		return
 	}
-	s.spawnBackground(func(ctx context.Context) {
-		if _, err := s.stack.Install(ctx, stack.InstallRequest{Target: "h8s"}); err != nil && ctx.Err() == nil {
-			log.Printf("daemon: auto-bootstrap h8s: %v", err)
-			return
-		}
-		if ctx.Err() == nil {
-			s.notifyWorkbench("stack")
-			s.notifyWorkbench("spine")
-		}
-	})
+	if !s.stack.IsH8SInstalled() {
+		s.spawnBackground(func(ctx context.Context) {
+			if _, err := s.stack.Install(ctx, stack.InstallRequest{Target: "h8s"}); err != nil && ctx.Err() == nil {
+				log.Printf("daemon: auto-bootstrap h8s: %v", err)
+				return
+			}
+			if ctx.Err() == nil {
+				s.notifyWorkbench("stack")
+				s.notifyWorkbench("spine")
+			}
+		})
+		return
+	}
+	if !s.stack.IsH8SInitialized() {
+		s.spawnBackground(func(ctx context.Context) {
+			if _, err := s.stack.Install(ctx, stack.InstallRequest{Target: "h8s", Action: "init"}); err != nil && ctx.Err() == nil {
+				log.Printf("daemon: auto-init h8s: %v", err)
+				return
+			}
+			if ctx.Err() == nil {
+				s.notifyWorkbench("stack")
+				s.notifyWorkbench("spine")
+			}
+		})
+	}
 }
 
 type fileSig struct {

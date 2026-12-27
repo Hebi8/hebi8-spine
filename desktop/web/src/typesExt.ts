@@ -238,7 +238,7 @@ export interface StackStatusResponse {
 
 export interface StackInstallRequest {
   target: "h8s" | "h8c" | "webchat" | "app" | "all";
-  action?: "start_service";
+  action?: "start_service" | "init";
   force?: boolean;
   version?: string;
 }

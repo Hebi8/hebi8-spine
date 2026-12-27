@@ -168,7 +168,13 @@ func TestLoopbackSecurityAuthAccountsAndRetiredRoutes(t *testing.T) {
 		}
 	}
 
-	// Direct h8s config.json accounts CRUD & lens validation.
+	// Direct h8s config.json accounts CRUD, lens validation, and sibling unknown-field preservation.
+	if err := os.MkdirAll(paths.H8SConfigDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.H8SConfigFile(), []byte(`{"profile":"companion","web_accounts":[{"provider":"claude","account_key":"first","future_ext":{"v":1}}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if res, _ := doJSON(t, client, "PUT", base+"/api/v1/accounts", exResp.SessionToken, base, "", spine.WebAccount{
 		Provider: "gemini", AccountKey: "bad", Scope: "repo:acme/app", Domain: "life",
 	}); res.StatusCode != http.StatusBadRequest {
@@ -180,6 +186,9 @@ func TestLoopbackSecurityAuthAccountsAndRetiredRoutes(t *testing.T) {
 	if resPut.StatusCode != http.StatusOK || !bytes.Contains(bodyPut, []byte(`"u1"`)) {
 		t.Fatalf("PUT accounts=%d %s", resPut.StatusCode, bodyPut)
 	}
+	if cfgRaw, err := os.ReadFile(paths.H8SConfigFile()); err != nil || !bytes.Contains(cfgRaw, []byte(`"future_ext"`)) {
+		t.Fatalf("PUT dropped sibling unknown field: err=%v raw=%s", err, cfgRaw)
+	}
 	resList, bodyList := doJSON(t, client, "GET", base+"/api/v1/accounts", exResp.SessionToken, base, "", nil)
 	if resList.StatusCode != http.StatusOK || !bytes.Contains(bodyList, []byte(`"u1"`)) {
 		t.Fatalf("GET accounts=%d %s", resList.StatusCode, bodyList)
@@ -187,6 +196,9 @@ func TestLoopbackSecurityAuthAccountsAndRetiredRoutes(t *testing.T) {
 	resDel, _ := doJSON(t, client, "DELETE", base+"/api/v1/accounts?provider=gemini&account_key=u1", exResp.SessionToken, base, "", nil)
 	if resDel.StatusCode != http.StatusOK {
 		t.Fatalf("DELETE accounts=%d", resDel.StatusCode)
+	}
+	if cfgRaw, err := os.ReadFile(paths.H8SConfigFile()); err != nil || !bytes.Contains(cfgRaw, []byte(`"future_ext"`)) {
+		t.Fatalf("DELETE dropped sibling unknown field: err=%v raw=%s", err, cfgRaw)
 	}
 
 	// Workbench WS auth, heartbeat, and logout 1008 close.

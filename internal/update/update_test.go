@@ -144,6 +144,45 @@ func TestCheckAndReplaceSymlink(t *testing.T) {
 	}
 }
 
+func TestBundledAppBinaryRefusesSelfUpdate(t *testing.T) {
+	u, _, downloads := fixture(t, "darwin", false)
+	root := t.TempDir()
+	if real, err := filepath.EvalSymlinks(root); err == nil {
+		root = real
+	}
+	bundledBin := filepath.Join(root, "Applications", "Spine.app", "Contents", "Resources", "bin", "h8s")
+	if err := os.MkdirAll(filepath.Dir(bundledBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bundledBin, []byte("sealed-bundled-h8s"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "bin", "h8s")
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(bundledBin, link); err != nil {
+		t.Fatal(err)
+	}
+	u.ExecPath = func() (string, error) { return link, nil }
+
+	// --check remains read-only and succeeds.
+	checkRes, err := u.Run(t.Context(), Options{Check: true})
+	if err != nil || !checkRes.CheckOnly || !checkRes.UpdateAvailable || downloads.Load() != 0 {
+		t.Fatalf("check on bundled h8s: %+v err=%v", checkRes, err)
+	}
+
+	// Real in-place update must refuse before downloading or modifying the sealed bundle.
+	res, err := u.Run(t.Context(), Options{})
+	if err == nil || !strings.Contains(err.Error(), "Spine.app") || !strings.Contains(err.Error(), "signature") {
+		t.Fatalf("expected bundled app refusal error, got res=%+v err=%v", res, err)
+	}
+	if res.Updated || downloads.Load() != 0 {
+		t.Fatalf("bundled update mutated or downloaded: res=%+v downloads=%d", res, downloads.Load())
+	}
+	assertBinary(t, bundledBin, "sealed-bundled-h8s")
+}
+
 func TestBuildPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		version string

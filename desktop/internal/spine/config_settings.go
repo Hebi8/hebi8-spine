@@ -107,7 +107,7 @@ func (b *Bridge) LoadConfigSettings() (ConfigSettings, error) {
 }
 
 // SaveConfigSettings atomically merges patch fields into config.json under the shared
-// editMu + config.json.lock critical section used by accounts_sync.go.
+// editMu + config.json.lock critical section used by accounts.go.
 func (b *Bridge) SaveConfigSettings(patch ConfigSettingsPatch) (ConfigSettings, error) {
 	if patch.Topology != nil {
 		t := strings.TrimSpace(*patch.Topology)

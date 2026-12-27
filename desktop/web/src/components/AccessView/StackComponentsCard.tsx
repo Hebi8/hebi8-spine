@@ -75,7 +75,7 @@ export function StackComponentsCard({ refreshTick, onChanged, onWebChatInstalled
     }
   }
 
-  async function handleInstall(target: StackKey | "all", action?: "start_service") {
+  async function handleInstall(target: StackKey | "all", action?: "start_service" | "init") {
     setBusyTarget(action ? `${target}:${action}` : target);
     setErrMsg("");
     setNotice("");
@@ -83,6 +83,8 @@ export function StackComponentsCard({ refreshTick, onChanged, onWebChatInstalled
       const res = await api.installStackComponent({ target, action });
       if (res.relaunch_scheduled) {
         setNotice("Spine.app 已更新，正在切换至新版本…");
+      } else if (action === "init") {
+        setNotice("h8s 已完成初始化");
       } else if (action === "start_service") {
         setNotice(target === "webchat" ? "h8c-webchat 后台服务已启动" : "H8C 后台服务已启动");
       } else {
@@ -207,8 +209,14 @@ export function StackComponentsCard({ refreshTick, onChanged, onWebChatInstalled
           const c = comps[key];
           const sig = formatCodeSignBadge(c?.codesign);
           const updateState = getComponentUpdateState(c, status?.checked_at_ms);
-          const isBusy = busyTarget === key || busyTarget === `${key}:start_service` || busyTarget === "all";
+          const isBusy =
+            busyTarget === key ||
+            busyTarget === `${key}:start_service` ||
+            busyTarget === `${key}:init` ||
+            busyTarget === "all";
+          const canInitH8S = key === "h8s" && Boolean(c?.installed && c.initialized === false);
           const canStartService = (key === "h8c" || key === "webchat") && Boolean(c?.installed && !c.service_running);
+          const hasLocalAction = canInitH8S || canStartService;
           return (
             <div
               key={key}
@@ -269,6 +277,17 @@ export function StackComponentsCard({ refreshTick, onChanged, onWebChatInstalled
                     {isBusy ? "更新中…" : `更新 ${c.latest_version}`}
                   </button>
                 )}
+                {canInitH8S && (
+                  <button
+                    type="button"
+                    disabled={busyTarget !== ""}
+                    onClick={() => handleInstall("h8s", "init")}
+                    className="icon-pill ok h-6 px-2 text-[11px]"
+                  >
+                    <Play className="w-3 h-3" />
+                    {busyTarget === "h8s:init" ? "初始化中…" : "初始化"}
+                  </button>
+                )}
                 {canStartService && (
                   <button
                     type="button"
@@ -280,7 +299,7 @@ export function StackComponentsCard({ refreshTick, onChanged, onWebChatInstalled
                     {busyTarget === `${key}:start_service` ? "启动中…" : "启动服务"}
                   </button>
                 )}
-                {updateState === "check_failed" && !canStartService && (
+                {updateState === "check_failed" && !hasLocalAction && (
                   <span
                     className="inline-flex items-center gap-1 text-[10.5px] orbit-mono text-[var(--warn)] px-1.5"
                     title={c?.check_error}
@@ -289,13 +308,13 @@ export function StackComponentsCard({ refreshTick, onChanged, onWebChatInstalled
                     检查失败
                   </span>
                 )}
-                {updateState === "up_to_date" && !canStartService && (
+                {updateState === "up_to_date" && !hasLocalAction && (
                   <span className="inline-flex items-center gap-1 text-[10.5px] orbit-mono text-[var(--muted)] px-1.5">
                     <Check className="w-3 h-3 text-[var(--ok)]" />
                     最新
                   </span>
                 )}
-                {updateState === "unchecked" && !canStartService && (
+                {updateState === "unchecked" && !hasLocalAction && (
                   <span className="text-[10.5px] orbit-mono text-[var(--faint)] px-1.5">
                     未检查
                   </span>

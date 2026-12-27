@@ -38,7 +38,7 @@ jobs:
           bash scripts/check-privacy.sh
           bash scripts/check-test-health.sh
           test -z "$(gofmt -l .)"
-          bash -n desktop/scripts/*.sh
+          for s in desktop/scripts/*.sh; do bash -n "$s"; done
 
       - name: Check verified CI run for this SHA
         id: ci-reuse
@@ -116,14 +116,14 @@ jobs:
           set -euo pipefail
           CGO_ENABLED=0 go vet ./...
           CGO_ENABLED=0 go build ./...
-          CGO_ENABLED=0 go test -race ./...
+          go test -race ./...
           npm --prefix desktop/web ci
           npm --prefix desktop/web test
           npm --prefix desktop/web run build
           cd desktop
           CGO_ENABLED=0 go vet ./...
           CGO_ENABLED=0 go build ./...
-          CGO_ENABLED=0 go test -race ./...
+          go test -race ./...
 
       - name: Build release targets
         run: |
@@ -279,7 +279,7 @@ jobs:
           : "${APPLE_API_KEY_P8_BASE64:?}" "${APPLE_API_KEY_ID:?}" "${APPLE_API_ISSUER_ID:?}"
           npm --prefix desktop/web ci
           SPINE_OUT="$RUNNER_TEMP/stage/spine-app"
-          OUT_DIR="$SPINE_OUT" bash desktop/scripts/release-macos.sh "$TAG" --no-publish
+          OUT_DIR="$SPINE_OUT" bash desktop/scripts/release-macos.sh "$TAG"
           cp "$SPINE_OUT/Spine-${TAG}-darwin-arm64.dmg" "$RUNNER_TEMP/stage/dist/"
           cp "$SPINE_OUT/Spine-${TAG}-darwin-arm64.zip" "$RUNNER_TEMP/stage/dist/"
 

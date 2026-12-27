@@ -52,7 +52,7 @@ export function describeSessionProjection(
       ? "已投影至 h8s webchats"
       : "待投影编译";
   }
-  return "archive_only (仅本地原片)";
+  return "archive_only (仅归档免编译)";
 }
 
 export function filterVisibleMessages(
@@ -148,17 +148,4 @@ export function buildAccountSavePayload(orig: Account, cur: Account): Account {
     discovered: false,
     label_explicit: true,
   };
-}
-
-export type AccountRouteMode = "auto_h8c" | "auto_archive_h8c" | "local_only" | "legacy_manual";
-
-export function detectAccountRouteMode(row: Account, inherited: Account | null): AccountRouteMode | null {
-  if (row.discovered) return null;
-  const compile = (row.compile_policy || inherited?.compile_policy) || "compile";
-  const inject = (row.inject_mode || inherited?.inject_mode) || "manual";
-  if (compile === "archive_only") {
-    return inject === "auto" ? "auto_archive_h8c" : "local_only";
-  }
-  if (inject === "auto") return "auto_h8c";
-  return "legacy_manual";
 }

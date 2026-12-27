@@ -584,3 +584,69 @@ func TestStackInstallAllSkipsUninstalledOptionals(t *testing.T) {
 		}
 	}
 }
+
+func TestStackInitH8SOfflineLocalBinary(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	binDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h8sPath := filepath.Join(binDir, "h8s")
+	if err := os.WriteFile(h8sPath, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h8sCfgDir := filepath.Join(home, "h8s-cfg")
+
+	var httpHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		httpHits.Add(1)
+		http.Error(w, "offline", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	paths := config.ResolveWithOS(func(k string) string {
+		switch k {
+		case "H8S_CONFIG_DIR":
+			return h8sCfgDir
+		case "H8S_BIN":
+			return h8sPath
+		default:
+			return ""
+		}
+	}, home, "darwin")
+
+	var initCalled atomic.Bool
+	mgr := NewManager(Options{
+		Paths:      paths,
+		HomeDir:    home,
+		BinDir:     binDir,
+		GOOS:       "darwin",
+		GOARCH:     "arm64",
+		APIBaseURL: srv.URL,
+		HTTPClient: srv.Client(),
+		Runner: func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+			if name == h8sPath && len(args) > 0 && args[0] == "version" {
+				return []byte(`{"version":"v0.3.0","commit":"abc"}`), nil
+			}
+			if name == h8sPath && len(args) == 1 && args[0] == "init" {
+				initCalled.Store(true)
+				_ = os.MkdirAll(h8sCfgDir, 0o700)
+				_ = os.WriteFile(filepath.Join(h8sCfgDir, "config.json"), []byte(`{"profile":"companion"}`), 0o600)
+				return []byte("initialized"), nil
+			}
+			return nil, fmt.Errorf("unexpected cmd %s %v", name, args)
+		},
+	})
+
+	if mgr.IsH8SInitialized() {
+		t.Fatal("expected uninitialized h8s before init")
+	}
+	res, err := mgr.Install(t.Context(), InstallRequest{Target: "h8s", Action: "init"})
+	if err != nil {
+		t.Fatalf("Install h8s init: %v", err)
+	}
+	if !res.OK || !initCalled.Load() || !mgr.IsH8SInitialized() || httpHits.Load() != 0 {
+		t.Fatalf("unexpected init result=%+v initCalled=%v initialized=%v httpHits=%d", res, initCalled.Load(), mgr.IsH8SInitialized(), httpHits.Load())
+	}
+}

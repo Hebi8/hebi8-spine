@@ -3,19 +3,13 @@ import { Plus, RefreshCw, Save, Trash2, X } from "lucide-react";
 import { api, resolveInheritedAccount, visibleDomainsForScope } from "../../api";
 import type { Account } from "../../types";
 import { SourceBadge, parseAnchorSource } from "../icons/SourceIcons";
-import { accountRowKey, buildAccountPatch, buildAccountSavePayload, detectAccountRouteMode, type AccountRouteMode as RouteMode } from "../workbenchHelpers";
+import { accountRowKey, buildAccountPatch, buildAccountSavePayload } from "../workbenchHelpers";
 
 interface Props {
   accounts: Account[];
   domains: string[];
   scopeVisibility?: Record<string, string[]>;
   onChanged: () => void;
-}
-
-function modeToPolicy(mode: Exclude<RouteMode, "legacy_manual">): Pick<Account, "compile_policy" | "inject_mode"> {
-  if (mode === "auto_h8c") return { compile_policy: "compile", inject_mode: "auto" };
-  if (mode === "auto_archive_h8c") return { compile_policy: "archive_only", inject_mode: "auto" };
-  return { compile_policy: "archive_only", inject_mode: "manual" };
 }
 
 export function AccountMatrixCard({ accounts, domains, scopeVisibility, onChanged }: Props) {
@@ -29,7 +23,7 @@ export function AccountMatrixCard({ accounts, domains, scopeVisibility, onChange
     label: "",
     scope: "workspace:general",
     domain: "",
-    inject_mode: "auto",
+    inject_mode: "manual",
     compile_policy: "compile",
   });
 
@@ -52,10 +46,6 @@ export function AccountMatrixCard({ accounts, domains, scopeVisibility, onChange
       ...prev,
       [k]: buildAccountPatch(orig, prev[k] || orig, patch, accounts, domains, scopeVisibility),
     }));
-  }
-
-  function applyMode(orig: Account, mode: Exclude<RouteMode, "legacy_manual">) {
-    patchRow(orig, modeToPolicy(mode));
   }
 
   function updateNewScope(scope: string) {
@@ -101,9 +91,6 @@ export function AccountMatrixCard({ accounts, domains, scopeVisibility, onChange
   }
 
   const newAllowed = visibleDomainsForScope(newAcct.scope || "workspace:general", domains, scopeVisibility);
-  const newMode = newAcct.compile_policy === "archive_only"
-    ? (newAcct.inject_mode === "auto" ? "auto_archive_h8c" : "local_only")
-    : "auto_h8c";
 
   return (
     <section className="orbit-panel space-y-2.5">
@@ -128,10 +115,24 @@ export function AccountMatrixCard({ accounts, domains, scopeVisibility, onChange
           </div>
           <div className="flex items-center gap-1.5 flex-wrap">
             <input value={newAcct.scope || ""} onChange={(e) => updateNewScope(e.target.value)} placeholder="scope" className="flex-1 min-w-[100px] h-7 px-2 rounded border border-[var(--line)] bg-[var(--bg)] orbit-mono" />
-            <select value={newMode} onChange={(e) => setNewAcct({ ...newAcct, ...modeToPolicy(e.target.value as Exclude<RouteMode, "legacy_manual">) })} className="h-7 px-1.5 rounded border border-[var(--line)] bg-[var(--bg)]">
-              <option value="auto_h8c">自动入库编译</option>
-              <option value="auto_archive_h8c">仅入库免编译</option>
-              <option value="local_only">不入 H8C（仅本地）</option>
+            <select
+              value={newAcct.compile_policy || "compile"}
+              onChange={(e) => setNewAcct({ ...newAcct, compile_policy: e.target.value as Account["compile_policy"] })}
+              className="h-7 px-1.5 rounded border border-[var(--line)] bg-[var(--bg)]"
+              title="控制 h8s compile 是否编译该账号原片（原片采集入 h8c 由 h8c-webchat 管理）"
+            >
+              <option value="compile">参与编译</option>
+              <option value="archive_only">仅归档免编译</option>
+            </select>
+            <select
+              value={newAcct.inject_mode || "manual"}
+              onChange={(e) => setNewAcct({ ...newAcct, inject_mode: e.target.value as Account["inject_mode"] })}
+              className="h-7 px-1.5 rounded border border-[var(--line)] bg-[var(--bg)]"
+              title="控制浏览器扩展开局上下文注入方式"
+            >
+              <option value="auto">自动注入</option>
+              <option value="manual">手动注入</option>
+              <option value="off">关闭注入</option>
             </select>
             <select value={newAcct.domain || ""} onChange={(e) => setNewAcct({ ...newAcct, domain: e.target.value })} className="h-7 px-1.5 rounded border border-[var(--line)] bg-[var(--bg)]">
               <option value="">跟随场域</option>{newAllowed.map((d) => <option key={d} value={d}>{d}</option>)}
@@ -149,7 +150,8 @@ export function AccountMatrixCard({ accounts, domains, scopeVisibility, onChange
           const dirty = Boolean(drafts[k]);
           const isGlobal = orig.provider === "*" && orig.account_key === "*";
           const inherited = orig.discovered ? resolveInheritedAccount(accounts, orig.provider, orig.account_key) : null;
-          const mode = detectAccountRouteMode(row, inherited);
+          const effCompile = (row.discovered ? inherited?.compile_policy : row.compile_policy) || "compile";
+          const effInject = (row.discovered ? inherited?.inject_mode : row.inject_mode) || "manual";
           const dom = (row.discovered ? inherited?.domain : row.domain) || "";
           const allowed = visibleDomainsForScope((row.discovered ? inherited?.scope : row.scope) || "workspace:general", domains, scopeVisibility);
           const cycle = ["", ...allowed];
@@ -163,7 +165,6 @@ export function AccountMatrixCard({ accounts, domains, scopeVisibility, onChange
                   <SourceBadge source={src} size="sm" title={`${orig.provider}:${orig.account_key}`} />
                   <input value={row.label || ""} onChange={(e) => patchRow(orig, { label: e.target.value })} placeholder={orig.account_key} className="w-28 bg-transparent text-[12px] text-[var(--fg)] focus:outline-none border-b border-transparent focus:border-[var(--accent)] truncate" />
                   {row.discovered && <span className="text-[9.5px] orbit-mono px-1 rounded border border-[var(--warn)]/40 bg-[var(--warn-bg)] text-[var(--warn)] shrink-0">待确认路由</span>}
-                  {mode === "legacy_manual" && <span className="text-[9.5px] orbit-mono px-1 rounded border border-[var(--warn)]/40 bg-[var(--warn-bg)] text-[var(--warn)] shrink-0">旧版手动 (待切换)</span>}
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
                   <button type="button" onClick={() => patchRow(orig, { domain: nextDom })} title={`切换域 (${dom || "跟随场域 (默认)"} -> ${nextDom || "跟随场域 (默认)"})`} className="icon-pill h-6 px-2 text-[10.5px] orbit-mono">
@@ -176,15 +177,33 @@ export function AccountMatrixCard({ accounts, domains, scopeVisibility, onChange
                   {!isGlobal && <button type="button" disabled={busyKey === k} onClick={() => removeRow(orig)} title="删除" className="icon-btn w-6 h-6 hover:text-[var(--bad)]"><Trash2 className="w-3.5 h-3.5" /></button>}
                 </div>
               </div>
-              <div className="flex items-center justify-between gap-2">
-                <div className="nav-seg p-0.5">
-                  {([
-                    ["auto_h8c", "自动入库编译"],
-                    ["auto_archive_h8c", "仅入库免编译"],
-                    ["local_only", "不入 H8C（仅本地）"],
-                  ] as const).map(([id, label]) => (
-                    <button key={id} type="button" onClick={() => applyMode(orig, id)} className={`nav-btn py-0.5 px-2 text-[10.5px] ${mode === id ? "active" : ""}`}>{label}</button>
-                  ))}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5">
+                  <div className="nav-seg p-0.5" title="控制 h8s compile 编译策略（原片仍按 h8c-webchat 配置归档）">
+                    {([
+                      ["compile", "参与编译"],
+                      ["archive_only", "仅归档免编译"],
+                    ] as const).map(([id, label]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => patchRow(orig, { compile_policy: id })}
+                        className={`nav-btn py-0.5 px-2 text-[10.5px] ${!row.discovered && effCompile === id ? "active" : ""}`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <select
+                    value={effInject}
+                    onChange={(e) => patchRow(orig, { inject_mode: e.target.value as Account["inject_mode"] })}
+                    title="控制浏览器扩展开局上下文注入方式"
+                    className="h-6 px-1.5 rounded border border-[var(--line)] bg-[var(--bg)] text-[10.5px] text-[var(--fg2)] focus:outline-none focus:border-[var(--accent)]"
+                  >
+                    <option value="auto">自动注入</option>
+                    <option value="manual">手动注入</option>
+                    <option value="off">关闭注入</option>
+                  </select>
                 </div>
                 <input
                   value={row.scope || ""}

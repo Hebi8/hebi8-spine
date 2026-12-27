@@ -363,6 +363,11 @@ func (m *Manager) IsH8SInstalled() bool {
 	return ok
 }
 
+// IsH8SInitialized reports whether h8s config.json already exists on disk.
+func (m *Manager) IsH8SInitialized() bool {
+	return fileExists(m.getPaths().H8SConfigFile())
+}
+
 // IsH8CInstalled reports whether an executable h8c/hebi8xc binary is currently installed.
 func (m *Manager) IsH8CInstalled() bool {
 	_, ok := m.resolveInstalledBin(m.getPaths().H8CBin, "h8c", "hebi8xc")
@@ -636,6 +641,17 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (InstallResul
 	}
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 
+	if action == "init" {
+		if target != "h8s" {
+			return InstallResult{}, fmt.Errorf("action %q is only supported for target h8s", action)
+		}
+		res, err := m.initH8S(ctx)
+		if err != nil {
+			return InstallResult{}, err
+		}
+		return InstallResult{OK: true, Target: "h8s", Results: []ComponentInstallResult{res}}, nil
+	}
+
 	if action == "start_service" {
 		switch target {
 		case "h8c":
@@ -699,6 +715,47 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (InstallResul
 		out.Results = append(out.Results, r)
 	}
 	return out, nil
+}
+
+func (m *Manager) initH8S(ctx context.Context) (ComponentInstallResult, error) {
+	paths := m.getPaths()
+	binPath, ok := m.resolveInstalledBin(paths.H8SBin, "h8s")
+	if !ok {
+		return ComponentInstallResult{}, errors.New("h8s is not installed yet")
+	}
+	ver, _ := m.inspectCLIVersion(ctx, binPath, true)
+	if fileExists(paths.H8SConfigFile()) {
+		return ComponentInstallResult{
+			Target:           "h8s",
+			Changed:          false,
+			InstalledVersion: ver,
+			PreviousVersion:  ver,
+			Path:             binPath,
+			Initialized:      true,
+			Message:          "h8s already initialized",
+		}, nil
+	}
+	env := []string{
+		"H8S_CONFIG_DIR=" + paths.H8SConfigDir,
+		"H8S_DATA_DIR=" + paths.H8SDataDir,
+		"H8S_CACHE_DIR=" + paths.H8SCacheDir,
+	}
+	if out, err := m.runCmd(ctx, env, binPath, "init"); err != nil {
+		return ComponentInstallResult{}, fmt.Errorf("h8s init failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	m.setH8SBin(binPath)
+	if m.onH8SInstalled != nil {
+		m.onH8SInstalled(binPath)
+	}
+	return ComponentInstallResult{
+		Target:           "h8s",
+		Changed:          true,
+		InstalledVersion: ver,
+		PreviousVersion:  ver,
+		Path:             binPath,
+		Initialized:      true,
+		Message:          "h8s initialized",
+	}, nil
 }
 
 func (m *Manager) startH8CService(ctx context.Context) (ComponentInstallResult, error) {
@@ -773,6 +830,10 @@ func (m *Manager) resolveCLITarget(spec componentSpec) (dstPath, existingPath st
 		}
 	default:
 		existingPath, installed = m.resolveInstalledBin(dstPath, binName)
+	}
+	// Never overwrite a binary sealed inside a macOS .app bundle; install standalone CLI in binDir instead.
+	if strings.Contains(filepath.ToSlash(filepath.Clean(dstPath)), ".app/Contents/") {
+		dstPath = filepath.Join(m.binDir, binName)
 	}
 	return dstPath, existingPath, installed
 }

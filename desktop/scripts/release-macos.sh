@@ -6,7 +6,7 @@ REPO_ROOT="$(cd "${ROOT_DIR}/.." && pwd)"
 cd "$ROOT_DIR"
 
 usage() {
-  echo "Usage: $0 <vX.Y.Z> [--dry-run] [--skip-notarize] [--no-publish]" >&2
+  echo "Usage: $0 <vX.Y.Z> [--dry-run] [--skip-notarize]" >&2
   exit 1
 }
 
@@ -18,13 +18,11 @@ TAG="$1"
 shift
 
 DRY_RUN=0
-NO_PUBLISH=0
 SKIP_NOTARIZE="${SKIP_NOTARIZE:-0}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
     --skip-notarize) SKIP_NOTARIZE=1 ;;
-    --no-publish) NO_PUBLISH=1 ;;
     -h|--help) usage ;;
     *) echo "Unknown option: $1" >&2; usage ;;
   esac
@@ -37,7 +35,9 @@ if [[ ! "$TAG" =~ $SEMVER_RE ]]; then
   exit 1
 fi
 
-if [[ "$DRY_RUN" != "1" ]] && [[ "${CODESIGN_IDENTITY:-}" == "-" ]]; then
+if [[ "$DRY_RUN" == "1" ]]; then
+  SKIP_NOTARIZE=1
+elif [[ "${CODESIGN_IDENTITY:-}" == "-" ]]; then
   echo "ERROR: Refusing to build release without Developer ID signature (CODESIGN_IDENTITY=- requires --dry-run)" >&2
   exit 1
 fi
@@ -206,29 +206,8 @@ echo "==> Generating checksums.txt"
   shasum -a 256 -c checksums.txt
 )
 
-if [[ "$DRY_RUN" == "1" ]] || [[ "$NO_PUBLISH" == "1" ]]; then
-  echo "==> Release artifacts ready in ${ABS_OUT_DIR}:"
-  ls -lh "${ABS_OUT_DIR}/${APP_DMG}" "${ABS_OUT_DIR}/${APP_ZIP}" "${ABS_OUT_DIR}/checksums.txt"
-  cat "${ABS_OUT_DIR}/checksums.txt"
-  exit 0
-fi
-
-REPO="${GITHUB_REPOSITORY:-Hebi8/hebi8-spine}"
-echo "==> Publishing ${TAG} to ${REPO}"
-if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
-  gh release upload "$TAG" \
-    "${ABS_OUT_DIR}/${APP_DMG}" \
-    "${ABS_OUT_DIR}/${APP_ZIP}" \
-    "${ABS_OUT_DIR}/checksums.txt" \
-    --clobber -R "$REPO"
-else
-  ARGS=(--verify-tag --generate-notes)
-  if [[ "$TAG" == *-* ]]; then
-    ARGS+=(--prerelease)
-  fi
-  gh release create "$TAG" \
-    "${ABS_OUT_DIR}/${APP_DMG}" \
-    "${ABS_OUT_DIR}/${APP_ZIP}" \
-    "${ABS_OUT_DIR}/checksums.txt" \
-    "${ARGS[@]}" -R "$REPO"
-fi
+# Unified GitHub Release publishing (all 6 h8s archives + Spine.dmg + Spine.zip + single checksums.txt)
+# is performed exclusively by .github/workflows/release.yml so checksums.txt is never partially clobbered.
+echo "==> Release artifacts ready in ${ABS_OUT_DIR}:"
+ls -lh "${ABS_OUT_DIR}/${APP_DMG}" "${ABS_OUT_DIR}/${APP_ZIP}" "${ABS_OUT_DIR}/checksums.txt"
+cat "${ABS_OUT_DIR}/checksums.txt"

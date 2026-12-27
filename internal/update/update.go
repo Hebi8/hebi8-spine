@@ -132,6 +132,9 @@ func (u *Updater) Run(ctx context.Context, opts Options) (Result, error) {
 	if err != nil {
 		return res, err
 	}
+	if appBundle, ok := bundledAppBundlePath(res.Executable); ok {
+		return res, fmt.Errorf("h8s is bundled inside %s; updating it in place would break the app bundle signature — update Spine.app instead (via 'spine update' or Spine.app -> Access & Stack)", appBundle)
+	}
 	dir := filepath.Dir(res.Executable)
 	archivePath, digest, err := u.verifiedArchive(ctx, dir, archive, sums)
 	if err != nil {
@@ -208,4 +211,17 @@ func (u *Updater) verifiedArchive(ctx context.Context, dir string, archive, sums
 
 	verified = true
 	return f.Name(), digest, nil
+}
+
+// bundledAppBundlePath detects binaries residing inside a macOS .app bundle
+// (e.g. /Applications/Spine.app/Contents/Resources/bin/h8s) so in-place self-update
+// never mutates sealed bundle resources and invalidates the app's code signature.
+func bundledAppBundlePath(resolvedPath string) (string, bool) {
+	slash := filepath.ToSlash(filepath.Clean(resolvedPath))
+	const marker = ".app/Contents/"
+	idx := strings.Index(slash, marker)
+	if idx < 0 {
+		return "", false
+	}
+	return filepath.FromSlash(slash[:idx+len(".app")]), true
 }

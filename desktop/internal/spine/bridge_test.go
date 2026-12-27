@@ -26,7 +26,10 @@ func TestDirectWebAccountsCRUDLossless(t *testing.T) {
 	}
 	if err := os.WriteFile(paths.H8SConfigFile(), []byte(`{
 		"profile": "companion",
-		"future_flag": {"keep": true}
+		"future_flag": {"keep": true},
+		"web_accounts": [
+			{"provider": "chatgpt", "account_key": "keep_me", "compile_policy": "archive_only", "future_acct_field": {"v": 2}}
+		]
 	}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -42,7 +45,7 @@ func TestDirectWebAccountsCRUDLossless(t *testing.T) {
 		t.Fatalf("expected ErrInvalidAccount, got %v", err)
 	}
 
-	// Upsert valid route preserves unrelated config keys.
+	// Upsert valid route preserves unrelated config keys and sibling row unknown fields.
 	saved, err := b.UpsertAccount(WebAccount{
 		Provider: "gemini", AccountKey: "u1", Label: "Primary",
 		Scope: "repo:acme/app", Domain: "work", InjectMode: "auto", CompilePolicy: "compile",
@@ -57,21 +60,24 @@ func TestDirectWebAccountsCRUDLossless(t *testing.T) {
 	}
 
 	list, err := b.ListAccounts()
-	if err != nil || len(list) != 2 {
+	if err != nil || len(list) != 3 {
 		t.Fatalf("ListAccounts = %+v err=%v", list, err)
 	}
 
-	// DeleteAccount removes target while keeping unknown keys and other accounts.
+	// DeleteAccount removes target while keeping unknown keys and sibling unknown fields.
 	if err := b.DeleteAccount("gemini", "u1"); err != nil {
 		t.Fatalf("DeleteAccount: %v", err)
 	}
 	list2, err := b.ListAccounts()
-	if err != nil || len(list2) != 1 || list2[0].AccountKey != "u2" {
+	if err != nil || len(list2) != 2 || list2[0].AccountKey != "keep_me" || list2[1].AccountKey != "u2" {
 		t.Fatalf("ListAccounts after delete = %+v err=%v", list2, err)
 	}
 	raw, err := os.ReadFile(paths.H8SConfigFile())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"future_acct_field"`) {
+		t.Fatalf("sibling account unknown field lost after upsert/delete: %s", raw)
 	}
 	var doc map[string]any
 	if err := json.Unmarshal(raw, &doc); err != nil || doc["future_flag"] == nil {

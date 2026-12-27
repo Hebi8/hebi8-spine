@@ -15,7 +15,6 @@ import {
   computeCoreDraftState,
   countRunes,
   describeSessionProjection,
-  detectAccountRouteMode,
   filterVisibleMessages,
   formatAccountLabel,
   resolveRootSessionKey,
@@ -168,7 +167,7 @@ test("session and message view-model helpers handle spawned roots, projection st
   );
   assert.equal(
     describeSessionProjection({ is_spawned: false, compile_policy: "archive_only", projected_rev: 0, rev: 1 }),
-    "archive_only (仅本地原片)",
+    "archive_only (仅归档免编译)",
   );
 
   const labels = new Map<string, string>([["gemini:acct1", "Work Gemini"]]);
@@ -242,13 +241,16 @@ test("buildAccountPatch and buildAccountSavePayload preserve discovered inherita
   assert.equal(routed.label, "Primary");
   assert.equal(routed.domain, "");
   assert.equal(buildAccountSavePayload(orig, routed).discovered, false);
-});
 
-test("detectAccountRouteMode defaults inject_mode to manual and returns null for discovered rows", () => {
-  const inherited: Account = { provider: "gemini", account_key: "*", compile_policy: "archive_only", inject_mode: "auto" };
-  assert.equal(detectAccountRouteMode({ provider: "gemini", account_key: "g:1", discovered: true }, inherited), null);
-  assert.equal(detectAccountRouteMode({ provider: "gemini", account_key: "g:2", compile_policy: "archive_only" }, null), "local_only");
-  assert.equal(detectAccountRouteMode({ provider: "gemini", account_key: "g:3", compile_policy: "archive_only", inject_mode: "auto" }, null), "auto_archive_h8c");
-  assert.equal(detectAccountRouteMode({ provider: "gemini", account_key: "g:4", compile_policy: "compile", inject_mode: "auto" }, null), "auto_h8c");
-  assert.equal(detectAccountRouteMode({ provider: "gemini", account_key: "g:5", compile_policy: "compile", inject_mode: "manual" }, null), "legacy_manual");
+  // compile_policy and inject_mode remain orthogonal when patched independently.
+  const archiveOnlyAuto = buildAccountPatch(orig, routed, { compile_policy: "archive_only" }, accounts, ["work", "life"], {
+    "repo:*": ["work"],
+  });
+  assert.equal(archiveOnlyAuto.compile_policy, "archive_only");
+  assert.equal(archiveOnlyAuto.inject_mode, "auto");
+  const archiveOnlyOff = buildAccountPatch(orig, archiveOnlyAuto, { inject_mode: "off" }, accounts, ["work", "life"], {
+    "repo:*": ["work"],
+  });
+  assert.equal(archiveOnlyOff.compile_policy, "archive_only");
+  assert.equal(archiveOnlyOff.inject_mode, "off");
 });

@@ -14,6 +14,10 @@ import (
 
 const DefaultWebListen = "127.0.0.1:17880"
 
+// ErrInvalidWebAccount marks web_accounts validation errors so callers can distinguish
+// client input errors (400) from storage/IO failures (500).
+var ErrInvalidWebAccount = errors.New("invalid web account")
+
 type WebConfig struct {
 	Listen    string `json:"listen,omitempty"`
 	TokenFile string `json:"token_file,omitempty"`
@@ -192,7 +196,7 @@ func UpsertWebAccount(path string, a WebAccount) (*Config, error) {
 	}
 	cfg.WebAccounts[i] = a
 	if err := cfg.validateWeb(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrInvalidWebAccount, err)
 	}
 	rows[i], err = json.Marshal(a)
 	if err != nil {
@@ -214,7 +218,7 @@ func DeleteWebAccount(path, provider, accountKey string) (*Config, error) {
 	provider = strings.TrimSpace(provider)
 	accountKey = strings.TrimSpace(accountKey)
 	if err := validateWebIdentity(provider, accountKey, true); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrInvalidWebAccount, err)
 	}
 	fl, err := lock.AcquireExclusive(path + ".lock")
 	if err != nil {

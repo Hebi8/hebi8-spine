@@ -2,13 +2,14 @@ package spine
 
 import (
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	rootcfg "github.com/Hebi8/hebi8-spine/internal/config"
 )
 
 // ErrInvalidAccount marks validation errors from web_accounts mutations so HTTP handlers return 400.
@@ -65,6 +66,32 @@ func atomicWriteFile(dst string, payload []byte) error {
 	return os.Rename(tmp, dst)
 }
 
+func toRootWebAccount(a WebAccount) rootcfg.WebAccount {
+	return rootcfg.WebAccount{
+		Provider:      strings.TrimSpace(a.Provider),
+		AccountKey:    strings.TrimSpace(a.AccountKey),
+		Label:         strings.TrimSpace(a.Label),
+		InjectMode:    strings.TrimSpace(a.InjectMode),
+		Scope:         strings.TrimSpace(a.Scope),
+		Domain:        strings.TrimSpace(a.Domain),
+		CompilePolicy: strings.TrimSpace(a.CompilePolicy),
+		Discovered:    a.Discovered,
+	}
+}
+
+func fromRootWebAccount(a rootcfg.WebAccount) WebAccount {
+	return WebAccount{
+		Provider:      a.Provider,
+		AccountKey:    a.AccountKey,
+		Label:         a.Label,
+		InjectMode:    a.InjectMode,
+		Scope:         a.Scope,
+		Domain:        a.Domain,
+		CompilePolicy: a.CompilePolicy,
+		Discovered:    a.Discovered,
+	}
+}
+
 // ListAccounts reads web_accounts directly from h8s config.json under config.json.lock.
 func (b *Bridge) ListAccounts() ([]WebAccount, error) {
 	var list []WebAccount
@@ -88,124 +115,41 @@ func (b *Bridge) ResolveWebRoute(provider, accountKey string) (WebAccount, error
 	return cfg.ResolveWebRoute(strings.TrimSpace(provider), strings.TrimSpace(accountKey)), nil
 }
 
-// UpsertAccount writes a single web_accounts entry directly into h8s config.json under config.json.lock,
-// preserving all unrelated keys losslessly.
+// UpsertAccount delegates directly to root internal/config.UpsertWebAccount so sibling
+// web_accounts entries keep unknown JSON fields intact and config.json.lock is acquired once.
 func (b *Bridge) UpsertAccount(acct WebAccount) (WebAccount, error) {
-	acct.Provider = strings.TrimSpace(acct.Provider)
-	acct.AccountKey = strings.TrimSpace(acct.AccountKey)
-	acct.Label = strings.TrimSpace(acct.Label)
-	acct.Scope = strings.TrimSpace(acct.Scope)
-	acct.Domain = strings.TrimSpace(acct.Domain)
-	acct.InjectMode = strings.TrimSpace(acct.InjectMode)
-	acct.CompilePolicy = strings.TrimSpace(acct.CompilePolicy)
-	if acct.Discovered {
-		acct.Scope, acct.Domain, acct.InjectMode, acct.CompilePolicy = "", "", "", ""
+	in := toRootWebAccount(acct)
+	if in.Discovered {
+		in.Scope, in.Domain, in.InjectMode, in.CompilePolicy = "", "", "", ""
 	}
 
 	b.editMu.Lock()
 	defer b.editMu.Unlock()
 
-	var saved WebAccount
-	err := b.withH8SConfigLock(func() error {
-		cfg, err := b.LoadSettings()
-		if err != nil {
-			return err
+	cfg, err := rootcfg.UpsertWebAccount(b.paths.H8SConfigFile(), in)
+	if err != nil {
+		if errors.Is(err, rootcfg.ErrInvalidWebAccount) {
+			return WebAccount{}, fmt.Errorf("%w: %v", ErrInvalidAccount, err)
 		}
-		if err := cfg.ValidateAccountLens(acct); err != nil {
-			return fmt.Errorf("%w: %v", ErrInvalidAccount, err)
+		return WebAccount{}, err
+	}
+	for _, cur := range cfg.WebAccounts {
+		if cur.Provider == in.Provider && cur.AccountKey == in.AccountKey {
+			return fromRootWebAccount(cur), nil
 		}
-		doc, err := b.readRawConfig()
-		if err != nil {
-			return err
-		}
-		var existing []WebAccount
-		if raw, ok := doc["web_accounts"]; ok && len(raw) > 0 && strings.TrimSpace(string(raw)) != "null" {
-			if err := json.Unmarshal(raw, &existing); err != nil {
-				return err
-			}
-		}
-		idx := -1
-		for i, cur := range existing {
-			if cur.Provider == acct.Provider && cur.AccountKey == acct.AccountKey {
-				idx = i
-				break
-			}
-		}
-		if idx >= 0 {
-			if acct.Label == "" && existing[idx].Label != "" {
-				acct.Label = existing[idx].Label
-			}
-			existing[idx] = acct
-		} else {
-			existing = append(existing, acct)
-		}
-		encoded, err := json.Marshal(existing)
-		if err != nil {
-			return err
-		}
-		doc["web_accounts"] = encoded
-		out, err := json.MarshalIndent(doc, "", "  ")
-		if err != nil {
-			return err
-		}
-		if err := atomicWriteFile(b.paths.H8SConfigFile(), append(out, '\n')); err != nil {
-			return err
-		}
-		saved = acct
-		return nil
-	})
-	return saved, err
+	}
+	return fromRootWebAccount(in), nil
 }
 
-// DeleteAccount removes a single (provider, account_key) route directly from h8s config.json
-// under config.json.lock, preserving all unrelated keys losslessly.
+// DeleteAccount delegates directly to root internal/config.DeleteWebAccount so sibling
+// web_accounts entries keep unknown JSON fields intact and config.json.lock is acquired once.
 func (b *Bridge) DeleteAccount(provider, accountKey string) error {
-	provider = strings.TrimSpace(provider)
-	accountKey = strings.TrimSpace(accountKey)
-	if err := validateWebIdentity(provider, accountKey, true); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidAccount, err)
-	}
-
 	b.editMu.Lock()
 	defer b.editMu.Unlock()
 
-	return b.withH8SConfigLock(func() error {
-		if _, err := os.Stat(b.paths.H8SConfigFile()); errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		doc, err := b.readRawConfig()
-		if err != nil {
-			return err
-		}
-		raw, ok := doc["web_accounts"]
-		if !ok || len(raw) == 0 || strings.TrimSpace(string(raw)) == "null" {
-			return nil
-		}
-		var existing []WebAccount
-		if err := json.Unmarshal(raw, &existing); err != nil {
-			return err
-		}
-		kept := make([]WebAccount, 0, len(existing))
-		removed := false
-		for _, cur := range existing {
-			if cur.Provider == provider && cur.AccountKey == accountKey {
-				removed = true
-				continue
-			}
-			kept = append(kept, cur)
-		}
-		if !removed {
-			return nil
-		}
-		encoded, err := json.Marshal(kept)
-		if err != nil {
-			return err
-		}
-		doc["web_accounts"] = encoded
-		out, err := json.MarshalIndent(doc, "", "  ")
-		if err != nil {
-			return err
-		}
-		return atomicWriteFile(b.paths.H8SConfigFile(), append(out, '\n'))
-	})
+	_, err := rootcfg.DeleteWebAccount(b.paths.H8SConfigFile(), provider, accountKey)
+	if errors.Is(err, rootcfg.ErrInvalidWebAccount) {
+		return fmt.Errorf("%w: %v", ErrInvalidAccount, err)
+	}
+	return err
 }
