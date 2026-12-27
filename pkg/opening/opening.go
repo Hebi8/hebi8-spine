@@ -7,10 +7,20 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/guard"
 	"github.com/Hebi8/hebi8-spine/pkg/spine"
+)
+
+const (
+	interactiveL1NoteCap = 5
+	workerL1NoteCap      = 3
+	interactiveRadarCap  = 60
+	workerRadarCap       = 25
+	radarDecisionRunes   = 28
+	lexicalMatchFloor    = 0.30
 )
 
 // Options controls deterministic 3-section opening assembly (doc 03 §I).
@@ -20,6 +30,8 @@ type Options struct {
 	Mode         string // "interactive" | "worker" | "off"
 	Scope        string
 	Domain       string
+	Query        string // optional epoch intent query for relevance ranking
+	Ranker       Ranker // optional ranker override (nil => DeterministicRanker{})
 	StackTokens  []string
 	MatchedFiles []string
 	NodeName     string
@@ -38,27 +50,30 @@ type Rendered struct {
 	SnapshotRev     int64             `json:"snapshot_rev"`
 	EstimatedTokens int               `json:"estimated_tokens"`
 	XML             string            `json:"xml"`
+	ShownIDs        []string          `json:"shown_ids,omitempty"`
 	Sections        RenderedCounts    `json:"sections"`
 }
 
 // RenderedCounts summarizes included vs folded counts for observability and testing.
 type RenderedCounts struct {
-	TrunkIncluded     int `json:"trunk_included"`
-	TrunkFolded       int `json:"trunk_folded"`
-	ThreadsIncluded   int `json:"threads_included"`
-	RedlinesIncluded  int `json:"redlines_included"`
-	SoftRulesIncluded int `json:"soft_rules_included"`
-	MarksIncluded     int `json:"marks_included"`
-	OpenWorksIncluded int `json:"open_works_included"`
-	OpenWorksCompact  int `json:"open_works_compact,omitempty"`
-	NotesIncluded     int `json:"notes_included"`
-	NotesFolded       int `json:"notes_folded"`
-	ProposalsIncluded int `json:"proposals_included"`
+	TrunkIncluded      int `json:"trunk_included"`
+	TrunkFolded        int `json:"trunk_folded"`
+	ThreadsIncluded    int `json:"threads_included"`
+	RedlinesIncluded   int `json:"redlines_included"`
+	SoftRulesIncluded  int `json:"soft_rules_included"`
+	MarksIncluded      int `json:"marks_included"`
+	OpenWorksIncluded  int `json:"open_works_included"`
+	OpenWorksCompact   int `json:"open_works_compact,omitempty"`
+	NotesIncluded      int `json:"notes_included"`
+	NotesRadarIncluded int `json:"notes_radar_included,omitempty"`
+	NotesFolded        int `json:"notes_folded"`
+	ProposalsIncluded  int `json:"proposals_included"`
 }
 
 // Render deterministically assembles <spine_context profile="..." mode="...">...</spine_context>
 // enforcing domain visibility isolation, non-negotiable redline+intentional preservation,
-// and whole-item oldest-first folding without mid-sentence truncation.
+// Macro Arc floor protection, marks signal cleaning, L1 Full + L2 Intuition Radar notes,
+// and whole-item folding without mid-sentence truncation.
 func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	if opts.Now.IsZero() {
 		opts.Now = time.Now()
@@ -110,17 +125,32 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	sec2Budget := cfg.Budgets.Section2Max
 	sec3Budget := cfg.Budgets.Section3Max
 
+	ranker := opts.Ranker
+	if ranker == nil {
+		ranker = DeterministicRanker{}
+	}
+	cleanQuery := CleanIntentText(opts.Query)
+
+	var lexRules []spine.SlotRule
+	for _, sr := range st.SlotRules {
+		if sr.Active && sr.Category == "lexicon" && slices.Contains(visibleDomains, sr.Domain) {
+			lexRules = append(lexRules, sr)
+		}
+	}
+	lexMap := buildOpeningLexiconMap(lexRules)
+
 	// ------------------------------------------------------------------------
 	// Collect candidate items for all 3 sections strictly filtered by visibleDomains.
 	// ------------------------------------------------------------------------
 
 	// Section 1 items (skipped entirely in worker mode).
+	var trunkNodes []*spine.TrunkNode
 	var trunkLines []string
 	var threadLines []string
 
 	if !isWorker {
 		if cfg.EnableTrunk {
-			trunkNodes := selectOpeningTrunkNodes(st.TrunkNodes, visibleDomains, nowMs)
+			trunkNodes = selectOpeningTrunkNodes(st.TrunkNodes, visibleDomains, nowMs)
 			trunkLines = make([]string, len(trunkNodes))
 			for i, tn := range trunkNodes {
 				trunkLines[i] = formatTrunkLine(*tn, isCraft)
@@ -138,22 +168,30 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	ruleHeading := "[红线与刻意保留 · slot_rules (永不裁剪)]"
 	var ruleLines []string
 	var redlines, protectedRules int
+	var renderedPrefs []spine.SlotRule
 	if delta {
 		ruleHeading = "[规则变更 · rules_delta]"
-		ruleLines, redlines, protectedRules = deltaRules(st.SlotRules, visibleDomains, opts)
+		ruleLines, redlines, protectedRules, renderedPrefs = deltaRules(st.SlotRules, visibleDomains, opts)
 	} else {
 		if isWorker {
 			ruleHeading = "[红线与刻意保留 · 永不裁剪]"
 		}
-		ruleLines, redlines, protectedRules = fullRules(st.SlotRules, visibleDomains, opts.Scope, isWorker)
+		ruleLines, redlines, protectedRules, renderedPrefs = fullRules(st.SlotRules, visibleDomains, opts.Scope, isWorker)
 	}
 
+	var orderedMarks []spine.Mark
 	var markLines []string
+	var markKeys []string
+	engMarkCount := 0
 	if cfg.EnableMarks {
-		matchedMarks := spine.MatchingMarks(st.Marks, opts.Scope, opts.StackTokens)
-		markLines = make([]string, len(matchedMarks))
-		for i, m := range matchedMarks {
+		orderedMarks, engMarkCount = selectAndCleanMarks(st.Marks, opts.Scope, opts.StackTokens, cleanQuery, lexRules, ranker, nowMs)
+		markLines = make([]string, len(orderedMarks))
+		markKeys = make([]string, len(orderedMarks))
+		for i, m := range orderedMarks {
 			markLines[i] = formatMarkLine(m, isWorker)
+			if m.TriggerKey != "" {
+				markKeys[i] = "mark:" + m.TriggerKey
+			}
 		}
 	}
 
@@ -167,19 +205,21 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		workLines = append(workLines, formatOpenWorkLine(ow, nowMs, staleCutoffMs, isWorker))
 	}
 
-	notes := selectOpeningNotes(st.EventNotes, visibleDomains, opts.Scope, isWorker)
-	noteLines := make([]string, len(notes))
-	for i, n := range notes {
-		noteLines[i] = formatNoteLine(i+1, *n, delta)
+	rawNotes := selectOpeningNotes(st.EventNotes, visibleDomains, opts.Scope, isWorker)
+	notes := deduplicateNotesAgainstPreferences(rawNotes, renderedPrefs)
+	notes, l1Notes := selectAndRankOpeningNotes(notes, opts.Scope, cleanQuery, lexRules, ranker, isWorker, nowMs)
+
+	noteLines := make([]string, len(l1Notes))
+	noteKeys := make([]string, len(l1Notes))
+	for i, n := range l1Notes {
+		noteLines[i] = formatNoteLine(i+1, *n)
+		noteKeys[i] = n.ID
 	}
 
 	// Section 3 items.
 	var proposalLines []string
 	if !isWorker {
-		props := selectOpeningProposals(st.Proposals, visibleDomains, 2)
-		for _, p := range props {
-			proposalLines = append(proposalLines, formatProposalLine(p, delta))
-		}
+		proposalLines = buildProposalLines(st.Proposals, visibleDomains, opts.Scope, lexMap, delta)
 	}
 
 	coordBlock := formatCoordSection(cfg, opts, st.Rev, loc, isWorker, isCraft)
@@ -195,24 +235,29 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	coreText := strings.Join(core, "\n\n")
 	coreCost := guard.MeasureTokens(coreText)
 	coordCost := guard.MeasureTokens(coordBlock)
-	trunk := measureBlock(trunkHeading(visibleDomains, cfg.Domains, isCraft), trunkLines)
-	threads := measureBlock("[未解挂念 · threads]", threadLines)
-	rules := measureBlock(ruleHeading, ruleLines)
-	marks := measureBlock(marksHeading(opts.MatchedFiles, isWorker), markLines)
-	worksBlock := measureBlock(openWorksHeading(visibleDomains, cfg.Domains, isWorker, isCraft), workLines)
+	trunk := measureBlock(trunkHeading(visibleDomains, cfg.Domains, isCraft), trunkLines, nil)
+	threads := measureBlock("[未解挂念 · threads]", threadLines, nil)
+	rules := measureBlock(ruleHeading, ruleLines, nil)
+	marks := measureBlock(marksHeading(opts.MatchedFiles, isWorker), markLines, markKeys)
+	worksBlock := measureBlock(openWorksHeading(visibleDomains, cfg.Domains, isWorker, isCraft), workLines, nil)
 	// Measure the variable-width heading with an empty count. Only its ASCII digits change.
 	noteHeading := func(count string) string {
 		return notesHeading(opts.Scope, visibleDomains, cfg.Domains, count, isWorker, isCraft)
 	}
-	noteBlock := measureBlock(noteHeading(""), noteLines)
+	noteBlock := measureBlock(noteHeading(""), noteLines, noteKeys)
+	radarBlock := measureBlock(radarHeading(isWorker), nil, nil)
 	countInHeading := !isWorker && !isCraft && len(visibleDomains) < len(cfg.Domains)
-	proposals := measureBlock("[待确认自迭代提案 · proposals]", proposalLines)
+	proposals := measureBlock("[待确认自迭代提案 · proposals]", proposalLines, nil)
 
 	const trunkNotice = "- … 另有 %s 条早期主干已折叠，需要时调 h8s_recall"
 	const noteNotice = "… 另有 %s 条本场域早期便签，需要时调 h8s_recall"
 	trunkNoticeCost := guard.MeasureTokens(fmt.Sprintf(trunkNotice, "") + "\n")
 	noteNoticeCost := guard.MeasureTokens(fmt.Sprintf(noteNotice, "") + "\n")
-	trunkFolded, notesFolded := 0, 0
+
+	totalScopeNotes := len(notes)
+	trunkFolded := 0
+	notesFolded := totalScopeNotes - len(noteBlock.lines)
+
 	sec1Cost := func() guard.TokenUnits {
 		cost := trunk.units
 		if len(trunk.lines) > 0 && trunkFolded > 0 {
@@ -221,43 +266,119 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		return joinedUnits(coreCost, cost, threads.units)
 	}
 	sec2Cost := func() guard.TokenUnits {
-		cost := noteBlock.units
-		if n := len(noteBlock.lines); n > 0 {
-			if countInHeading {
-				cost += digitUnits(n)
-			}
-			if notesFolded > 0 {
-				cost += noteNoticeCost + digitUnits(notesFolded)
+		nCost := noteBlock.units
+		if n := len(noteBlock.lines); n > 0 && countInHeading {
+			nCost += digitUnits(n)
+		}
+		rCost := radarBlock.units
+		if notesFolded > 0 {
+			notice := noteNoticeCost + digitUnits(notesFolded)
+			if len(radarBlock.lines) > 0 {
+				rCost += notice
+			} else if len(noteBlock.lines) > 0 {
+				nCost += notice
 			}
 		}
-		return joinedUnits(rules.units, marks.units, worksBlock.units, cost)
+		return joinedUnits(rules.units, marks.units, worksBlock.units, nCost, rCost)
 	}
 	sec3Cost := func() guard.TokenUnits { return joinedUnits(proposals.units, coordCost) }
 
+	// Section 1 Macro Arc Floor trimming:
+	// Protect up to 2 open threads, newest 1 L2 month fold, and newest 2 L1 week folds
+	// while folding oldest unprotected L0 daily nodes first. Under extreme pressure,
+	// gracefully shed remaining threads -> L1 folds -> L2 folds -> pinned/last L0.
+	dropTrunkAt := func(idx int) bool {
+		if !trunk.dropAt(idx) {
+			return false
+		}
+		trunkNodes = slices.Delete(trunkNodes, idx, idx+1)
+		trunkFolded++
+		return true
+	}
 	trim1 := func() bool {
+		// 1. Drop oldest unprotected L0 daily node, keeping the newest L0 until final shedding.
+		unprotectedL0Count := 0
+		firstUnprotectedL0 := -1
+		for i, tn := range trunkNodes {
+			if tn.Level == 0 && !tn.Pinned {
+				if firstUnprotectedL0 < 0 {
+					firstUnprotectedL0 = i
+				}
+				unprotectedL0Count++
+			}
+		}
+		if unprotectedL0Count > 1 {
+			return dropTrunkAt(firstUnprotectedL0)
+		}
+		// 2. Drop excess threads above the 2-thread floor.
+		if len(threads.lines) > 2 {
+			return threads.dropLast()
+		}
+		// 3. Drop oldest excess L1 folds above the newest 2 L1 floor.
+		l1Count, firstUnprotectedL1 := 0, -1
+		for i, tn := range trunkNodes {
+			if tn.Level == 1 {
+				l1Count++
+				if !tn.Pinned && firstUnprotectedL1 < 0 {
+					firstUnprotectedL1 = i
+				}
+			}
+		}
+		if l1Count > 2 && firstUnprotectedL1 >= 0 {
+			return dropTrunkAt(firstUnprotectedL1)
+		}
+		// 4. Drop oldest excess L2 folds above the newest 1 L2 floor.
+		l2Count, firstUnprotectedL2 := 0, -1
+		for i, tn := range trunkNodes {
+			if tn.Level == 2 {
+				l2Count++
+				if !tn.Pinned && firstUnprotectedL2 < 0 {
+					firstUnprotectedL2 = i
+				}
+			}
+		}
+		if l2Count > 1 && firstUnprotectedL2 >= 0 {
+			return dropTrunkAt(firstUnprotectedL2)
+		}
+		// 5. Extreme tight budget: shed remaining threads.
 		if threads.dropLast() {
 			return true
 		}
-		// Trunk runs oldest to newest, unlike the other blocks.
-		if len(trunk.lines) == 0 {
-			return false
+		// 6. Shed protected L1 folds (oldest first).
+		if firstUnprotectedL1 >= 0 {
+			return dropTrunkAt(firstUnprotectedL1)
 		}
-		trunk.units -= trunk.costs[0]
-		trunk.lines, trunk.costs = trunk.lines[1:], trunk.costs[1:]
-		trunkFolded++
-		if len(trunk.lines) == 0 {
-			trunk.units = 0
+		// 7. Shed protected L2 folds (oldest first).
+		if firstUnprotectedL2 >= 0 {
+			return dropTrunkAt(firstUnprotectedL2)
 		}
-		return true
+		// 8. Finally shed pinned nodes and the last remaining L0 node (oldest first).
+		if len(trunk.lines) > 0 {
+			return dropTrunkAt(0)
+		}
+		return false
 	}
+
 	prefFloor := protectedRules
 	if !delta && !isWorker {
 		prefFloor = min(len(rules.lines), protectedRules+2)
 	}
-	noteFloor := 2
-	if opts.Scope == "workspace:general" {
-		noteFloor = 0
+	markFloor := min(2, engMarkCount)
+	noteFloor := 0
+	if opts.Scope != "workspace:general" {
+		decidedInL1 := 0
+		for _, n := range l1Notes {
+			if n.StatusTag == "decided" && !n.PendingVerify {
+				decidedInL1++
+			}
+		}
+		if decidedInL1 > 0 {
+			noteFloor = min(2, decidedInL1)
+		} else {
+			noteFloor = min(1, len(noteBlock.lines))
+		}
 	}
+
 	// Keep the two newest active handoffs addressable. Start with complete
 	// lines and only measure the compact alternatives under actual pressure.
 	var previews []workPreview
@@ -286,24 +407,30 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		if delta && len(rules.lines) > protectedRules {
 			return rules.dropLast()
 		}
-		// In workspace:general, catch-all notes (already summarized in trunk) yield
-		// before marks, top behavioral preferences, and active open_works.
-		if len(noteBlock.lines) > noteFloor {
+		// In workspace:general, catch-all notes yield before marks, preferences, and open_works.
+		if opts.Scope == "workspace:general" && len(noteBlock.lines) > noteFloor {
 			noteBlock.dropLast()
-			notesFolded++
+			notesFolded = totalScopeNotes - len(noteBlock.lines) - len(radarBlock.lines)
 			return true
 		}
-		if len(marks.lines) > 1 {
+		// Shed excess marks (generic tool:* marks sit at the tail after engineering marks).
+		if len(marks.lines) > markFloor {
 			return marks.dropLast()
 		}
+		// In scoped workspaces, tail global preferences yield ahead of scope-matched L1 notes.
 		if len(rules.lines) > prefFloor {
 			return rules.dropLast()
+		}
+		if len(noteBlock.lines) > noteFloor {
+			noteBlock.dropLast()
+			notesFolded = totalScopeNotes - len(noteBlock.lines) - len(radarBlock.lines)
+			return true
 		}
 		if reduceWork() {
 			return true
 		}
-		// When all bulky lines are compact, prefer one of each over losing
-		// the last work key or the last applicable preference.
+		// When all bulky lines are compact, prefer keeping one of each block over losing
+		// the last work key, engineering mark, or top preference.
 		if len(worksBlock.lines) > 1 {
 			return worksBlock.dropLast()
 		}
@@ -312,8 +439,11 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		}
 		if len(noteBlock.lines) > 1 {
 			noteBlock.dropLast()
-			notesFolded++
+			notesFolded = totalScopeNotes - len(noteBlock.lines) - len(radarBlock.lines)
 			return true
+		}
+		if len(marks.lines) > 1 {
+			return marks.dropLast()
 		}
 		if len(worksBlock.lines) > 0 && len(rules.lines) > protectedRules && marks.dropLast() {
 			return true
@@ -325,7 +455,7 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 			return true
 		}
 		if noteBlock.dropLast() {
-			notesFolded++
+			notesFolded = totalScopeNotes - len(noteBlock.lines) - len(radarBlock.lines)
 			return true
 		}
 		return marks.dropLast() ||
@@ -348,7 +478,7 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		// The total cap also includes the envelope. Give up older trunk
 		// history before sacrificing a compact handoff or the current lens.
 		atLensFloor := len(rules.lines) <= prefFloor && len(worksBlock.lines) <= len(previews) &&
-			len(noteBlock.lines) <= noteFloor && len(marks.lines) <= 1
+			len(noteBlock.lines) <= noteFloor && len(marks.lines) <= markFloor
 		if !isWorker && !delta && atLensFloor {
 			if reduceWork() || (len(threads.lines) > 0 || len(trunk.lines) > 1) && trim1() {
 				continue
@@ -367,7 +497,7 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	if !delta {
 		rules.backfillUpTo(protectedRules, fitsSec2AndTotal)
 	}
-	marks.backfillUpTo(1, fitsSec2AndTotal)
+	marks.backfillUpTo(markFloor, fitsSec2AndTotal)
 	compactCount := 0
 	if !delta {
 		rules.backfillUpTo(prefFloor, fitsSec2AndTotal)
@@ -379,7 +509,87 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		}
 	}
 	worksBlock.backfillUpTo(len(worksBlock.origLines), fitsSec2AndTotal)
+
+	// Pack L2 Intuition Radar for remaining decided notes not shown in L1 Full-Text.
+	if opts.Scope != "workspace:general" && opts.Tier != TierStatic {
+		l1IncludedSet := make(map[*spine.EventNote]struct{}, len(noteBlock.lines))
+		for _, n := range l1Notes[:len(noteBlock.lines)] {
+			l1IncludedSet[n] = struct{}{}
+		}
+		radarCap := interactiveRadarCap
+		if isWorker {
+			radarCap = workerRadarCap
+		}
+		radarCandidates := make([]string, 0, min(radarCap, len(notes)))
+		for _, n := range notes {
+			if n.StatusTag != "decided" || n.PendingVerify || n.PendingRetract {
+				continue
+			}
+			if _, inL1 := l1IncludedSet[n]; inL1 {
+				continue
+			}
+			line := formatRadarLine(*n)
+			if delta {
+				line = withoutProvenance(line)
+			}
+			radarCandidates = append(radarCandidates, line)
+			if len(radarCandidates) >= radarCap {
+				break
+			}
+		}
+		if len(radarCandidates) > 0 {
+			scopedPrefs := 0
+			for _, sr := range renderedPrefs {
+				if sf := strings.TrimSpace(sr.ScopeFilter); sf != "" && sf != "*" {
+					scopedPrefs++
+				}
+			}
+			radarRuleFloor := min(len(rules.lines), max(prefFloor, protectedRules+scopedPrefs+2))
+			for !delta && !isWorker && len(rules.lines) > radarRuleFloor {
+				rules.dropLast()
+			}
+			radarMarkFloor := max(markFloor, 2)
+			for min(sec2Budget-sec2Cost().Tokens(), totalBudget-totalCost()) < 320 && len(marks.lines) > radarMarkFloor {
+				marks.dropLast()
+			}
+		}
+		for _, line := range radarCandidates {
+			prevUnits := radarBlock.units
+			prevFolded := notesFolded
+			cost := guard.MeasureTokens(line) + 1
+			if len(radarBlock.lines) == 0 {
+				radarBlock.units = radarBlock.headingCost + cost
+			} else {
+				radarBlock.units += cost
+			}
+			radarBlock.lines = append(radarBlock.lines, line)
+			radarBlock.costs = append(radarBlock.costs, cost)
+			notesFolded = totalScopeNotes - len(noteBlock.lines) - len(radarBlock.lines)
+			if !fitsSec2AndTotal() {
+				radarBlock.lines = radarBlock.lines[:len(radarBlock.lines)-1]
+				radarBlock.costs = radarBlock.costs[:len(radarBlock.costs)-1]
+				radarBlock.units = prevUnits
+				notesFolded = prevFolded
+				break
+			}
+		}
+	}
+
+	marks.backfillUpTo(len(marks.origLines), fitsSec2AndTotal)
 	rules.backfillUpTo(len(rules.origLines), fitsSec2AndTotal)
+
+	// Collect shown IDs for mid-epoch volatile-tail deduplication (included marks + L1 full notes).
+	var shownIDs []string
+	for _, k := range marks.keys {
+		if k != "" {
+			shownIDs = append(shownIDs, k)
+		}
+	}
+	for _, k := range noteBlock.keys {
+		if k != "" {
+			shownIDs = append(shownIDs, k)
+		}
+	}
 
 	// Assemble only once, after all section and total budgets are settled.
 	var blocks []string
@@ -392,13 +602,15 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	if len(noteBlock.lines) > 0 && countInHeading {
 		noteBlock.heading = noteHeading(strconv.Itoa(len(noteBlock.lines)))
 	}
-	for _, block := range []*lineBlock{&trunk, &threads, &rules, &marks, &worksBlock, &noteBlock, &proposals} {
+	for _, block := range []*lineBlock{&trunk, &threads, &rules, &marks, &worksBlock, &noteBlock, &radarBlock, &proposals} {
 		if len(block.lines) == 0 {
 			continue
 		}
 		text := block.heading + "\n" + strings.Join(block.lines, "\n")
-		if block == &noteBlock && notesFolded > 0 {
-			text += "\n" + fmt.Sprintf(noteNotice, strconv.Itoa(notesFolded))
+		if notesFolded > 0 {
+			if block == &radarBlock || (block == &noteBlock && len(radarBlock.lines) == 0) {
+				text += "\n" + fmt.Sprintf(noteNotice, strconv.Itoa(notesFolded))
+			}
 		}
 		blocks = append(blocks, text)
 	}
@@ -413,18 +625,20 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		SnapshotRev:     st.Rev,
 		EstimatedTokens: totalCost(),
 		XML:             xmlOut,
+		ShownIDs:        shownIDs,
 		Sections: RenderedCounts{
-			TrunkIncluded:     len(trunk.lines),
-			TrunkFolded:       trunkFolded,
-			ThreadsIncluded:   len(threads.lines),
-			RedlinesIncluded:  redlines,
-			SoftRulesIncluded: len(rules.lines) - redlines,
-			MarksIncluded:     len(marks.lines),
-			OpenWorksIncluded: len(worksBlock.lines),
-			OpenWorksCompact:  compactCount,
-			NotesIncluded:     len(noteBlock.lines),
-			NotesFolded:       notesFolded,
-			ProposalsIncluded: len(proposals.lines),
+			TrunkIncluded:      len(trunk.lines),
+			TrunkFolded:        trunkFolded,
+			ThreadsIncluded:    len(threads.lines),
+			RedlinesIncluded:   redlines,
+			SoftRulesIncluded:  len(rules.lines) - redlines,
+			MarksIncluded:      len(marks.lines),
+			OpenWorksIncluded:  len(worksBlock.lines),
+			OpenWorksCompact:   compactCount,
+			NotesIncluded:      len(noteBlock.lines),
+			NotesRadarIncluded: len(radarBlock.lines),
+			NotesFolded:        notesFolded,
+			ProposalsIncluded:  len(proposals.lines),
 		},
 	}
 }
@@ -435,15 +649,22 @@ type lineBlock struct {
 	headingCost guard.TokenUnits
 	lines       []string
 	costs       []guard.TokenUnits
+	keys        []string
 	origLines   []string
 	origCosts   []guard.TokenUnits
+	origKeys    []string
 	cursor      int
 	units       guard.TokenUnits
 }
 
-func measureBlock(heading string, lines []string) lineBlock {
+func measureBlock(heading string, lines, keys []string) lineBlock {
 	hc := guard.MeasureTokens(heading)
 	origLines := slices.Clone(lines)
+	origKeys := slices.Clone(keys)
+	if len(origKeys) < len(origLines) {
+		origKeys = make([]string, len(origLines))
+		copy(origKeys, keys)
+	}
 	origCosts := make([]guard.TokenUnits, len(lines))
 	var units guard.TokenUnits
 	if len(lines) > 0 {
@@ -458,8 +679,10 @@ func measureBlock(heading string, lines []string) lineBlock {
 		headingCost: hc,
 		lines:       slices.Clone(origLines),
 		costs:       slices.Clone(origCosts),
+		keys:        slices.Clone(origKeys),
 		origLines:   origLines,
 		origCosts:   origCosts,
+		origKeys:    origKeys,
 		cursor:      len(origLines),
 		units:       units,
 	}
@@ -473,8 +696,23 @@ func (b *lineBlock) dropLast() bool {
 	b.units -= b.costs[n-1]
 	b.lines = b.lines[:n-1]
 	b.costs = b.costs[:n-1]
+	b.keys = b.keys[:n-1]
 	b.cursor = n - 1
 	if n == 1 {
+		b.units = 0
+	}
+	return true
+}
+
+func (b *lineBlock) dropAt(idx int) bool {
+	if idx < 0 || idx >= len(b.lines) {
+		return false
+	}
+	b.units -= b.costs[idx]
+	b.lines = slices.Delete(b.lines, idx, idx+1)
+	b.costs = slices.Delete(b.costs, idx, idx+1)
+	b.keys = slices.Delete(b.keys, idx, idx+1)
+	if len(b.lines) == 0 {
 		b.units = 0
 	}
 	return true
@@ -495,9 +733,11 @@ func (b *lineBlock) backfillUpTo(limit int, fits func() bool) {
 		}
 		b.lines = append(b.lines, b.origLines[i])
 		b.costs = append(b.costs, b.origCosts[i])
+		b.keys = append(b.keys, b.origKeys[i])
 		if !fits() {
 			b.lines = b.lines[:len(b.lines)-1]
 			b.costs = b.costs[:len(b.costs)-1]
+			b.keys = b.keys[:len(b.keys)-1]
 			b.units = prevUnits
 		}
 	}
@@ -522,7 +762,7 @@ func joinedUnits(parts ...guard.TokenUnits) guard.TokenUnits {
 	return total
 }
 
-func fullRules(all []spine.SlotRule, visibleDomains []string, scope string, isWorker bool) ([]string, int, int) {
+func fullRules(all []spine.SlotRule, visibleDomains []string, scope string, isWorker bool) ([]string, int, int, []spine.SlotRule) {
 	var redlineLines []string
 	var pendingRedlineLines []string
 	var softRuleLines []string
@@ -577,7 +817,7 @@ func fullRules(all []spine.SlotRule, visibleDomains []string, scope string, isWo
 		softRuleLines = append(pendingRedlineLines, softRuleLines...)
 	}
 
-	return append(redlineLines, softRuleLines...), len(redlineLines), protectedRules
+	return append(redlineLines, softRuleLines...), len(redlineLines), protectedRules, prefRules
 }
 
 func ruleAppliesToScope(scopeFilter, scope string) bool {
@@ -585,6 +825,310 @@ func ruleAppliesToScope(scopeFilter, scope string) bool {
 		return true
 	}
 	return config.MatchScopePattern(scopeFilter, scope)
+}
+
+func selectAndCleanMarks(all []spine.Mark, scope string, stackTokens []string, cleanQuery string, lexRules []spine.SlotRule, ranker Ranker, nowMs int64) ([]spine.Mark, int) {
+	matched := spine.MatchingMarks(all, scope, stackTokens)
+	if len(matched) == 0 {
+		return nil, 0
+	}
+	scopeTokenSet := make(map[string]struct{})
+	for _, tok := range spine.ScopeTokens(scope) {
+		scopeTokenSet[strings.ToLower(tok)] = struct{}{}
+	}
+
+	var engMarks, toolMarks []spine.Mark
+	for _, m := range matched {
+		if isGenericToolMark(m, scopeTokenSet) {
+			toolMarks = append(toolMarks, m)
+		} else {
+			engMarks = append(engMarks, m)
+		}
+	}
+
+	if cleanQuery != "" && len(engMarks) > 1 {
+		cands := make([]RankCandidate, len(engMarks))
+		for i, m := range engMarks {
+			cands[i] = RankCandidate{
+				ID:         m.TriggerKey,
+				Kind:       "mark",
+				TriggerKey: m.TriggerKey,
+				Title:      m.MatchTokens,
+				Body:       m.Lesson,
+				Timestamp:  m.LastHitAt,
+			}
+		}
+		ranked := ranker.Rank(RankRequest{Query: cleanQuery, Scope: scope, Lexicon: lexRules, NowMs: nowMs}, cands)
+		scoreByKey := make(map[string]RankedItem, len(ranked))
+		for _, r := range ranked {
+			scoreByKey[r.ID] = r
+		}
+		sort.SliceStable(engMarks, func(i, j int) bool {
+			ri, rj := scoreByKey[engMarks[i].TriggerKey], scoreByKey[engMarks[j].TriggerKey]
+			hi := ri.Score > lexicalMatchFloor
+			hj := rj.Score > lexicalMatchFloor
+			if hi != hj {
+				return hi
+			}
+			if hi && ri.HighConfidenceHit != rj.HighConfidenceHit {
+				return ri.HighConfidenceHit
+			}
+			if hi && ri.Score != rj.Score {
+				return ri.Score > rj.Score
+			}
+			return false
+		})
+	}
+
+	if len(toolMarks) > 1 {
+		toolMarks = toolMarks[:1]
+	}
+	return append(engMarks, toolMarks...), len(engMarks)
+}
+
+func isGenericToolMark(m spine.Mark, scopeTokenSet map[string]struct{}) bool {
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(m.TriggerKey)), "tool:") {
+		return false
+	}
+	for _, mt := range guard.ParseMatchTokens(m.MatchTokens) {
+		if mt == "*" {
+			continue
+		}
+		if _, ok := scopeTokenSet[mt]; ok {
+			return false
+		}
+	}
+	return true
+}
+
+func deduplicateNotesAgainstPreferences(notes []*spine.EventNote, renderedPrefs []spine.SlotRule) []*spine.EventNote {
+	if len(notes) == 0 || len(renderedPrefs) == 0 {
+		return notes
+	}
+	prefAnchors := make(map[string]struct{}, len(renderedPrefs))
+	prefNormStmts := make([]string, 0, len(renderedPrefs))
+	for _, sr := range renderedPrefs {
+		if a := strings.TrimSpace(sr.AuthorityAnchor); a != "" {
+			prefAnchors[a] = struct{}{}
+		}
+		if ns := normalizeDedupText(sr.Statement); ns != "" {
+			prefNormStmts = append(prefNormStmts, ns)
+		}
+	}
+	out := make([]*spine.EventNote, 0, len(notes))
+	for _, n := range notes {
+		if isNoteDuplicateOfPreference(*n, prefAnchors, prefNormStmts) {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+func normalizeDedupText(s string) string {
+	return strings.TrimRight(guard.NormalizeQuote(s), "。.!！?？;；")
+}
+
+func isNoteDuplicateOfPreference(n spine.EventNote, prefAnchors map[string]struct{}, prefNormStmts []string) bool {
+	if a := strings.TrimSpace(n.AuthorityAnchor); a != "" {
+		if _, ok := prefAnchors[a]; ok {
+			return true
+		}
+	}
+	nd := normalizeDedupText(n.Decision)
+	if nd == "" {
+		return false
+	}
+	ndRunes := utf8.RuneCountInString(nd)
+	for _, stmt := range prefNormStmts {
+		if nd == stmt {
+			return true
+		}
+		if ndRunes >= 8 && strings.Contains(stmt, nd) {
+			return true
+		}
+	}
+	return false
+}
+
+func selectAndRankOpeningNotes(notes []*spine.EventNote, scope, cleanQuery string, lexRules []spine.SlotRule, ranker Ranker, isWorker bool, nowMs int64) (ordered []*spine.EventNote, l1 []*spine.EventNote) {
+	if len(notes) == 0 {
+		return nil, nil
+	}
+	l1Cap := interactiveL1NoteCap
+	if isWorker {
+		l1Cap = workerL1NoteCap
+	}
+
+	if scope == "workspace:general" {
+		if cleanQuery == "" {
+			return notes, nil
+		}
+		cands := buildNoteRankCandidates(notes)
+		ranked := ranker.Rank(RankRequest{Query: cleanQuery, Scope: scope, Lexicon: lexRules, NowMs: nowMs}, cands)
+		byID := make(map[string]*spine.EventNote, len(notes))
+		for _, n := range notes {
+			byID[n.ID] = n
+		}
+		var hcNotes []*spine.EventNote
+		hcSet := make(map[string]struct{})
+		for _, r := range ranked {
+			if !r.HighConfidenceHit {
+				continue
+			}
+			if n, ok := byID[r.ID]; ok {
+				hcNotes = append(hcNotes, n)
+				hcSet[n.ID] = struct{}{}
+			}
+		}
+		if len(hcNotes) == 0 {
+			return notes, nil
+		}
+		ordered = make([]*spine.EventNote, 0, len(notes))
+		ordered = append(ordered, hcNotes...)
+		for _, n := range notes {
+			if _, ok := hcSet[n.ID]; !ok {
+				ordered = append(ordered, n)
+			}
+		}
+		return ordered, slices.Clone(hcNotes[:min(l1Cap, len(hcNotes))])
+	}
+
+	if cleanQuery == "" {
+		return notes, slices.Clone(notes[:min(l1Cap, len(notes))])
+	}
+
+	cands := buildNoteRankCandidates(notes)
+	ranked := ranker.Rank(RankRequest{Query: cleanQuery, Scope: scope, Lexicon: lexRules, NowMs: nowMs}, cands)
+	scoreByID := make(map[string]RankedItem, len(ranked))
+	for _, r := range ranked {
+		scoreByID[r.ID] = r
+	}
+
+	keepRecent := 2
+	if isWorker {
+		keepRecent = 1
+	}
+	pinned := make([]*spine.EventNote, 0, keepRecent)
+	rest := make([]*spine.EventNote, 0, len(notes))
+	for _, n := range notes {
+		if len(pinned) < keepRecent && n.StatusTag == "decided" && !n.PendingVerify {
+			pinned = append(pinned, n)
+			continue
+		}
+		rest = append(rest, n)
+	}
+
+	sort.SliceStable(rest, func(i, j int) bool {
+		ri, rj := scoreByID[rest[i].ID], scoreByID[rest[j].ID]
+		hi := ri.Score > lexicalMatchFloor
+		hj := rj.Score > lexicalMatchFloor
+		if hi != hj {
+			return hi
+		}
+		if hi {
+			if ri.HighConfidenceHit != rj.HighConfidenceHit {
+				return ri.HighConfidenceHit
+			}
+			if ri.Score != rj.Score {
+				return ri.Score > rj.Score
+			}
+			if rest[i].OccurredAt != rest[j].OccurredAt {
+				return rest[i].OccurredAt > rest[j].OccurredAt
+			}
+			return rest[i].ID < rest[j].ID
+		}
+		return false
+	})
+
+	ordered = make([]*spine.EventNote, 0, len(notes))
+	ordered = append(ordered, pinned...)
+	ordered = append(ordered, rest...)
+	return ordered, slices.Clone(ordered[:min(l1Cap, len(ordered))])
+}
+
+func buildNoteRankCandidates(notes []*spine.EventNote) []RankCandidate {
+	cands := make([]RankCandidate, len(notes))
+	for i, n := range notes {
+		cands[i] = RankCandidate{
+			ID:        n.ID,
+			Kind:      "note",
+			Title:     n.Title,
+			Body:      strings.Join([]string{n.Decision, n.TechWhy, n.Premise, n.PainSummary}, " "),
+			Timestamp: n.OccurredAt,
+			Scope:     n.Scope,
+		}
+	}
+	return cands
+}
+
+func buildProposalLines(all []spine.Proposal, visibleDomains []string, scope string, lexMap map[string][]string, delta bool) []string {
+	pending := selectOpeningProposals(all, visibleDomains, 0)
+	if len(pending) == 0 {
+		return nil
+	}
+	if !strings.HasPrefix(scope, "repo:") {
+		if len(pending) > 2 {
+			pending = pending[:2]
+		}
+		lines := make([]string, len(pending))
+		for i, p := range pending {
+			lines[i] = formatProposalLine(p, delta)
+		}
+		return lines
+	}
+
+	scopeMatchTerms := expandRepoProposalTokens(scope, lexMap)
+	var matching []spine.Proposal
+	var crossIDs []string
+	for _, p := range pending {
+		hay := strings.ToLower(strings.Join([]string{p.TargetKey, p.Summary, p.Reason, p.PayloadJSON}, " "))
+		hit := false
+		for _, tok := range scopeMatchTerms {
+			if containsHyphenBoundedToken(hay, tok) {
+				hit = true
+				break
+			}
+		}
+		if hit {
+			matching = append(matching, p)
+		} else {
+			crossIDs = append(crossIDs, p.ID)
+		}
+	}
+	if len(matching) > 2 {
+		matching = matching[:2]
+	}
+	var lines []string
+	for _, p := range matching {
+		lines = append(lines, formatProposalLine(p, delta))
+	}
+	if len(crossIDs) > 0 {
+		lines = append(lines, fmt.Sprintf("- 另有 %d 条跨场域待批提案 (%s)，闲时可调 h8s_recall 审阅。", len(crossIDs), strings.Join(crossIDs, ", ")))
+	}
+	return lines
+}
+
+func expandRepoProposalTokens(scope string, lexMap map[string][]string) []string {
+	var out []string
+	add := func(s string) {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "" || slices.Contains(out, s) {
+			return
+		}
+		out = append(out, s)
+	}
+	base := spine.ScopeTokens(scope)
+	if slug := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(scope)), "repo:"); slug != "" {
+		base = append(base, slug)
+	}
+	for _, tok := range base {
+		add(tok)
+		for _, alias := range lexMap[strings.ToLower(tok)] {
+			add(alias)
+		}
+	}
+	return out
 }
 
 func selectOpeningTrunkNodes(all []spine.TrunkNode, visibleDomains []string, nowMs int64) []*spine.TrunkNode {
@@ -715,36 +1259,10 @@ func selectOpeningProposals(all []spine.Proposal, visibleDomains []string, limit
 		}
 		return out[i].ID < out[j].ID
 	})
-	if len(out) > limit {
+	if limit > 0 && len(out) > limit {
 		out = out[:limit]
 	}
 	return out
-}
-
-// Keep the authority (or first source) and prefer a complementary commit/source
-// pair. The underlying anchor list remains complete for recall.
-func inlineAnchors(authority string, anchors []string) string {
-	first, second := authority, ""
-	for _, a := range anchors {
-		if a == "" || a == first {
-			continue
-		}
-		if first == "" {
-			first = a
-			continue
-		}
-		if strings.HasPrefix(first, "git://") != strings.HasPrefix(a, "git://") {
-			second = a
-			break
-		}
-		if second == "" {
-			second = a
-		}
-	}
-	if second == "" {
-		return first
-	}
-	return first + ", " + second
 }
 
 func formatTrunkLine(tn spine.TrunkNode, isCraft bool) string {
@@ -771,12 +1289,12 @@ func formatTrunkLine(tn spine.TrunkNode, isCraft bool) string {
 	if tn.Pinned {
 		meta = append(meta, "置顶")
 	}
-	return fmt.Sprintf("- [%s] %s [%s]。", strings.Join(meta, " · "), strings.TrimRight(tn.SummaryText, "。."), inlineAnchors("", tn.Anchors))
+	return fmt.Sprintf("- [%s] %s。", strings.Join(meta, " · "), strings.TrimRight(tn.SummaryText, "。."))
 }
 
 func formatThreadLine(th spine.Thread) string {
-	return fmt.Sprintf("- [%s · %s] 好奇：%s｜预期：%s｜认错条件：%s [%s]。",
-		th.ID, th.Domain, th.Curiosity, th.Expectation, th.FalsifyIf, inlineAnchors("", th.Anchors))
+	return fmt.Sprintf("- [%s · %s] 好奇：%s｜预期：%s｜认错条件：%s。",
+		th.ID, th.Domain, th.Curiosity, th.Expectation, th.FalsifyIf)
 }
 
 func formatRedlineLine(sr spine.SlotRule, isWorker bool) string {
@@ -790,12 +1308,20 @@ func formatRedlineLine(sr spine.SlotRule, isWorker bool) string {
 		}
 	}
 	pending := formatRulePendingSuffix(sr)
-	return fmt.Sprintf("- %s%s%s [%s]。", tag, strings.TrimRight(sr.Statement, "。."), pending, sr.AuthorityAnchor)
+	slot := ""
+	if strings.TrimSpace(sr.SlotKey) != "" {
+		slot = " [slot:" + sr.SlotKey + "]"
+	}
+	return fmt.Sprintf("- %s%s%s%s。", tag, strings.TrimRight(sr.Statement, "。."), pending, slot)
 }
 
 func formatPreferenceLine(sr spine.SlotRule) string {
 	pending := formatRulePendingSuffix(sr)
-	return fmt.Sprintf("- [偏好] %s%s [%s]。", strings.TrimRight(sr.Statement, "。."), pending, sr.AuthorityAnchor)
+	slot := ""
+	if strings.TrimSpace(sr.SlotKey) != "" {
+		slot = " [slot:" + sr.SlotKey + "]"
+	}
+	return fmt.Sprintf("- [偏好] %s%s%s。", strings.TrimRight(sr.Statement, "。."), pending, slot)
 }
 
 func formatRulePendingSuffix(sr spine.SlotRule) string {
@@ -817,13 +1343,13 @@ func formatRulePendingSuffix(sr spine.SlotRule) string {
 
 func formatMarkLine(m spine.Mark, isWorker bool) string {
 	if isWorker {
-		return fmt.Sprintf("- [警惕 %.2f · %s] %s [%s]。", m.EffectiveW, m.TriggerKey, strings.TrimRight(m.Lesson, "。."), inlineAnchors("", m.Anchors))
+		return fmt.Sprintf("- [警惕 %.2f · %s] %s。", m.EffectiveW, m.TriggerKey, strings.TrimRight(m.Lesson, "。."))
 	}
-	return fmt.Sprintf("- [警惕 %.2f · 命中 %d 次 · %s] %s [%s]。", m.EffectiveW, m.HitCount, m.TriggerKey, strings.TrimRight(m.Lesson, "。."), inlineAnchors("", m.Anchors))
+	return fmt.Sprintf("- [警惕 %.2f · 命中 %d 次 · %s] %s。", m.EffectiveW, m.HitCount, m.TriggerKey, strings.TrimRight(m.Lesson, "。."))
 }
 
 // A full-tier work index is a complete, recallable address. It never
-// contains a clipped summary, next step or provenance anchor.
+// contains a clipped summary, next step, or verbose inline provenance anchor.
 type workPreview struct {
 	work        spine.OpenWork
 	full, short string
@@ -835,7 +1361,7 @@ func (p *workPreview) compact(block *lineBlock, i int, nowMs int64) bool {
 		return false
 	}
 	w := p.work
-	p.short = fmt.Sprintf("- [%s · %s · %s] [%s]", w.WorkKey, w.Domain, formatRelativeAge(nowMs-w.UpdatedAt), w.Anchor)
+	p.short = fmt.Sprintf("- [%s · %s · %s]", w.WorkKey, w.Domain, formatRelativeAge(nowMs-w.UpdatedAt))
 	cost := guard.MeasureTokens(p.short) + 1
 	if cost >= block.costs[i] {
 		return false
@@ -878,16 +1404,19 @@ func formatOpenWorkLine(ow spine.OpenWork, nowMs, staleCutoffMs int64, isWorker 
 		next = "｜下一步：" + ow.NextStep
 	}
 	if isWorker {
-		return fmt.Sprintf("- [%s]%s %s%s [%s]。", ow.WorkKey, staleTag, ow.Summary, next, ow.Anchor)
+		return fmt.Sprintf("- [%s]%s %s%s。", ow.WorkKey, staleTag, ow.Summary, next)
 	}
-	return fmt.Sprintf("- [%s @ %s · %s · %s]%s %s%s [%s]。",
-		ow.WorkKey, ow.NodeID, ow.Domain, age, staleTag, ow.Summary, next, ow.Anchor)
+	return fmt.Sprintf("- [%s @ %s · %s · %s]%s %s%s。",
+		ow.WorkKey, ow.NodeID, ow.Domain, age, staleTag, ow.Summary, next)
 }
 
-func formatNoteLine(idx int, n spine.EventNote, delta bool) string {
+func formatNoteLine(idx int, n spine.EventNote) string {
 	var tags []string
-	tags = append(tags, n.DayLocal, n.StatusTag)
-	if delta {
+	if n.DayLocal != "" {
+		tags = append(tags, n.DayLocal)
+	}
+	tags = append(tags, n.StatusTag)
+	if n.ID != "" {
 		tags = append(tags, "id="+n.ID)
 	}
 	if n.SupersedesID != "" {
@@ -905,22 +1434,25 @@ func formatNoteLine(idx int, n spine.EventNote, delta bool) string {
 	} else {
 		parts = append(parts, n.Decision)
 	}
-	if strings.TrimSpace(n.HumanQuote) != "" {
-		parts = append(parts, "原话：「"+n.HumanQuote+"」")
-	}
 	if strings.TrimSpace(n.Premise) != "" {
 		parts = append(parts, "前提："+n.Premise)
 	}
-	primary := n.AuthorityAnchor
-	if primary == "" {
-		for _, a := range n.Anchors {
-			if strings.HasPrefix(a, "git://") {
-				primary = a
-				break
-			}
+	return fmt.Sprintf("%d. [%s] %s", idx, strings.Join(tags, " · "), strings.Join(parts, "｜"))
+}
+
+func formatRadarLine(n spine.EventNote) string {
+	summary := collapseWhitespace(strings.TrimRight(strings.TrimSpace(n.Title), "。."))
+	if summary == "" {
+		summary = collapseWhitespace(strings.TrimRight(strings.TrimSpace(n.Decision), "。."))
+		if utf8.RuneCountInString(summary) > radarDecisionRunes {
+			summary = truncateRunes(summary, radarDecisionRunes) + "…"
 		}
 	}
-	return fmt.Sprintf("%d. [%s] %s [%s]", idx, strings.Join(tags, " · "), strings.Join(parts, "｜"), inlineAnchors(primary, n.Anchors))
+	return fmt.Sprintf("- %s: %s", n.ID, summary)
+}
+
+func collapseWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func formatProposalLine(p spine.Proposal, delta bool) string {
@@ -931,8 +1463,8 @@ func formatProposalLine(p spine.Proposal, delta bool) string {
 	if delta {
 		return fmt.Sprintf("- [%s · %s · %s]%s %s", p.ID, p.Domain, p.Kind, pending, p.Summary)
 	}
-	return fmt.Sprintf("- [%s · %s · %s · expected_created_at=%d]%s %s [%s]。（答复同意或驳回即可通过 h8s_record 处理）",
-		p.ID, p.Domain, p.Kind, p.CreatedAt, pending, strings.TrimRight(p.Summary, "。."), inlineAnchors("", p.Anchors))
+	return fmt.Sprintf("- [%s · %s · %s · expected_created_at=%d]%s %s。（答复同意或驳回即可通过 h8s_record 处理）",
+		p.ID, p.Domain, p.Kind, p.CreatedAt, pending, strings.TrimRight(p.Summary, "。."))
 }
 
 func formatCoordSection(cfg *config.Config, opts Options, rev int64, loc *time.Location, isWorker, isCraft bool) string {
@@ -996,6 +1528,13 @@ func notesHeading(scope string, visibleDomains, allDomains []string, count strin
 		return fmt.Sprintf("[本场域有效封口便签 · Lens: %s (仅 %s 域，共 %s 条)]", scope, strings.Join(visibleDomains, ","), count)
 	}
 	return fmt.Sprintf("[本场域有效封口便签 · Lens: %s]", scope)
+}
+
+func radarHeading(isWorker bool) string {
+	if isWorker {
+		return `[本场域历史定论雷达 · 调 h8s_recall("<id>") 展开]`
+	}
+	return `[本场域历史定论雷达 · 触及相关模块前调 h8s_recall("<id>") 核对前提]`
 }
 
 func formatRelativeAge(deltaMs int64) string {

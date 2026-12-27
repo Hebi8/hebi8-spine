@@ -194,7 +194,7 @@ func TestRemoteOpeningTiers(t *testing.T) {
 		return text.XML
 	}
 	for _, args := range []string{`{}`, `{"tier":"full"}`, `{"include_static":false}`} {
-		if got := call(all, args); !strings.Contains(got, "Untagged root") || !strings.Contains(got, "h8c://") {
+		if got := call(all, args); !strings.Contains(got, "Untagged root") || !strings.Contains(got, "[slot:pref:work]") || strings.Contains(got, "h8c://") {
 			t.Fatal(got)
 		}
 	}
@@ -240,7 +240,7 @@ func TestRemoteOpeningTiers(t *testing.T) {
 		t.Fatal(got)
 	}
 	for _, args := range []string{`{"tier":"full"}`, `{"tier":"delta","include_static":true}`, `{"include_static":true}`} {
-		if got := call(all, args); !strings.Contains(got, "Untagged root") || !strings.Contains(got, "h8c://") {
+		if got := call(all, args); !strings.Contains(got, "Untagged root") || !strings.Contains(got, "[slot:pref:work]") || strings.Contains(got, "h8c://") {
 			t.Fatal(got)
 		}
 		if got := call(work, args); strings.Contains(got, "Untagged") || strings.Contains(got, "life-memo") {

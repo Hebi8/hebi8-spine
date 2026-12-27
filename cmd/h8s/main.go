@@ -112,7 +112,7 @@ func printUsage(w io.Writer) {
 
 Usage:
   h8s init     [--type companion|craft|custom] [--preset explorer|sparring|craftsman] [--list-presets] [--root TEXT] [--root-file PATH] [--default-domain D] [--timezone TZ]
-  h8s open     [--scope S] [--domain D] [--mode interactive|worker] [--tier full|static|delta] [--mark-synced] [--format xml|json] [--cwd DIR]
+  h8s open     [--scope S] [--domain D] [--mode interactive|worker] [--tier full|static|delta] [--query TEXT] [--mark-synced] [--format xml|json] [--cwd DIR]
   h8s hook     <claude|codex|antigravity> [--subagent] [--cwd DIR] [--scope S]
   h8s recall   [query] [--scope S] [--domain <slug>|all] [--include-superseded] [--include-retracted] [--json] [--cwd DIR]
   h8s record   <rule|note|handoff|retract|proposal> [flags...] [--apply]
@@ -327,6 +327,7 @@ func runOpen(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	modeFlag := fs.String("mode", "", "persona mode: interactive|worker|off")
 	domainFlag := fs.String("domain", os.Getenv("H8S_DOMAIN"), "restrict opening to one visible domain")
 	tier := fs.String("tier", opening.TierFull, "opening tier: full|static|delta")
+	queryFlag := fs.String("query", "", "optional intent query for relevance ranking")
 	mark := fs.Bool("mark-synced", false, "remember the exported static instructions")
 	formatFlag := fs.String("format", "xml", "output format: xml|json")
 	cwdFlag := fs.String("cwd", "", "workspace directory")
@@ -386,6 +387,7 @@ func runOpen(ctx context.Context, paths config.Paths, args []string, stdout io.W
 		Mode:         mode,
 		Scope:        scopeInfo.Scope,
 		Domain:       domain,
+		Query:        strings.TrimSpace(*queryFlag),
 		StackTokens:  scopeInfo.StackTokens,
 		MatchedFiles: scopeInfo.MatchedFiles,
 		NodeName:     node.NodeName,

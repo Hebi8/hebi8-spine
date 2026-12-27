@@ -69,7 +69,7 @@ func TestStaticExportAndLocalDefaults(t *testing.T) {
 	}
 	for _, args := range [][]string{{"open"}, {"open", "--tier", "full"}, {"hook", "codex"}, {"hook", "claude"}, {"hook", "antigravity"}} {
 		got := exec(args...)
-		if !strings.Contains(got, "Example root") || !strings.Contains(got, "Review first") || !strings.Contains(got, "cli://") || strings.Contains(got, "rules_delta") {
+		if !strings.Contains(got, "Example root") || !strings.Contains(got, "Review first") || !strings.Contains(got, "[slot:rl:check]") || strings.Contains(got, "cli://") || strings.Contains(got, "rules_delta") {
 			t.Fatalf("%v: %s", args, got)
 		}
 	}
@@ -132,4 +132,36 @@ func TestOpenRestrictsExplicitDomainAndBindsMarker(t *testing.T) {
 		t.Fatal("invalid environment domain widened export")
 	}
 	mark("work")
+}
+
+func TestOpenQueryFlagRanksMatchingNotesFirst(t *testing.T) {
+	_, exec := initOpeningCLI(t)
+	const scope = "repo:example/rankcli"
+	exec("record", "note", "--scope", scope, "--domain", "work", "--title", "SQLite busy timeout", "--decision", "Set busy_timeout pragma for sqlite reader", "--apply")
+	for _, title := range []string{"Alpha note", "Beta note", "Gamma note", "Delta note", "Epsilon note", "Zeta note", "Eta note", "Theta note"} {
+		exec("record", "note", "--scope", scope, "--domain", "work", "--title", title, "--decision", "Routine milestone for "+title, "--apply")
+	}
+	raw := exec("open", "--format", "json", "--scope", scope, "--query", "busy_timeout sqlite")
+	var out opening.Rendered
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		t.Fatalf("decode open json: %v (%s)", err, raw)
+	}
+	if out.Sections.NotesIncluded != 5 || out.Sections.NotesRadarIncluded < 1 {
+		t.Fatalf("expected 5 L1 notes and >=1 radar note, got %+v", out.Sections)
+	}
+	// Verify the oldest query-matching note actually landed in L1 ShownIDs (not L2 radar).
+	foundInL1 := false
+	for _, line := range strings.Split(out.XML, "\n") {
+		if strings.Contains(line, "SQLite busy timeout") {
+			for _, id := range out.ShownIDs {
+				if strings.Contains(line, "id="+id) {
+					foundInL1 = true
+					break
+				}
+			}
+		}
+	}
+	if !foundInL1 {
+		t.Fatalf("expected query-matched note ID in L1 ShownIDs %v:\n%s", out.ShownIDs, out.XML)
+	}
 }

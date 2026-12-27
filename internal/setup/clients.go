@@ -108,7 +108,9 @@ func (c *Client) installPlugin(dir, plugin, bin, version string) error {
 		"description": "Universal cross-shell continuity and subject structure layer (h8s hook + h8s mcp).",
 	}
 	server := object{"command": bin, "args": []string{"mcp"}}
-	hook := object{"type": "command", "command": shellQuote(bin) + " hook antigravity || echo {}", "timeout": 10}
+	hookCmd := shellQuote(bin) + " hook antigravity || echo {}"
+	sessionHook := object{"type": "command", "command": hookCmd, "timeout": 10}
+	preInvHook := object{"type": "command", "command": hookCmd, "timeout": 10}
 	for _, file := range []struct {
 		path  string
 		mode  os.FileMode
@@ -116,7 +118,10 @@ func (c *Client) installPlugin(dir, plugin, bin, version string) error {
 	}{
 		{"plugin.json", 0644, manifest},
 		{"mcp_config.json", 0600, object{"mcpServers": object{name: server}}},
-		{"hooks.json", 0644, object{name + "-hooks": object{"SessionStart": []object{hook}}}},
+		{"hooks.json", 0644, object{name + "-hooks": object{
+			"SessionStart":  []object{sessionHook},
+			"PreInvocation": []object{preInvHook},
+		}}},
 	} {
 		err := c.edit(filepath.Join(plugin, file.path), file.mode, false, func([]byte) ([]byte, error) { return encode(file.value) })
 		if err != nil {
@@ -236,7 +241,7 @@ func mergeHooks(root object, host, bin string, uninstall bool) error {
 		return err
 	}
 	for event, value := range hooks {
-		if !uninstall && event != "SessionStart" && event != "SubagentStart" {
+		if !uninstall && event != "SessionStart" && event != "SubagentStart" && event != "UserPromptSubmit" {
 			continue
 		}
 		groups, ok := value.([]any)
@@ -275,18 +280,25 @@ func mergeHooks(root object, host, bin string, uninstall bool) error {
 	if uninstall {
 		return nil
 	}
-	for _, event := range []string{"SessionStart", "SubagentStart"} {
+	for _, event := range []string{"SessionStart", "SubagentStart", "UserPromptSubmit"} {
 		matcher := "startup|resume|clear|compact|fork"
 		cmd := shellQuote(bin) + " hook " + host
 		message := "Loading hebi8-spine context..."
-		if event == "SubagentStart" {
+		switch event {
+		case "SubagentStart":
 			matcher = ".*"
 			cmd += " --subagent"
 			message = "Loading hebi8-spine worker context..."
+		case "UserPromptSubmit":
+			matcher = ".*"
+			message = "Checking hebi8-spine context..."
 		}
 		handler := object{"type": "command", "command": cmd, "timeout": 5}
 		if host == "codex" {
 			handler["statusMessage"] = message
+			if event == "SessionStart" || event == "SubagentStart" {
+				handler["additionalContextLimit"] = 8000
+			}
 		}
 		groups, _ := hooks[event].([]any)
 		hooks[event] = append(groups, object{"matcher": matcher, "hooks": []object{handler}})

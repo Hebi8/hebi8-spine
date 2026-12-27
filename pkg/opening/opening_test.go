@@ -106,11 +106,14 @@ func TestBudgetFoldingNeverTrimsRedlinesOrCutsMidSentence(t *testing.T) {
 	if strings.Contains(res.XML, "决策编号 00") {
 		t.Errorf("expected oldest note 00 to be folded first")
 	}
-	// Verify every rendered note line ends cleanly with closing anchor bracket ']' (no mid-sentence cut).
+	// Verify every rendered L1 note line keeps its complete decision text and compact ID (no mid-sentence cut or verbose h8c:// anchor).
+	if strings.Contains(res.XML, "h8c://") || strings.Contains(res.XML, "cli://") {
+		t.Errorf("opening full tier should omit inline provenance URIs:\n%s", res.XML)
+	}
 	for _, line := range strings.Split(res.XML, "\n") {
 		if strings.HasPrefix(line, "1. [") || strings.HasPrefix(line, "2. [") {
-			if !strings.HasSuffix(line, "]") {
-				t.Errorf("note line appears mid-sentence truncated: %q", line)
+			if !strings.Contains(line, "id=n_20261204_") || !strings.HasSuffix(line, "绝不半句截断") {
+				t.Errorf("note line appears mid-sentence truncated or missing id: %q", line)
 			}
 		}
 	}

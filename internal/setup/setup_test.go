@@ -145,20 +145,35 @@ func TestDiscoveryAndFreshInstall(t *testing.T) {
 			t.Fatal("MCP stored in hook file")
 		}
 		hooks := root["hooks"].(object)
-		for _, event := range []string{"SessionStart", "SubagentStart"} {
+		for _, event := range []string{"SessionStart", "SubagentStart", "UserPromptSubmit"} {
 			group := hooks[event].([]any)[0].(object)
 			handler := group["hooks"].([]any)[0].(object)
 			matcher, cmd, status := "startup|resume|clear|compact|fork", `"`+bin+`" hook `+host, "Loading hebi8-spine context..."
-			if event == "SubagentStart" {
+			switch event {
+			case "SubagentStart":
 				matcher = ".*"
 				cmd += " --subagent"
 				status = "Loading hebi8-spine worker context..."
+			case "UserPromptSubmit":
+				matcher = ".*"
+				status = "Checking hebi8-spine context..."
 			}
 			if group["matcher"] != matcher || handler["command"] != cmd || handler["type"] != "command" || handler["timeout"] != float64(5) {
 				t.Fatalf("hook: %v", group)
 			}
-			if host == "codex" && handler["statusMessage"] != status {
-				t.Fatalf("message: %v", handler)
+			if host == "codex" {
+				if handler["statusMessage"] != status {
+					t.Fatalf("message: %v", handler)
+				}
+				if event == "SessionStart" || event == "SubagentStart" {
+					if handler["additionalContextLimit"] != float64(8000) {
+						t.Fatalf("expected codex %s additionalContextLimit=8000: %v", event, handler)
+					}
+				} else if handler["additionalContextLimit"] != nil {
+					t.Fatalf("unexpected additionalContextLimit on %s: %v", event, handler)
+				}
+			} else if handler["additionalContextLimit"] != nil {
+				t.Fatalf("unexpected additionalContextLimit on %s: %v", host, handler)
 			}
 		}
 	}
@@ -172,9 +187,12 @@ func TestDiscoveryAndFreshInstall(t *testing.T) {
 	if manifest["name"] != name || manifest["version"] != "0.1.0" || manifest["$schema"] != "https://antigravity.google/schemas/v1/plugin.json" {
 		t.Fatalf("manifest: %v", manifest)
 	}
-	hook := readJSON(t, filepath.Join(plugin, "hooks.json"))[name+"-hooks"].(object)["SessionStart"].([]any)[0].(object)
-	if hook["command"] != `"`+bin+`" hook antigravity || echo {}` || hook["timeout"] != float64(10) {
-		t.Fatalf("plugin hook: %v", hook)
+	pluginHooks := readJSON(t, filepath.Join(plugin, "hooks.json"))[name+"-hooks"].(object)
+	for _, ev := range []string{"SessionStart", "PreInvocation"} {
+		hook := pluginHooks[ev].([]any)[0].(object)
+		if hook["command"] != `"`+bin+`" hook antigravity || echo {}` || hook["timeout"] != float64(10) {
+			t.Fatalf("plugin hook %s: %v", ev, hook)
+		}
 	}
 	if readJSON(t, filepath.Join(plugin, "mcp_config.json"))["mcpServers"].(object)[name].(object)["command"] != bin {
 		t.Fatal("plugin MCP")
@@ -271,7 +289,7 @@ func TestMergeBackupAndUninstall(t *testing.T) {
 				t.Errorf("lost %s: %s", key, raw)
 			}
 		}
-		for _, key := range []string{"SubagentStart", "Legacy", "old path", bin} {
+		for _, key := range []string{"SubagentStart", "UserPromptSubmit", "Legacy", "old path", bin} {
 			if strings.Contains(raw, key) {
 				t.Errorf("left %s: %s", key, raw)
 			}
@@ -583,7 +601,7 @@ func TestToggleHooksWithoutExecutable(t *testing.T) {
 			t.Fatal("expected idempotent removal")
 		}
 		for _, f := range files {
-			if raw := read(t, f); !strings.Contains(raw, "third party") || strings.Contains(raw, "h8s") || strings.Contains(raw, "SubagentStart") {
+			if raw := read(t, f); !strings.Contains(raw, "third party") || strings.Contains(raw, "h8s") || strings.Contains(raw, "SubagentStart") || strings.Contains(raw, "UserPromptSubmit") {
 				t.Fatal(raw)
 			}
 		}

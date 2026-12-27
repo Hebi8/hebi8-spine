@@ -187,6 +187,7 @@ func TestWorkspaceGeneralFoldsCatchAllNotesAndBackfillsPreferences(t *testing.T)
 		})
 	}
 	for i := range 2 {
+		noteAnchor := fmt.Sprintf("h8c://desk/antigravity:note-%d#id9", i+1)
 		st.EventNotes = append(st.EventNotes, spine.EventNote{
 			ID:              fmt.Sprintf("n_20261216_%02d", i+1),
 			Domain:          "work",
@@ -197,8 +198,8 @@ func TestWorkspaceGeneralFoldsCatchAllNotesAndBackfillsPreferences(t *testing.T)
 			Title:           fmt.Sprintf("通用场域杂项便签%d", i+1),
 			Decision:        "这条杂项决定已经在近期主干中完整覆盖，在通用场域预算紧张时应当优先折叠让位给行为偏好与活跃交接",
 			Premise:         "通用工作区无特定代码仓绑定",
-			AuthorityAnchor: anchor,
-			Anchors:         []string{anchor},
+			AuthorityAnchor: noteAnchor,
+			Anchors:         []string{noteAnchor},
 		})
 	}
 
@@ -227,6 +228,7 @@ func TestWorkspaceGeneralFoldsCatchAllNotesAndBackfillsPreferences(t *testing.T)
 	// Also verify post-trimming backfill in repo:* when an oversized note is evicted after preferences.
 	repoSt := &spine.State{Rev: 49}
 	repoSt.SlotRules = append(repoSt.SlotRules, st.SlotRules...)
+	repoNoteAnchor := "h8c://desk/antigravity:repo-huge#id22"
 	repoSt.EventNotes = []spine.EventNote{
 		{
 			ID:              "n_repo_huge",
@@ -239,12 +241,12 @@ func TestWorkspaceGeneralFoldsCatchAllNotesAndBackfillsPreferences(t *testing.T)
 			Decision:        strings.Repeat("这是一段较长的本场域封口便签正文，用来占用超出单节剩余预算的令牌额度并在最后一步被整条折叠。", 3),
 			Premise:         strings.Repeat("前提条件同样占用了较多令牌预算以复现空位浪费场景。", 2),
 			HumanQuote:      strings.Repeat("把这段长决策记下来作为压测样本。", 2),
-			AuthorityAnchor: anchor,
-			Anchors:         []string{anchor},
+			AuthorityAnchor: repoNoteAnchor,
+			Anchors:         []string{repoNoteAnchor},
 		},
 	}
 	tightCfg := *cfg
-	tightCfg.Budgets.Section2Max = 610
+	tightCfg.Budgets.Section2Max = 470
 	repoRes := opening.Render(&tightCfg, repoSt, opening.Options{
 		Scope: "repo:acme/app",
 		Now:   now,
@@ -263,13 +265,15 @@ func TestWorkspaceGeneralFoldsCatchAllNotesAndBackfillsPreferences(t *testing.T)
 func TestBalancedLensUnderPressure(t *testing.T) {
 	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.Budgets.Section2Max = 620
 	now := time.UnixMilli(1800000000000)
 	const repo = "repo:example/engine"
 	const anchor = "h8c://desk/codex:session-12345678901234567890#id10"
+	const noteAnchor = "h8c://desk/codex:note-12345678901234567890#id11"
 	st := &spine.State{
 		Marks: []spine.Mark{{TriggerKey: "check", MatchTokens: "go", EffectiveW: 0.9, Lesson: "核对平台要求", Anchors: []string{anchor}}},
 		EventNotes: []spine.EventNote{
-			{ID: "local", Scope: repo, Domain: "work", StatusTag: "decided", Decision: "当前仓库定论", DayLocal: "2026-12-01", AuthorityAnchor: anchor, Anchors: []string{anchor}},
+			{ID: "local", Scope: repo, Domain: "work", StatusTag: "decided", Decision: "当前仓库定论", DayLocal: "2026-12-01", AuthorityAnchor: noteAnchor, Anchors: []string{noteAnchor}},
 			{ID: "draft", Scope: repo, Domain: "work", StatusTag: "proposed_unconfirmed", Decision: "Draft that should yield", OccurredAt: 1},
 			{ID: "later", Scope: repo, Domain: "work", StatusTag: "proposed_unconfirmed", Decision: strings.Repeat("等待讨论", 38), OccurredAt: now.UnixMilli()},
 		},
@@ -293,13 +297,13 @@ func TestBalancedLensUnderPressure(t *testing.T) {
 	if full.Sections.OpenWorksCompact != 2 || full.Sections.RedlinesIncluded != 7 || full.Sections.MarksIncluded != 1 || full.Sections.NotesIncluded < 1 || strings.Contains(full.XML, "Draft that should yield") {
 		t.Fatalf("lost lens: %+v\n%s", full.Sections, full.XML)
 	}
-	for _, want := range []string{"偏好7", "偏好6", "当前仓库定论", "task-0 · work · 1h 前", "task-1 · work · 2h 前", st.OpenWorks[0].Anchor, st.OpenWorks[1].Anchor} {
+	for _, want := range []string{"偏好7", "偏好6", "当前仓库定论", "task-0 · work · 1h 前", "task-1 · work · 2h 前"} {
 		if !strings.Contains(full.XML, want) {
 			t.Fatalf("missing %q: %s", want, full.XML)
 		}
 	}
-	if strings.Contains(full.XML, "hidden") || strings.Contains(full.XML, "正文") || strings.Contains(full.XML, "下步") {
-		t.Fatal("truncated or cross-domain handoff")
+	if strings.Contains(full.XML, "hidden") || strings.Contains(full.XML, "正文") || strings.Contains(full.XML, "下步") || strings.Contains(full.XML, "h8c://") {
+		t.Fatal("truncated, cross-domain, or inline-anchor handoff")
 	}
 	// Exercise exact rounding and heading costs through both compression and
 	// restoration as the available space increases.
@@ -331,15 +335,16 @@ func TestBalancedLensUnderPressure(t *testing.T) {
 func TestGeneralNotesYieldBeforeHandoffAtTotalCap(t *testing.T) {
 	t.Parallel()
 	cfg := config.DefaultConfig(config.ProfileCraft)
+	cfg.Budgets.CraftTotal = 1100
 	now := time.UnixMilli(1800000000000)
-	opts := opening.Options{Scope: "workspace:general", Now: now}
+	opts := opening.Options{Scope: "workspace:general", Query: "sync_daemon_check", Now: now}
 	const anchor = "h8c://desk/codex:brief#id7"
 	st := &spine.State{OpenWorks: []spine.OpenWork{{WorkKey: "wk:transfer", Scope: opts.Scope, Domain: "work", NodeID: "desk", Summary: strings.Repeat("进度", 77), NextStep: strings.Repeat("下一步", 44), Status: "open", UpdatedAt: now.UnixMilli(), Anchor: anchor}}}
 	for i := range 7 {
 		st.TrunkNodes = append(st.TrunkNodes, spine.TrunkNode{ID: fmt.Sprint(i), Domain: "work", DayLocal: "2027-01-15", OccurredAt: now.UnixMilli() - int64(i), SummaryText: strings.Repeat("主干", 45), Anchors: []string{anchor}})
 	}
 	base := opening.Render(cfg, st, opts)
-	st.EventNotes = []spine.EventNote{{ID: "catchall", Scope: opts.Scope, Domain: "work", Title: "通用杂项", StatusTag: "decided", Decision: strings.Repeat("决定", 80), Premise: strings.Repeat("前提", 45), Anchors: []string{anchor}}}
+	st.EventNotes = []spine.EventNote{{ID: "catchall", Scope: opts.Scope, Domain: "work", Title: "sync_daemon_check", StatusTag: "decided", Decision: strings.Repeat("决定", 80), Premise: strings.Repeat("前提", 45), Anchors: []string{anchor}}}
 	roomy := *cfg
 	roomy.Budgets.CraftTotal = 2000
 	raw := opening.Render(&roomy, st, opts)

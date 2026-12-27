@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -18,23 +19,25 @@ const recentSessionsMaxEntries = 64
 // It is never synced or exported to snapshot.db, allowing h8s mcp to resolve local cwd/session
 // hints even after outbox.jsonl has been pruned on edge nodes.
 type RecentSession struct {
-	Generation       int    `json:"generation,omitempty"`
-	Resume           bool   `json:"-"` // only an explicit SessionStart resume may reactivate a replaced key
-	NodeID           string `json:"node_id"`
-	NodeName         string `json:"node_name,omitempty"`
-	SessionKey       string `json:"session_key"`
-	Host             string `json:"host,omitempty"`
-	HostSessionID    string `json:"host_session_id,omitempty"`
-	InstanceID       string `json:"instance_id,omitempty"`
-	ReplacedBy       string `json:"replaced_by,omitempty"`
-	NativeConfirmed  bool   `json:"native_confirmed,omitempty"`
-	AmbientNativeKey string `json:"ambient_native_key,omitempty"`
-	Cwd              string `json:"cwd,omitempty"`
-	Scope            string `json:"scope,omitempty"`
-	Domain           string `json:"domain,omitempty"`
-	PersonaMode      string `json:"persona_mode"`
-	BoundAt          int64  `json:"bound_at"`
-	UpdatedAt        int64  `json:"updated_at"`
+	Generation       int      `json:"generation,omitempty"`
+	Resume           bool     `json:"-"` // only an explicit SessionStart resume may reactivate a replaced key
+	ResetEpochShown  bool     `json:"-"` // true when an epoch-start render explicitly replaces EpochShownIDs
+	NodeID           string   `json:"node_id"`
+	NodeName         string   `json:"node_name,omitempty"`
+	SessionKey       string   `json:"session_key"`
+	Host             string   `json:"host,omitempty"`
+	HostSessionID    string   `json:"host_session_id,omitempty"`
+	InstanceID       string   `json:"instance_id,omitempty"`
+	ReplacedBy       string   `json:"replaced_by,omitempty"`
+	NativeConfirmed  bool     `json:"native_confirmed,omitempty"`
+	AmbientNativeKey string   `json:"ambient_native_key,omitempty"`
+	Cwd              string   `json:"cwd,omitempty"`
+	Scope            string   `json:"scope,omitempty"`
+	Domain           string   `json:"domain,omitempty"`
+	PersonaMode      string   `json:"persona_mode"`
+	EpochShownIDs    []string `json:"epoch_shown_ids,omitempty"`
+	BoundAt          int64    `json:"bound_at"`
+	UpdatedAt        int64    `json:"updated_at"`
 }
 
 // ReadRecentSessions reads local recent session hints without taking a lock.
@@ -75,7 +78,31 @@ func normalizeRecentSession(e RecentSession) RecentSession {
 	} else {
 		e.Cwd = ""
 	}
+	e.EpochShownIDs = normalizeEpochShownIDs(e.EpochShownIDs)
 	return e
+}
+
+func normalizeEpochShownIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(ids))
+	out := make([]string, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func updateRecentSessionsLocked(lockPath, filePath string, allowCorruptRecovery bool, fn func([]RecentSession) ([]RecentSession, bool)) (bool, error) {
@@ -139,6 +166,9 @@ func UpsertRecentSession(lockPath, filePath string, entry RecentSession) error {
 				if entry.UpdatedAt > entries[i].UpdatedAt || entry.UpdatedAt == entries[i].UpdatedAt && (entry.PersonaMode == "off" || entries[i].PersonaMode != "off") {
 					if entry.Generation == entries[i].Generation && entries[i].BoundAt > 0 && entries[i].BoundAt < entry.BoundAt {
 						entry.BoundAt = entries[i].BoundAt
+					}
+					if entry.Generation == entries[i].Generation && !entry.ResetEpochShown && len(entry.EpochShownIDs) == 0 {
+						entry.EpochShownIDs = slices.Clone(entries[i].EpochShownIDs)
 					}
 					if entry.PersonaMode == "off" {
 						// A closing Hook can run with a stripped environment.
@@ -213,9 +243,58 @@ func ClaimRecentSession(lockPath, filePath string, expected, next RecentSession)
 		if cur.BoundAt > 0 && (next.BoundAt <= 0 || cur.BoundAt < next.BoundAt) {
 			next.BoundAt = cur.BoundAt
 		}
+		if len(next.EpochShownIDs) == 0 && len(cur.EpochShownIDs) > 0 {
+			next.EpochShownIDs = slices.Clone(cur.EpochShownIDs)
+		}
 		entries[idx] = next
 		return entries, true
 	})
+}
+
+// UpdateRecentSessionEpochShown atomically replaces or appends EpochShownIDs for
+// (nodeID, sessionKey) under lockPath without mutating binding generation or launcher ownership.
+// If no existing entry is present and fallback carries a non-empty SessionKey, fallback is inserted.
+func UpdateRecentSessionEpochShown(lockPath, filePath, nodeID, sessionKey string, ids []string, replace bool, nowMs int64, fallback RecentSession) error {
+	nodeID = strings.TrimSpace(nodeID)
+	sessionKey = strings.TrimSpace(sessionKey)
+	if sessionKey == "" || strings.TrimSpace(filePath) == "" {
+		return nil
+	}
+	cleanIDs := normalizeEpochShownIDs(ids)
+	_, err := updateRecentSessionsLocked(lockPath, filePath, true, func(entries []RecentSession) ([]RecentSession, bool) {
+		for i := range entries {
+			if entries[i].NodeID == nodeID && entries[i].SessionKey == sessionKey {
+				if replace {
+					entries[i].EpochShownIDs = cleanIDs
+				} else {
+					merged := make([]string, 0, len(entries[i].EpochShownIDs)+len(cleanIDs))
+					merged = append(merged, entries[i].EpochShownIDs...)
+					merged = append(merged, cleanIDs...)
+					entries[i].EpochShownIDs = normalizeEpochShownIDs(merged)
+				}
+				if nowMs > entries[i].UpdatedAt {
+					entries[i].UpdatedAt = nowMs
+				}
+				return entries, true
+			}
+		}
+		fb := normalizeRecentSession(fallback)
+		if fb.SessionKey == "" {
+			return nil, false
+		}
+		fb.NodeID = nodeID
+		fb.SessionKey = sessionKey
+		fb.EpochShownIDs = cleanIDs
+		if fb.UpdatedAt <= 0 {
+			fb.UpdatedAt = nowMs
+		}
+		if fb.BoundAt <= 0 {
+			fb.BoundAt = fb.UpdatedAt
+		}
+		entries = append(entries, fb)
+		return entries, true
+	})
+	return err
 }
 
 func writeRecentSessions(filePath string, entries []RecentSession) error {

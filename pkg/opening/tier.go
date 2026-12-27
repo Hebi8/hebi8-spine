@@ -137,9 +137,10 @@ func visibleRule(sr spine.SlotRule, domains []string, opts Options) bool {
 		(opts.Mode != "worker" || hardRule(sr))
 }
 
-func deltaRules(all []spine.SlotRule, domains []string, opts Options) ([]string, int, int) {
+func deltaRules(all []spine.SlotRule, domains []string, opts Options) ([]string, int, int, []spine.SlotRule) {
 	var hard, changes, lexicon, preferences []string
 	var prefRules []spine.SlotRule
+	var renderedPrefs []spine.SlotRule
 	unmatched := maps.Clone(opts.StaticSync.Rules)
 	for _, sr := range all {
 		if !sr.Active || !visibleRule(sr, domains, opts) {
@@ -161,6 +162,9 @@ func deltaRules(all []spine.SlotRule, domains []string, opts Options) ([]string,
 			hard = append(hard, line)
 		case synced:
 			changes = append(changes, line)
+			if sr.Category == "preference" {
+				renderedPrefs = append(renderedPrefs, sr)
+			}
 		case sr.Category == "lexicon":
 			lexicon = append(lexicon, line)
 		default:
@@ -170,6 +174,7 @@ func deltaRules(all []spine.SlotRule, domains []string, opts Options) ([]string,
 	slices.SortStableFunc(prefRules, comparePreferenceRules)
 	for _, sr := range prefRules {
 		preferences = append(preferences, "- "+portableRule(sr))
+		renderedPrefs = append(renderedPrefs, sr)
 	}
 
 	// A rejected outbox rule can disappear altogether. Withdraw every
@@ -183,7 +188,7 @@ func deltaRules(all []spine.SlotRule, domains []string, opts Options) ([]string,
 		changes = append(changes, fmt.Sprintf("- #%d 已撤回", number))
 	}
 	protected := slices.Concat(hard, changes, lexicon)
-	return append(protected, preferences...), len(hard), len(protected)
+	return append(protected, preferences...), len(hard), len(protected), renderedPrefs
 }
 
 func instructionLength(text string) int {

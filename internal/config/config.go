@@ -169,6 +169,7 @@ type BudgetsConfig struct {
 	Section1Max    int `json:"section1_max"`
 	Section2Max    int `json:"section2_max"`
 	Section3Max    int `json:"section3_max"`
+	TailRecallMax  int `json:"tail_recall_max,omitempty"`
 }
 
 // SourceConfig configures M2 transcript ingestion (forward-compatible).
@@ -194,6 +195,7 @@ type LLMConfig struct {
 // EnvelopeRulesConfig holds declarative host rules applied to native CLI envelopes.
 type EnvelopeRulesConfig struct {
 	IgnoreFirstMessageRegex    string   `json:"ignore_first_message_regex,omitempty"`
+	WorkerFirstMessageRegex    string   `json:"worker_first_message_regex,omitempty"`
 	AgentMessageRegexes        []string `json:"agent_message_regexes,omitempty"`
 	SystemMessageRegexes       []string `json:"system_message_regexes,omitempty"`
 	ScheduledFirstMessageRegex string   `json:"scheduled_first_message_regex,omitempty"`
@@ -305,13 +307,14 @@ func DefaultQuotas() QuotasConfig {
 // DefaultBudgets returns the specification v2 default opening token budgets.
 func DefaultBudgets() BudgetsConfig {
 	return BudgetsConfig{
-		CompanionTotal: 2000,
-		CraftTotal:     1350,
-		WorkerTotal:    550,
+		CompanionTotal: 4000,
+		CraftTotal:     2800,
+		WorkerTotal:    1400,
 		RedlineMax:     250,
-		Section1Max:    850,
-		Section2Max:    850,
+		Section1Max:    1350,
+		Section2Max:    2350,
 		Section3Max:    300,
+		TailRecallMax:  350,
 	}
 }
 
@@ -524,12 +527,16 @@ func (c *Config) Validate() error {
 	if c.Quotas.RedlineBudgetTokens <= 0 || c.Budgets.RedlineMax <= 0 {
 		return fmt.Errorf("redline token budget must be positive")
 	}
+	if c.Budgets.TailRecallMax < 0 {
+		return fmt.Errorf("budgets.tail_recall_max must be non-negative (got %d)", c.Budgets.TailRecallMax)
+	}
 	rules := c.EnvelopeRules
 	for _, field := range []struct {
 		name     string
 		patterns []string
 	}{
 		{"ignore_first_message_regex", []string{rules.IgnoreFirstMessageRegex}},
+		{"worker_first_message_regex", []string{rules.WorkerFirstMessageRegex}},
 		{"scheduled_first_message_regex", []string{rules.ScheduledFirstMessageRegex}},
 		{"agent_message_regexes", rules.AgentMessageRegexes},
 		{"system_message_regexes", rules.SystemMessageRegexes},

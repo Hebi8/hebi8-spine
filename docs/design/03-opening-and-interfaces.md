@@ -16,31 +16,39 @@
 
 ```text
 ┌────────────────────────────────────────────────────────────────────────────┐
-│ 段 ① 主体自身（craft 跳过心核与挂念，worker 整段跳过 · 预算上限 850 tokens）│
+│ 段 ① 主体自身（craft 跳过心核与挂念，worker 整段跳过 · 预算上限 1,350 tokens）│
 │   1.1 [起点] core_files['root.md']（非空时渲染）                            │
 │   1.2 [自我认知] self.md + [协作理解] counterpart.md（persona_core = true） │
 │   1.3 [近期主干] L2月折 / L1周折 + pinned + 近 10 天 L0（1~3 条/日·域）     │
-│       ★ 预期行为：心核接近满容时，主干自动按整条退让规则缩减渲染行数        │
+│       ★ 宏观弧线保底（Macro Arc Floor）：预算紧张时优先折叠最旧非置顶 L0，  │
+│         保住最近 1 条 L2 月折、最近 2 条 L1 周折与最多 2 条活跃挂念         │
 │       ★ 隐私硬隔离：进入 repo:* 代码仓时仅渲染 domain = 'work'              │
 │   1.4 [未解挂念] <= 3 条活跃 open threads（enable_self_iteration = true，   │
 │       repo:* 仅渲染 domain = 'work'；>30d 无新证据已自动转 dormant）        │
 ├────────────────────────────────────────────────────────────────────────────┤
-│ 段 ② 系统规则与当前场域 Lens（按 scope 与项目栈精准调焦 · 预算上限 850 tokens）│
+│ 段 ② 系统规则与当前场域 Lens（按 scope 与项目栈精准调焦 · 预算上限 2,350 tok）│
 │   2.1 [红线与刻意保留] slot_rules (redline / intentional，全局 * + 当前域) │
 │       ★ 最高优先级永不退让裁剪（写入端按单次开场生效集硬卡 <= 250 tokens）  │
-│       + lexicon / preference（受普通分桶预算约束）                          │
+│       + lexicon / preference（受普通分桶预算约束，带紧凑 [slot:<key>] 标识）│
 │   2.2 [直觉警惕 · marks] 按当前 scope 与项目栈标志文件 (go.mod/package.json│
-│       等) 匹配且 W_eff >= 0.15 的活跃印记                                   │
+│       等) 匹配且 W_eff >= 0.15 的活跃印记；工程/场域印记优先于通用 tool:*  │
+│       印记（通用 tool:* 上限 1 条，保底保护最多 2 条工程印记）              │
 │   2.3 [进行中交接 · open_works] 当前域及全局 open 项（含本地 outbox 叠加； │
 │       repo:* 仅 domain = 'work'；>72h 标 [陈旧 >72h] 降权，>14d 自动 done） │
-│   2.4 [本场域有效封口便签] retracted=0 & redacted=0 & 未被有效 decided 新卡 │
-│       supersedes_id 取代（repo:* 仅 domain = 'work'）；新卡附 [取代旧卡]；  │
-│       ★ workspace:general 默认不自动铺陈其他场域便签                        │
+│   2.4 [本场域有效封口便签 · L1 全文 + L2 历史定论雷达]                      │
+│       retracted=0 & redacted=0 & 未被有效 decided 新卡 supersedes_id 取代  │
+│       （自动跳过与已渲染 preference 重复的便签）；                          │
+│       - L1 全文：interactive 最多 5 条（worker 最多 3 条；workspace:general│
+│         默认 0 条，仅在 --query / 意图高置信命中时按需展开）；带意图时保留  │
+│         最新 2 条（worker 1 条）已确认决定 + 纯 Go <2ms 意图排序前排项；    │
+│       - L2 历史定论雷达（非 workspace:general 且非 static）：剩余 decided  │
+│         浓缩为 `- <id>: <标题或 <=28 字摘要>`（interactive 最多 60 条，     │
+│         worker 最多 25 条），提示按需调 h8s_recall("<id>") 核对前提与原片  │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ 段 ③ 待确认自迭代提案与当下实时坐标（预算上限 300 tokens）                   │
 │   3.1 [待确认自迭代提案 · proposals] <= 2 条 pending 提案（仅 interactive， │
-│       repo:* 仅渲染 domain = 'work'；>14d 已自动转 expired）                │
-│       人类一句话确认/驳回后调 h8s_record(action="proposal") 原子应用或归档  │
+│       repo:* 仅渲染 domain = 'work'；与当前 repo:* 词簇/简称无关的跨场域    │
+│       提案折叠为单行索引，>14d 已自动转 expired）                           │
 │   3.2 [当下坐标] 当前时区时间、scope、节点在线/离线状态、snapshot rev、     │
 │       寻址命令提示（纯读 snapshot.db + outbox.jsonl，0 外部缓存、0 网络）   │
 └────────────────────────────────────────────────────────────────────────────┘
@@ -59,12 +67,13 @@
 - Web 和远程 MCP 省略 `tier` 时，存在有效标记就用 `delta`，否则用 `full`。手工指定 `tier` 可固定返回格式。
 
 ### 预算分桶与「红线不退让 + 其余整条退让」裁剪规则
-- 所有 Token 预算均使用 [01-content-structure.md](01-content-structure.md) 定义的**确定性 0-LLM Token 估算器**（汉字/假名/韩文 `1 token`，其余字节 `ceil(bytes / 4)`）。每个标题和正文行只计量一次。裁剪时按未取整的 `4 × 中日韩字符数 + 其他 UTF-8 字节数` 增减，并计入换行、折叠提示与数字位数，最后统一向上取整。
-- 默认总预算上限：`companion` 为 `2,000 tokens`、`craft` 为 `1,350 tokens`、`worker` 为 `550 tokens`（均可在 `config.json` 覆盖）。
-- **段 ① 弹性退让预期**：当 `core_files`（`root.md + self.md + counterpart.md`）接近满容时，段 ① `1.3` 主干节点按时间从旧到新整条退让缩减渲染行数是**预期设计行为**，保住心核完整同时严守 850 tokens 分桶红线。
+- 所有 Token 预算均使用 [01-content-structure.md](01-content-structure.md) 定义的**确定性 0-LLM Token 估算器**（汉字/假名/韩文 `1 token`，其余字节 `ceil(bytes / 4)`）。每个标题和正文行只计量一次。裁剪时按未取整的 `4 × 中日韩字符数 + 其他 UTF-8 字节数` 增减，并计入换行、折叠提示、L2 雷达与数字位数，最后统一向上取整。
+- 默认总预算上限：`companion` 为 `4,000 tokens`、`craft` 为 `2,800 tokens`、`worker` 为 `1,400 tokens`；分桶预算为段 ① `1,350` / 段 ② `2,350` / 段 ③ `300` tokens；周期中途跨话题瞬态补注上限 `tail_recall_max` 默认 `350 tokens`（设为 `0` 时关闭，均可在 `config.json` 覆盖）。
+- **开场去冗紧凑寻址**：`full` 开场仅保留紧凑短 ID（`[slot:<slot_key>]`、`id=<id>`、`<trigger_key>`、`<work_key>`），省略行尾长双 UUID `[h8c://...]` 与内联 `原话`，把 Token 留给有效决定与历史定论雷达；完整 `anchors` 列表与 `human_quote` 在快照、`h8s recall` 与 `h8s_recall` 中完整保留。
+- **段 ① 宏观弧线保底（Macro Arc Floor）**：当段 ① 超限时优先从旧到新折叠非置顶日常 L0 节点，保住最多 `2` 条未解挂念、最新 `1` 条 L2 月折与最新 `2` 条 L1 周折；仅在极端窄预算下再依次退让剩余挂念、L1 周折、L2 月折、置顶与最后一条 L0，确保严格不越限。
 - **红线与刻意保留永不退让**：段 ② `2.1` 中的 `redline` 与 `intentional` 享有最高优先级，**绝不在 `h8s open` 时静默裁剪**；防膨胀由写入端（`h8s record` / `h8s_record` / 提案应用）按「单次开场实际生效集（`scope_filter = '*'` + 目标 `scope`）」硬卡 `<= 250 tokens` 实现，满额时通过 `retract(target_id="slot:<slot_key>")` 退役旧规则释放额度。
-- **整条裁剪**。交互式 `full` 按场域相关性、拍板时间和槽位键选择偏好。通用场域的第二段和总预算共用同一裁剪顺序，先折叠杂项便签，再压缩新鲜交接或折叠保留的主干。仓库优先展示本仓已确认决定，较新的未确认提议不能挤掉它。合并计算段预算和总预算时，尽量同时保留前两条偏好、最近的本仓决定、一条警惕和两个新鲜交接。较旧主干仍可按整条折叠。空间极小时只保证硬规则。
-- **交接入口**。全文超出预算时，最近两条尚未陈旧的交接可显示为 `- [wk:export · work · 2h 前] [h8c://desk/codex:sample#id7]`。剩余空间按优先级恢复完整行。JSON 的 `sections.open_works_included` 含入口，`sections.open_works_compact` 仅计入口。用 `h8s_recall({"query":"wk:export"})` 在调用者可见域内取回完整摘要、下一步和锚点。worker 延续精简视图。static 与 delta 不引入本地出处。
+- **意图排序、Marks 信号净化与 L1+L2 便签分层**：开场与周期中途补注共用 `Ranker` 接口与内置纯 Go `<2ms` `DeterministicRanker`（剥离 `<spine_context>`/`<SYSTEM_MESSAGE>` 等系统包裹，结合可见域 `lexicon` 双向展开、代码路径/符号/`trigger_key` 精确命中与 IDF 权重排序）。工程与本仓印记排在通用 `tool:*` 印记之前（通用 `tool:*` 至多保留 1 条，保底保护最多 2 条工程印记）；L1 全文之后将同场域其余 `decided` 便签装入 L2 历史定论雷达，`notes_folded` 仅计同时未进入 L1 与 L2 的便签。
+- **整条裁剪与交接入口**：全文超出预算时，最近两条尚未陈旧的交接可压缩为 `- [wk:export · work · 2h 前]`，剩余空间按优先级恢复完整行。JSON 的 `sections.open_works_included` 含入口，`sections.open_works_compact` 仅计入口，`sections.notes_radar_included` 计 L2 雷达条数，`shown_ids` 记录已全文展示的 L1 便签 ID 与印记键供周期中途去重。
 
 
 ---
@@ -101,20 +110,24 @@
    - `scope_visibility` 定义特定 `scope` 前缀在 `h8s open` 与默认 `h8s recall` 中允许渲染的 `domains` 集合（默认规则：`repo:* -> ["work"]`，其余场域默认可见全部已配置 `domains`，均可在 `config.json` 按需细化）。
 4. **项目栈标志文件探测（供 `marks` 跨仓匹配）**：
    - 对真实工作区及仓库根执行 `< 1ms` 的 `os.Stat` 探测常见栈标志文件（`go.mod`、`package.json`、`Cargo.toml`、`pyproject.toml`、`Dockerfile`、`docker-compose.yml`、`wrangler.toml` 等），转成栈词簇（如 `go,sqlite`、`node,typescript`、`docker`）并与 `scope` 一同参与 `marks.match_tokens` 命中计算。
-5. **`persona_mode` 判定顺序（彻底消除工作台看板交互主线程误伤，确保 `off` 静默绑定闭环）**：
-   1. 环境变量 **`H8S_MODE=interactive|worker|off`** 显式优先：`off` 模式下 `h8s hook` **不向 `stdout` 输出任何内容直接 `exit 0`，但仍幂等追加一条 `session_bind(persona_mode='off')` 到本地 `outbox.jsonl`** 供 Hub 识别并跳过私密会话（`llm.driver = "exec"` 编译器子进程同时拥有首行哨兵双重兜底）；
-   2. 宿主明确声明子代理（`SubagentStart` 钩子事件、stdin JSON 含 `isSubagent: true` 或 `parentConversationId` 非空）→ 判为 **`worker`**；
-   3. 其余全部默认为 **`interactive`**。
-   - **明确禁止**仅凭外部进程携带父会话追踪环境变量（如 `parent_session_id_envs`）就自动把会话降级为 `worker`，确保外部协调器拉起的交互主会话正常保有完整主体心核；真正需要纯执行态的子任务通过显式 `H8S_MODE=worker` 或宿主原生子代理事件触发。
+5. **`persona_mode` 判定顺序（彻底消除工作台看板交互主线程误伤，支持声明式子任务识别，确保 `off` 静默绑定闭环）**：
+   1. 环境变量 **`H8S_MODE=interactive|worker|off`** 显式优先：`off` 模式下 `SessionStart` 不向 `stdout` 输出任何内容直接 `exit 0`（仍幂等追加 `session_bind(persona_mode='off')`），中途钩子（`PreInvocation` / `UserPromptSubmit`）返回空宿主信封；
+   2. 宿主明确声明子代理（`--subagent`、`SubagentStart` 钩子事件、stdin JSON 含 `isSubagent: true` 或 `parentConversationId` 非空）→ 判为 **`worker`**；
+   3. 声明式配置 **`envelope_rules.worker_first_message_regex`** 命中首轮原始提示词或 `transcriptPath` 首条用户消息 → 判为 **`worker`**；
+   4. 其余全部默认为 **`interactive`**。
+   - **明确禁止**仅凭外部进程携带父会话追踪环境变量（如 `parent_session_id_envs`）就自动把会话降级为 `worker`。
+6. **双拍周期注入与瞬态补注契约（Dual-Beat Epoch / Volatile-Tail Hooks）**：
+   - **拍 ①（周期起点：`SessionStart` / `SubagentStart` + Antigravity `PreInvocation` 压缩重注）**：从 `H8S_INTENT` / `prompt` / `lastUserInput` / transcript 尾部 `16 KB`（含最新 `CHECKPOINT` 摘要）提取意图，经 `DeterministicRanker` 重排开场并输出完整 `<spine_context>`，同时将本周期已全文呈现的 `shown_ids` 写入本地 `recent_sessions.json` 的 `epoch_shown_ids`。Antigravity 的 `PreInvocation` 流式扫描 `transcriptPath`：若在最后一条含 `<spine_context` 的 `SYSTEM_MESSAGE` 之后出现新的非错误/非取消 `CHECKPOINT`，即以摘要 + `lastUserInput` 重排重注完整 `<spine_context>`（`systemMessage`）并重置 `epoch_shown_ids`。
+   - **拍 ②（周期中途跨话题瞬态补注：`PreInvocation` / `UserPromptSubmit`）**：对本轮用户输入执行 `RenderTurnRecall`（严格遵循 `scope_visibility`，排除 `epoch_shown_ids` 已展示项，默认上限 `tail_recall_max = 350 tokens`、最多 `3` 条）。仅当存在未展示的高置信命中（精确代码路径/符号/`trigger_key` 命中、简称配对领域词、或 `>= 2` 个不同高 IDF 技术词/双字）时才输出 `<spine_turn_recall>`（Antigravity 用 `ephemeralMessage`，Claude/Codex 用 `UserPromptSubmit` `additionalContext`）并追加已展示 ID；常规短句（如「继续」「好的，跑一下测试」「commit it」）零注入直返空信封。
 
 ---
 
 ## 三、四种典型形态开场成品样例
 
 以下展示同一组中性通用场景在不同 `profile`、`scope` 与 `persona_mode` 下的实际开场输出：
-- 所有原片锚点严格采用 `h8c://<node>/<session_key>[@r<rev>]#id<msg_id>`（无 `@g<gen>`）；
-- `trunk_nodes` 统一采用无主语干练纪实句式，节点自身 ID 标注在头部元信息（`id=...`），行尾方括号仅放合法原片锚点（`L1/L2` 继承底层代表性叶子原片锚点）；
-- 主干、印记、挂念、便签与提案行尾最多展示两个不同锚点。便签优先显示 `authority_anchor`，有提交时再显示 `git://`。其他条目优先配对原片与提交，没有互补锚点时按原顺序取前两个不同锚点。数据库、快照、`h8s recall` 与 `h8s_recall` 保留完整锚点集。
+- 开场统一采用紧凑短 ID 寻址（`id=<id>`、`[slot:<slot_key>]`、`<trigger_key>`、`<work_key>`），省略行尾双 UUID 原片锚点与内联原话；
+- `trunk_nodes` 统一采用无主语干练纪实句式，节点自身 ID 标注在头部元信息（`id=...`）；
+- 数据库、快照、`h8s recall`、`h8s_recall` 以及周期中途 `<spine_turn_recall>` 完整保留原始 `h8c://` / `git://` 锚点与 `human_quote`。
 
 ### 样例 1：`companion` 选型 · 日常工作区主会话（`scope="workspace:notes"`，`persona_mode="interactive"`）
 
@@ -134,27 +147,27 @@
 - 待办工具只放当天能独立勾掉的原子单件，跨天总账留在文档维护，别把隔天事项提前塞进眼前制造噪音 [note://n_20261121_6c12d8, note://n_20261204_8a41f2]。
 
 [近期主干 · trunk]
-- [2026-11 月折 · work · id=f_202611 · 盖 14 节点] 完成工作台纯 Go 骨架与低刺激界面减法，确立单写者快照同步路线 [h8c://desk/claude-code:9a10b2#id42]。
-- [2026-12-03 · work · id=t_20261203_01] 预测服务重构为轻量 SQLite 单库迁上云节点，砍掉冗余防御包装 [h8c://desk/claude-code:9d9ccf#id18]。
-- [2026-12-04 · life · id=t_20261204_02] 春季长途骑行行程改至秋季，取消原订营地并重排年度体检时间 [h8c://desk/antigravity:81c20e#id3]。
-- [2026-12-04 · work · id=t_20261204_01] 排查修复反向代理 TLS 522 故障；定稿通用主体结构层 spine v2（三段编译、碰撞自迭代、零 FTS5、stdio-sync） [h8c://desk/antigravity:551e70#id6]。
+- [2026-11 月折 · work · id=f_202611 · 盖 14 节点] 完成工作台纯 Go 骨架与低刺激界面减法，确立单写者快照同步路线。
+- [2026-12-03 · work · id=t_20261203_01] 预测服务重构为轻量 SQLite 单库迁上云节点，砍掉冗余防御包装。
+- [2026-12-04 · life · id=t_20261204_02] 春季长途骑行行程改至秋季，取消原订营地并重排年度体检时间。
+- [2026-12-04 · work · id=t_20261204_01] 排查修复反向代理 TLS 522 故障；定稿通用主体结构层 spine v2（三段编译、碰撞自迭代、零 FTS5、stdio-sync）。
 
 [未解挂念 · threads]
-- [th_91c4a2 · life] 好奇：待办拆成按执行日触发的原子单件后，未来一周积压顺延率会不会明显下降？｜预期：到期单件当天完成或明确改期｜认错条件：若反而漏掉需提前准备的事项，说明缺前置提醒钩子 [h8c://desk/antigravity:1f76eb#id2]。
+- [th_91c4a2 · life] 好奇：待办拆成按执行日触发的原子单件后，未来一周积压顺延率会不会明显下降？｜预期：到期单件当天完成或明确改期｜认错条件：若反而漏掉需提前准备的事项，说明缺前置提醒钩子。
 
 [红线与刻意保留 · slot_rules (永不裁剪)]
-- [红线] 未经明确确认，禁止 git push、打发版 tag 或重启线上生产实例 [h8c://desk/claude-code:a19f02#id18]。
-- [刻意保留 · 勿提醒] clean-sandbox 测试机故意不装开发 CLI，用于验证零环境引导，勿报缺失提醒 [h8c://desk/codex:3503b3#id4]。
+- [红线] 未经明确确认，禁止 git push、打发版 tag 或重启线上生产实例 [slot:rl:no-push]。
+- [刻意保留 · 勿提醒] clean-sandbox 测试机故意不装开发 CLI，用于验证零环境引导，勿报缺失提醒 [slot:int:clean-sandbox]。
 - [常用简称] 同步层=acme/sync-bus | 工作台=acme/workbench。
 
 [进行中交接 · open_works]
-- [work:spine-v2-spec @ desk · work · 2h 前] 已完成 v2 设计终审落盘与 DDL 验证｜下一步：开始 Phase 1 纯 Go 骨架编码 [h8c://desk/antigravity:551e70#id12]。
+- [work:spine-v2-spec @ desk · work · 2h 前] 已完成 v2 设计终审落盘与 DDL 验证｜下一步：开始 Phase 1 纯 Go 骨架编码。
 
 [本场域有效封口便签 · Lens: workspace:notes]
-1. [2026-12-04 · decided · 取代旧卡 n_20261115_3e10a1] 待办清单去大杂烩化：跨会话状态写文档，待办列表只留可独立勾掉的当日原子动作｜原话：「明天的事明天再说，我现在关注这个干什么」｜前提：日常排期通用 [h8c://desk/antigravity:1f76eb#id2]
+1. [2026-12-04 · decided · id=n_20261204_8a41f2 · 取代旧卡 n_20261115_3e10a1] 待办清单去大杂烩化：跨会话状态写文档，待办列表只留可独立勾掉的当日原子动作｜前提：日常排期通用
 
 [待确认自迭代提案 · proposals]
-- [prop_20261204_01 · life · rule_retire · expected_created_at=1796380800000] 现行槽位 `pref:spring-camp-gear` 前提（春季露营筹备期）已被 12-04 改期决定证伪，建议停用该规则 [h8c://desk/antigravity:81c20e#id3]。（答复同意或驳回即可通过 h8s_record 处理）
+- [prop_20261204_01 · life · rule_retire · expected_created_at=1796380800000] 现行槽位 `pref:spring-camp-gear` 前提（春季露营筹备期）已被 12-04 改期决定证伪，建议停用该规则。（答复同意或驳回即可通过 h8s_record 处理）
 
 [当下坐标]
 - 当前时间：2026-12-05 15:10 +09:00｜场域：workspace:notes｜节点：laptop-pro (online, snapshot rev=24)
@@ -166,7 +179,7 @@
 
 ### 样例 2：`companion` 选型 · 离线切入代码仓 `repo:acme/sync-bus`
 
-> **关键特征**：进入 `repo:*` 代码仓时，**全表硬过滤 `domain = 'work'`**——不仅 `[近期主干]` 滤除骑行/体检记录，段 ① `[未解挂念]` 的 `life` 挂念、段 ② `[进行中交接]`/`[封口便签]` 与段 ③ `[待确认自迭代提案]` 中的春季露营提案 `prop_20261204_01` 全部自动隐身，绝不泄露进代码仓与第三方模型；同时每条 `decided` 便签同时展示人类 `h8c://` `authority_anchor` 与 `git://` 落地锚点：
+> **关键特征**：进入 `repo:*` 代码仓时，**全表硬过滤 `domain = 'work'`**——不仅 `[近期主干]` 滤除骑行/体检记录，段 ① `[未解挂念]` 的 `life` 挂念、段 ② `[进行中交接]`/`[封口便签]` 与段 ③ `[待确认自迭代提案]` 中的春季露营提案 `prop_20261204_01` 全部自动隐身，绝不泄露进代码仓与第三方模型；开场使用短 ID 与 L2 历史定论雷达，完整 `h8c://` / `git://` 锚点与原话按需经 `h8s_recall` 取回：
 
 ```xml
 <spine_context profile="companion" mode="interactive">
@@ -180,26 +193,28 @@
 <!-- 同样例 1 -->
 
 [近期主干 · trunk (仅 work 域)]
-- [2026-11 月折 · work · id=f_202611 · 盖 14 节点] 完成工作台纯 Go 骨架与低刺激界面减法，确立单写者快照同步路线 [h8c://desk/claude-code:9a10b2#id42]。
-- [2026-12-03 · work · id=t_20261203_01] 预测服务重构为轻量 SQLite 单库迁上云节点，砍掉冗余防御包装 [h8c://desk/claude-code:9d9ccf#id18]。
-- [2026-12-04 · work · id=t_20261204_01] 排查修复反向代理 TLS 522 故障；定稿通用主体结构层 spine v2 [h8c://desk/antigravity:551e70#id6]。
+- [2026-11 月折 · work · id=f_202611 · 盖 14 节点] 完成工作台纯 Go 骨架与低刺激界面减法，确立单写者快照同步路线。
+- [2026-12-03 · work · id=t_20261203_01] 预测服务重构为轻量 SQLite 单库迁上云节点，砍掉冗余防御包装。
+- [2026-12-04 · work · id=t_20261204_01] 排查修复反向代理 TLS 522 故障；定稿通用主体结构层 spine v2。
 
 [红线与刻意保留 · slot_rules (永不裁剪)]
-- [红线] 未经明确确认，禁止 git push、打发版 tag 或重启线上生产实例 [h8c://desk/claude-code:a19f02#id18]。
+- [红线] 未经明确确认，禁止 git push、打发版 tag 或重启线上生产实例 [slot:rl:no-push]。
 - [常用简称] 同步层=acme/sync-bus | 工作台=acme/workbench。
 
 [直觉警惕 · marks (命中 scope + go.mod)]
-- [警惕 0.82 · 命中 3 次 · mech:sqlite-single-conn-lock] SQLite 并发读路径若共用单写连接或未配 mode=ro + busy_timeout，极易锁死同步主循环；读路径必须单开只读连接 [h8c://desk/codex:365409#id19]。
-- [警惕 0.74 · 命中 2 次 · mech:backup-restore-cursor-regression] 旧备份恢复后若游标回退而 epoch 未变会静默漏增量；恢复时必须旋转独立 feed_epoch [h8c://cloud-vm/codex:cd9a47#id4, git://acme/sync-bus@59398ea]。
+- [警惕 0.82 · 命中 3 次 · mech:sqlite-single-conn-lock] SQLite 并发读路径若共用单写连接或未配 mode=ro + busy_timeout，极易锁死同步主循环；读路径必须单开只读连接。
+- [警惕 0.74 · 命中 2 次 · mech:backup-restore-cursor-regression] 旧备份恢复后若游标回退而 epoch 未变会静默漏增量；恢复时必须旋转独立 feed_epoch。
 
 [进行中交接 · open_works (仅 work 域)]
-- [work:sync-bus-feed-epoch @ cloud-vm · work · 3h 前] 已完成 feed_epoch 旋转单测｜下一步：验证弱网断线重连幂等补推 [h8c://cloud-vm/codex:cd9a47#id4]。
+- [work:sync-bus-feed-epoch @ cloud-vm · work · 3h 前] 已完成 feed_epoch 旋转单测｜下一步：验证弱网断线重连幂等补推。
 
 [本场域有效封口便签 · Lens: repo:acme/sync-bus (仅 work 域，共 3 条)]
-- 本仓目录与构建约定见根目录 `AGENTS.md`。
-1. [2026-12-04 · decided] 新增独立 `meta['feed_epoch']` 处理备份恢复游标回退，保留原 `epoch` 兼容本地导出 [h8c://cloud-vm/codex:cd9a47#id4, git://acme/sync-bus@59398ea]
-2. [2026-12-04 · decided] 公网归档节点采用边缘单向主动 Push（mTLS 强绑节点 ID），禁止公网节点反向拨入内网 [h8c://desk/claude-code:8c201f#id11, git://acme/sync-bus@7646ecb]
-3. [2026-12-04 · paused_by_context] 内置只读 MCP 服务端代码已就绪，暂不在客户端默认开启｜原话：「mcp 暂时先算了」 [h8c://desk/antigravity:365409#id2]
+1. [2026-12-04 · decided · id=n_20261204_cd9a47] 独立 feed_epoch：新增独立 `meta['feed_epoch']` 处理备份恢复游标回退，保留原 `epoch` 兼容本地导出
+2. [2026-12-04 · decided · id=n_20261204_8c201f] 边缘单向 Push：公网归档节点采用边缘单向主动 Push（mTLS 强绑节点 ID），禁止公网节点反向拨入内网
+3. [2026-12-04 · paused_by_context · id=n_20261204_365409] 只读 MCP 暂缓默认开启：内置只读 MCP 服务端代码已就绪，暂不在客户端默认开启
+
+[本场域历史定论雷达 · 触及相关模块前调 h8s_recall("<id>") 核对前提]
+- n_20261128_1a2b3c: 同步协议单向幂等校验契约
 
 [当下坐标]
 - 当前时间：2026-12-05 15:40 +09:00｜场域：repo:acme/sync-bus｜节点：laptop-air (offline-cache, snapshot rev=24)
@@ -209,32 +224,32 @@
 
 ---
 
-### 样例 3：`craft` 选型 · 纯工程零人格投影视图（`repo:acme/sync-bus`，`~1,000 tokens`）
+### 样例 3：`craft` 选型 · 纯工程零人格投影视图（`repo:acme/sync-bus`）
 
 > 直接复用与 `companion` 完全一致的无主语纪实 `trunk_nodes`（仅节标题不同，切换选型零口吻空窗）：
 
 ```xml
 <spine_context profile="craft" mode="interactive">
 [近期全局工程折线 · trunk (work)]
-- [2026-11 月折 · id=f_202611 · 盖 14 节点] 完成工作台纯 Go 骨架与低刺激界面减法，确立单写者快照同步路线 [h8c://desk/claude-code:9a10b2#id42]。
-- [2026-12-03 · id=t_20261203_01] 预测服务重构为轻量 SQLite 单库迁上云节点，砍掉冗余防御包装 [h8c://desk/claude-code:9d9ccf#id18]。
-- [2026-12-04 · id=t_20261204_01] 排查修复反向代理 TLS 522 故障；定稿通用主体结构层 spine v2 [h8c://desk/antigravity:551e70#id6]。
+- [2026-11 月折 · id=f_202611 · 盖 14 节点] 完成工作台纯 Go 骨架与低刺激界面减法，确立单写者快照同步路线。
+- [2026-12-03 · id=t_20261203_01] 预测服务重构为轻量 SQLite 单库迁上云节点，砍掉冗余防御包装。
+- [2026-12-04 · id=t_20261204_01] 排查修复反向代理 TLS 522 故障；定稿通用主体结构层 spine v2。
 
 [红线与刻意保留 · slot_rules (永不裁剪)]
-- [红线] 未经明确确认，禁止 git push、打发版 tag 或重启线上生产实例 [h8c://desk/claude-code:a19f02#id18]。
+- [红线] 未经明确确认，禁止 git push、打发版 tag 或重启线上生产实例 [slot:rl:no-push]。
 - [常用简称] 同步层=acme/sync-bus | 工作台=acme/workbench。
 
 [直觉警惕 · marks (命中 scope + go.mod)]
-- [警惕 0.82 · 命中 3 次 · mech:sqlite-single-conn-lock] SQLite 并发读路径必须独立使用 mode=ro + busy_timeout 只读连接 [h8c://desk/codex:365409#id19]。
-- [警惕 0.74 · 命中 2 次 · mech:backup-restore-cursor-regression] 旧库恢复必须旋转独立 feed_epoch 防止增量漏推 [h8c://cloud-vm/codex:cd9a47#id4, git://acme/sync-bus@59398ea]。
+- [警惕 0.82 · 命中 3 次 · mech:sqlite-single-conn-lock] SQLite 并发读路径必须独立使用 mode=ro + busy_timeout 只读连接。
+- [警惕 0.74 · 命中 2 次 · mech:backup-restore-cursor-regression] 旧库恢复必须旋转独立 feed_epoch 防止增量漏推。
 
 [进行中交接 · open_works (work)]
-- [work:sync-bus-feed-epoch @ cloud-vm · 3h 前] 已完成 feed_epoch 旋转单测｜下一步：验证弱网断线重连幂等补推 [h8c://cloud-vm/codex:cd9a47#id4]。
+- [work:sync-bus-feed-epoch @ cloud-vm · 3h 前] 已完成 feed_epoch 旋转单测｜下一步：验证弱网断线重连幂等补推。
 
 [本场域有效封口便签 · repo:acme/sync-bus]
-1. [2026-12-04 · decided] 新增独立 `meta['feed_epoch']` 处理备份恢复游标回退 [h8c://cloud-vm/codex:cd9a47#id4, git://acme/sync-bus@59398ea]
-2. [2026-12-04 · decided] 归档节点采用边缘单向 mTLS Push，禁止公网节点反向拨入 [h8c://desk/claude-code:8c201f#id11, git://acme/sync-bus@7646ecb]
-3. [2026-12-04 · paused_by_context] 内置 MCP 服务端暂不默认挂载｜原话：「mcp 暂时先算了」 [h8c://desk/antigravity:365409#id2]
+1. [2026-12-04 · decided · id=n_20261204_cd9a47] 独立 feed_epoch：新增独立 `meta['feed_epoch']` 处理备份恢复游标回退
+2. [2026-12-04 · decided · id=n_20261204_8c201f] 边缘单向 Push：归档节点采用边缘单向 mTLS Push，禁止公网节点反向拨入
+3. [2026-12-04 · paused_by_context · id=n_20261204_365409] 只读 MCP 暂缓默认开启：内置 MCP 服务端暂不默认挂载
 
 [当下坐标]
 - 2026-12-05 15:40 +09:00｜场域：repo:acme/sync-bus｜节点：laptop-air (online, snapshot rev=24)｜检索旧决策调 `h8s_recall`。
@@ -243,24 +258,27 @@
 
 ---
 
-### 样例 4：`worker` 姿态 · 执行或代码审查子会话（任何选型下均自动剥离至 `~450 tokens`）
+### 样例 4：`worker` 姿态 · 执行或代码审查子会话（总预算上限 `1,400 tokens`）
 
 ```xml
 <spine_context profile="companion" mode="worker">
 [红线与刻意保留 · 永不裁剪]
-- 未经任务书明确授权，禁止执行 git push、打 tag 或改动生产服务 [h8c://desk/claude-code:a19f02#id18]。
-- clean-sandbox 测试机为刻意保留的无 CLI 环境，勿报缺失告警 [h8c://desk/codex:3503b3#id4]。
+- 未经任务书明确授权，禁止执行 git push、打 tag 或改动生产服务 [slot:rl:no-push]。
+- clean-sandbox 测试机为刻意保留的无 CLI 环境，勿报缺失告警 [slot:int:clean-sandbox]。
 
 [命中当前场域与项目栈的直觉警惕]
-- [警惕 0.82 · mech:sqlite-single-conn-lock] 读/搜索路径严禁复用单写连接，须单开 mode=ro + busy_timeout 只读句柄 [h8c://desk/codex:365409#id19]。
-- [警惕 0.74 · mech:backup-restore-cursor-regression] 涉及备份恢复逻辑时须确保旋转 feed_epoch 而非本地导出 epoch [h8c://cloud-vm/codex:cd9a47#id4, git://acme/sync-bus@59398ea]。
+- [警惕 0.82 · mech:sqlite-single-conn-lock] 读/搜索路径严禁复用单写连接，须单开 mode=ro + busy_timeout 只读句柄。
+- [警惕 0.74 · mech:backup-restore-cursor-regression] 涉及备份恢复逻辑时须确保旋转 feed_epoch 而非本地导出 epoch。
 
 [进行中交接 · open_works]
-- [work:sync-bus-feed-epoch] 已完成 feed_epoch 旋转单测｜下一步：验证弱网断线重连幂等补推 [h8c://cloud-vm/codex:cd9a47#id4]。
+- [work:sync-bus-feed-epoch] 已完成 feed_epoch 旋转单测｜下一步：验证弱网断线重连幂等补推。
 
 [本场域有效定论]
-1. [2026-12-04 · decided] 归档节点仅接受边缘单向 mTLS Push（强校验 caller ID），禁止反向连接内网 [h8c://desk/claude-code:8c201f#id11, git://acme/sync-bus@7646ecb]。
-2. [2026-12-04 · decided] `feed_epoch` 与本地 `epoch` 分离维护 [h8c://cloud-vm/codex:cd9a47#id4, git://acme/sync-bus@59398ea]。
+1. [2026-12-04 · decided · id=n_20261204_8c201f] 边缘单向 Push：归档节点仅接受边缘单向 mTLS Push（强校验 caller ID），禁止反向连接内网
+2. [2026-12-04 · decided · id=n_20261204_cd9a47] 独立 feed_epoch：`feed_epoch` 与本地 `epoch` 分离维护
+
+[本场域历史定论雷达 · 调 h8s_recall("<id>") 展开]
+- n_20261128_1a2b3c: 同步协议单向幂等校验契约
 
 [坐标] 2026-12-05 16:05 +09:00｜场域：repo:acme/sync-bus｜snapshot rev=24｜核实更早决策调 `h8s_recall`。
 </spine_context>
@@ -277,7 +295,7 @@
 | `h8s serve-mcp --db PATH --public-url URL --state-dir DIR [--listen ADDR] [--h8c-sock PATH]` | Read-only snapshot and optional local Unix socket, zero LLM | [Remote MCP](#remote-mcp) serves `h8s_open` and `h8s_recall` by default. OAuth state is stored separately. |
 | `h8s web [--listen 127.0.0.1:PORT] [--token-file PATH] [--print-token]` | 仅 IPv4 回环，渲染零外联、零 LLM | [本地工作台与扩展接口](../../extension/README.md)按平台和账号选透镜、同步网页原片。心核编辑和提案批复经本机 outbox 等待单写者处理。`--print-token` 只打印配对令牌并退出 |
 | `h8s init [--type companion\|craft\|custom] [--preset <slug>] [--list-presets] [--root TEXT] [--root-file PATH]` | 零副作用列举或参数式初始化 | `--list-presets` 打印内置去个人化中性示例起点（`explorer` / `sparring` / `craftsman`）并零副作用退出；否则初始化 XDG 目录、`config.json`、空 `spine.db`（14 张表、7 宪法触发器）及初始 10 表 `snapshot.db`。`--preset` 与 `--root`/`--root-file` 互斥，未显式传 `--type` 时自动采用该 preset 推荐 `profile`；仅在显式提供非空 `root`/`preset` 时写入不可变 `root.md` 行与 `meta['root_sha256']`，均未传时默认不插入 `root.md` 行以保留日后一次性写入权 |
-| `h8s open [--scope S] [--domain D] [--mode M] [--tier full\|static\|delta] [--mark-synced] [--format xml\|json]` | `< 20ms`，**0 网络** | 从本地 `snapshot.db (mode=ro&immutable=1)` + `outbox.jsonl` 确定性拼装开场 |
+| `h8s open [--scope S] [--domain D] [--mode M] [--tier full\|static\|delta] [--query TEXT] [--mark-synced] [--format xml\|json]` | `< 15ms`，**0 网络** | 从本地 `snapshot.db (mode=ro&immutable=1)` + `outbox.jsonl` 确定性拼装开场；传入 `--query` 时启用纯 Go `<2ms` 意图重排 |
 | `h8s hook <claude\|codex\|antigravity> [--subagent]` | `< 25ms`，**0 网络** | 从 **stdin JSON** 解析原生会话 ID 与工作区，算出 `{node_id, node_name, session_key, host, host_session_id, scope, domain, parent_ref, persona_mode}`；先对 `outbox.jsonl` 与 `snapshot.db(processed_ops)` 无锁判重（相同绑定重入不再追加），首次绑定或归属刷新时拿 `outbox.lock` 免硬件 `fsync` 追加 `session_bind`（`persona_mode=off` 写完绑定后静默退出不输出开场）；同时无 `fsync` 原子刷新纯本机瞬态缓存 `$H8S_CACHE_DIR/recent_sessions.json`（保留最近 64 条并显式覆盖 `persona_mode=off`，不同步不导出），供 `h8s mcp` 在 `outbox` 清理后继续解析工作区与会话提示；当有效同步传输非 `"none"` 时，首次绑定立即（常规则距上次同步 `> 5m` 且不在 `2m` 退避期时）以 Go 原生 **`syscall.SysProcAttr{Setsid: true}`** 后台派生 `h8s sync --quiet` |
 | `h8s recall [query] [--scope S] [--domain <slug>\|all] [--include-superseded] [--include-retracted] [--json]` | `< 15ms`，**0 网络** | 纯只读检索：按当前 `scope` 的 `scope_visibility` 默认过滤可见 `domains`（如 `repo:*` 默认 `work`）；经可见域 `slot_rules(lexicon)` 展开简称，过滤 `retracted=0 & redacted=0` 及已被有效 `decided` 新卡取代的旧卡，有关键词执行参数化多词大小写不敏感 `LIKE / instr` 子串过滤 |
 | `h8s record <rule\|note\|handoff\|retract\|proposal> ...` | `< 10ms`，本地落盘 | CLI 侧 5 动作显式记录入口（与 MCP `h8s_record` 同内核），自动附带 `cli://<node>@t<unix_ms>` 人类权威锚点，经 Go 配额/凭据/反腐化/红线预算校验后先拿 `outbox.lock` 再追加 `outbox.jsonl`；当 `sync.transport != "none"` 时后台 `Setsid` 立即触发 `h8s sync --quiet` |
@@ -381,7 +399,7 @@ Hook 的 stdin 标识原生会话。启动、初始化握手和工具列表都�
 ### 4. 各宿主客户端零侵入挂点与 Go 只读嵌入式包
 
 - **执行入口**。有期限的默认执行者、审查者和权限由实际创建任务的宿主读取已确认配置，在派单时应用当次覆盖并核对返回的实际参数。Spine 记录拍板、成立前提、期限和来源。模型名、角色映射、变量名与配额策略由宿主适配，详见[接入示例](../../examples/adapters/README.md)。全局原生守则和仓库约定维持各自来源。
-- **Claude Code / Codex / Google Antigravity**：`h8s setup` 为 Claude Code 和 Codex 挂载 `SessionStart` 与 `SubagentStart`，为 Antigravity 启用原生插件的 `SessionStart`，统一调用本地 `h8s hook <host>`，**不挂任何 `Stop` / `PostToolUse` 结束钩子**，零回合尾延迟。
+- **Claude Code / Codex / Google Antigravity**：`h8s setup` 为 Claude Code 和 Codex 挂载 `SessionStart`、`SubagentStart` 与 `UserPromptSubmit`，为 Antigravity 启用原生插件的 `SessionStart` 与 `PreInvocation`，统一调用本地 `h8s hook <host>`，**不挂任何 `Stop` / `PostToolUse` 结束钩子**，零回合尾延迟。
 - **嵌入式 Go 包（严守单写者与两平面契约边界）**：仓库导出 `github.com/Hebi8/hebi8-spine/pkg/spine` 与 `pkg/opening`，供上层 Go 工作台进程内零子进程调用。
   - `pkg/spine` **仅读取 `snapshot.db` 的 10 张只读快照契约表**（`meta`、`core_files`、`slot_rules`、`open_works`、`trunk_nodes`、`event_notes`、`marks`、`threads`、`proposals`、`processed_ops`），**不耦合也不向外暴露** `core_diffs`、`session_bindings`、`episodes`、`tombstones` 四张编译器内部表；
   - 本地 `NewReader` 严格执行三步线性一致读序（`outbox` → `Stat` → `snapshot.db`），独立的 `NewSnapshotReader` 仅执行后两步。

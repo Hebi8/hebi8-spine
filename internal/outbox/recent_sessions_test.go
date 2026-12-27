@@ -404,3 +404,89 @@ func mutateSession(s outbox.RecentSession, fn func(*outbox.RecentSession)) outbo
 	fn(&s)
 	return s
 }
+
+func TestRecentSessionsEpochShownPreservationAndUpdate(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "recent.lock")
+	filePath := filepath.Join(dir, "recent_sessions.json")
+
+	// Initial epoch-start render records EpochShownIDs (with dedup and trim).
+	if err := outbox.UpsertRecentSession(lockPath, filePath, outbox.RecentSession{
+		Generation:      1,
+		ResetEpochShown: true,
+		NodeID:          "n1",
+		SessionKey:      "antigravity:s1",
+		Host:            "antigravity",
+		InstanceID:      "inst-1",
+		NativeConfirmed: true,
+		Scope:           "repo:acme/app",
+		Domain:          "work",
+		PersonaMode:     "interactive",
+		EpochShownIDs:   []string{" n_1 ", "mark:mech:lock", "n_1", ""},
+		BoundAt:         1000,
+		UpdatedAt:       1000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Same-generation update without EpochShownIDs/ResetEpochShown preserves EpochShownIDs.
+	if err := outbox.UpsertRecentSession(lockPath, filePath, outbox.RecentSession{
+		Generation:  1,
+		NodeID:      "n1",
+		SessionKey:  "antigravity:s1",
+		Scope:       "repo:acme/app",
+		Domain:      "work",
+		PersonaMode: "interactive",
+		UpdatedAt:   2000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := outbox.ReadRecentSessions(filePath)
+	if err != nil || len(entries) != 1 || len(entries[0].EpochShownIDs) != 2 || entries[0].EpochShownIDs[0] != "n_1" || entries[0].EpochShownIDs[1] != "mark:mech:lock" {
+		t.Fatalf("expected preserved EpochShownIDs, got %+v err=%v", entries, err)
+	}
+
+	// Mid-epoch append merges >256 IDs without truncating newer additions.
+	many := make([]string, 0, 270)
+	for i := range 270 {
+		many = append(many, fmt.Sprintf("n_many_%03d", i))
+	}
+	if err := outbox.UpdateRecentSessionEpochShown(lockPath, filePath, "n1", "antigravity:s1", many, false, 3000, outbox.RecentSession{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := outbox.UpdateRecentSessionEpochShown(lockPath, filePath, "n1", "antigravity:s1", []string{"n_tail_after_270", "n_many_000"}, false, 3500, outbox.RecentSession{}); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ = outbox.ReadRecentSessions(filePath)
+	if len(entries[0].EpochShownIDs) != 273 || entries[0].EpochShownIDs[272] != "n_tail_after_270" || entries[0].BoundAt != 1000 || entries[0].UpdatedAt != 3500 {
+		t.Fatalf("expected >256 appended EpochShownIDs without truncation, got len=%d last=%q", len(entries[0].EpochShownIDs), entries[0].EpochShownIDs[len(entries[0].EpochShownIDs)-1])
+	}
+
+	// Checkpoint epoch reset replaces EpochShownIDs cleanly.
+	if err := outbox.UpdateRecentSessionEpochShown(lockPath, filePath, "n1", "antigravity:s1", []string{"n_fresh"}, true, 4000, outbox.RecentSession{}); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ = outbox.ReadRecentSessions(filePath)
+	if len(entries[0].EpochShownIDs) != 1 || entries[0].EpochShownIDs[0] != "n_fresh" {
+		t.Fatalf("expected replaced EpochShownIDs, got %+v", entries[0])
+	}
+
+	// Explicit ResetEpochShown with nil slice clears EpochShownIDs.
+	if err := outbox.UpsertRecentSession(lockPath, filePath, outbox.RecentSession{
+		Generation:      1,
+		ResetEpochShown: true,
+		NodeID:          "n1",
+		SessionKey:      "antigravity:s1",
+		Scope:           "repo:acme/app",
+		Domain:          "work",
+		PersonaMode:     "interactive",
+		UpdatedAt:       5000,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ = outbox.ReadRecentSessions(filePath)
+	if len(entries[0].EpochShownIDs) != 0 {
+		t.Fatalf("expected cleared EpochShownIDs on explicit reset, got %+v", entries[0].EpochShownIDs)
+	}
+}

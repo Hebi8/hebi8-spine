@@ -239,7 +239,7 @@ func TestRootPresetsCatalogAndLookup(t *testing.T) {
 }
 
 func TestParseRejectsMalformedRegexes(t *testing.T) {
-	for _, field := range []string{"ignore_first_message_regex", "scheduled_first_message_regex", "agent_message_regexes", "system_message_regexes", "strip_block_regexes", "strip_prefix_regexes", "redirect_patterns", "decision_patterns", "scope_extract_regexes"} {
+	for _, field := range []string{"ignore_first_message_regex", "worker_first_message_regex", "scheduled_first_message_regex", "agent_message_regexes", "system_message_regexes", "strip_block_regexes", "strip_prefix_regexes", "redirect_patterns", "decision_patterns", "scope_extract_regexes"} {
 		t.Run(field, func(t *testing.T) {
 			value := "[\"valid\",\"(\"]"
 			if strings.HasSuffix(field, "_regex") {
@@ -265,5 +265,36 @@ func TestDomainRouteCannotEscapeConfiguredVisibility(t *testing.T) {
 		if got, err := cfg.ResolveDomain("repo:example/art", ""); err != nil || got != "design" {
 			t.Fatalf("unexpected route %q: %v", got, err)
 		}
+	}
+}
+
+func TestEpochAdaptiveBudgetsAndWorkerRegexValidation(t *testing.T) {
+	t.Parallel()
+	b := DefaultBudgets()
+	want := BudgetsConfig{
+		CompanionTotal: 4000,
+		CraftTotal:     2800,
+		WorkerTotal:    1400,
+		RedlineMax:     250,
+		Section1Max:    1350,
+		Section2Max:    2350,
+		Section3Max:    300,
+		TailRecallMax:  350,
+	}
+	if b != want {
+		t.Fatalf("DefaultBudgets() = %+v, want %+v", b, want)
+	}
+
+	// Omitting tail_recall_max inherits default 350; explicit 0 disables mid-epoch recall.
+	cfgDefault, err := Parse([]byte(`{"profile":"companion"}`))
+	if err != nil || cfgDefault.Budgets.TailRecallMax != 350 {
+		t.Fatalf("omitted tail_recall_max: cfg=%+v err=%v", cfgDefault, err)
+	}
+	cfgZero, err := Parse([]byte(`{"profile":"companion","budgets":{"tail_recall_max":0},"envelope_rules":{"worker_first_message_regex":"(?m)^Role:\\s*worker"}}`))
+	if err != nil || cfgZero.Budgets.TailRecallMax != 0 || cfgZero.EnvelopeRules.WorkerFirstMessageRegex == "" {
+		t.Fatalf("explicit zero tail_recall_max failed: cfg=%+v err=%v", cfgZero, err)
+	}
+	if _, err := Parse([]byte(`{"profile":"companion","budgets":{"tail_recall_max":-1}}`)); err == nil || !strings.Contains(err.Error(), "tail_recall_max") {
+		t.Fatalf("expected negative tail_recall_max error, got %v", err)
 	}
 }
