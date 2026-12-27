@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"runtime"
 	"strings"
@@ -53,6 +54,14 @@ func (s *Server) webchatEndpoint() string {
 	return ep
 }
 
+func webchatListenArgs(ep string) []string {
+	u, err := url.Parse(ep)
+	if err != nil || strings.TrimSpace(u.Host) == "" {
+		return nil
+	}
+	return []string{"--listen", u.Host}
+}
+
 func extractManagedExtDir(raw json.RawMessage) string {
 	var doc map[string]any
 	if json.Unmarshal(raw, &doc) != nil {
@@ -83,7 +92,9 @@ func (s *Server) handleWebChatPluginStatus(w http.ResponseWriter, r *http.Reques
 
 	cmdCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	out, err := s.pluginCmd(cmdCtx, binPath, "status", "--json")
+	stArgs := append([]string{"status"}, webchatListenArgs(ep)...)
+	stArgs = append(stArgs, "--json")
+	out, err := s.pluginCmd(cmdCtx, binPath, stArgs...)
 	if err != nil {
 		res.Error = strings.TrimSpace(string(out))
 		if res.Error == "" {
@@ -136,10 +147,11 @@ func (s *Server) handleWebChatPluginAction(w http.ResponseWriter, r *http.Reques
 	cmdCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
+	listenFlags := webchatListenArgs(s.webchatEndpoint())
 	var args []string
 	switch action {
 	case "pair":
-		args = []string{"pair"}
+		args = append([]string{"pair"}, listenFlags...)
 		if bid := strings.TrimSpace(req.BrowserID); bid != "" {
 			if !isSafeTokenArg(bid) {
 				writeError(w, http.StatusBadRequest, "invalid browser_id")
@@ -150,7 +162,7 @@ func (s *Server) handleWebChatPluginAction(w http.ResponseWriter, r *http.Reques
 		args = append(args, "--json")
 
 	case "pull":
-		args = []string{"pull"}
+		args = append([]string{"pull"}, listenFlags...)
 		if prov := strings.ToLower(strings.TrimSpace(req.Provider)); prov != "" {
 			if prov != "gemini" && prov != "chatgpt" && prov != "claude" {
 				writeError(w, http.StatusBadRequest, "invalid provider (expected gemini, chatgpt, or claude)")
@@ -161,7 +173,9 @@ func (s *Server) handleWebChatPluginAction(w http.ResponseWriter, r *http.Reques
 		args = append(args, "--json")
 
 	case "reveal_ext":
-		stOut, stErr := s.pluginCmd(cmdCtx, binPath, "status", "--json")
+		stArgs := append([]string{"status"}, listenFlags...)
+		stArgs = append(stArgs, "--json")
+		stOut, stErr := s.pluginCmd(cmdCtx, binPath, stArgs...)
 		if stErr == nil {
 			if extDir := extractManagedExtDir(json.RawMessage(strings.TrimSpace(string(stOut)))); extDir != "" {
 				if info, statErr := os.Stat(extDir); statErr == nil && info.IsDir() {
@@ -180,7 +194,8 @@ func (s *Server) handleWebChatPluginAction(w http.ResponseWriter, r *http.Reques
 				}
 			}
 		}
-		args = []string{"pair", "--reveal-ext", "--json"}
+		args = append([]string{"pair"}, listenFlags...)
+		args = append(args, "--reveal-ext", "--json")
 	}
 
 	out, err := s.pluginCmd(cmdCtx, binPath, args...)
