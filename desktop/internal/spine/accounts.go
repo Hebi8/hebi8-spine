@@ -115,8 +115,9 @@ func (b *Bridge) ResolveWebRoute(provider, accountKey string) (WebAccount, error
 	return cfg.ResolveWebRoute(strings.TrimSpace(provider), strings.TrimSpace(accountKey)), nil
 }
 
-// UpsertAccount delegates directly to root internal/config.UpsertWebAccount so sibling
-// web_accounts entries keep unknown JSON fields intact and config.json.lock is acquired once.
+// UpsertAccount delegates directly to root internal/config.SaveWebAccount so explicit
+// user edits (including renaming an already-discovered account) persist while keeping
+// sibling web_accounts unknown JSON fields intact and acquiring config.json.lock once.
 func (b *Bridge) UpsertAccount(acct WebAccount) (WebAccount, error) {
 	in := toRootWebAccount(acct)
 	if in.Discovered {
@@ -126,7 +127,7 @@ func (b *Bridge) UpsertAccount(acct WebAccount) (WebAccount, error) {
 	b.editMu.Lock()
 	defer b.editMu.Unlock()
 
-	cfg, err := rootcfg.UpsertWebAccount(b.paths.H8SConfigFile(), in)
+	cfg, err := rootcfg.SaveWebAccount(b.paths.H8SConfigFile(), in)
 	if err != nil {
 		if errors.Is(err, rootcfg.ErrInvalidWebAccount) {
 			return WebAccount{}, fmt.Errorf("%w: %v", ErrInvalidAccount, err)

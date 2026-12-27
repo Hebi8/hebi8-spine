@@ -650,3 +650,126 @@ func TestStackInitH8SOfflineLocalBinary(t *testing.T) {
 		t.Fatalf("unexpected init result=%+v initCalled=%v initialized=%v httpHits=%d", res, initCalled.Load(), mgr.IsH8SInitialized(), httpHits.Load())
 	}
 }
+
+func TestStackInstallBundledH8SUpToDateKeepsExistingPath(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	binDir := filepath.Join(home, ".local", "bin")
+	bundledH8S := filepath.Join(home, "Applications", "Spine.app", "Contents", "Resources", "bin", "h8s")
+	if err := os.MkdirAll(filepath.Dir(bundledH8S), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bundledH8S, []byte("bundled-h8s-v0.3.0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	h8sCfgDir := filepath.Join(home, "h8s-cfg")
+	if err := os.MkdirAll(h8sCfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(h8sCfgDir, "config.json"), []byte(`{"profile":"companion"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	tarBytes := buildTarGz(t, "h8s", []byte("standalone-h8s-v0.3.1"))
+	assetName := "h8s_v0.3.1_darwin_arm64.tar.gz"
+	checksums := fmt.Sprintf("%s  %s\n", sha256Hex(tarBytes), assetName)
+
+	var mu sync.Mutex
+	latestTag := "v0.3.0"
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		tag := latestTag
+		mu.Unlock()
+		switch r.URL.Path {
+		case "/repos/Hebi8/hebi8-spine/releases/latest":
+			assets := []map[string]string{}
+			if tag == "v0.3.1" {
+				assets = []map[string]string{
+					{"name": "checksums.txt", "browser_download_url": srv.URL + "/checksums.txt"},
+					{"name": assetName, "browser_download_url": srv.URL + "/" + assetName},
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": tag, "assets": assets})
+		case "/checksums.txt":
+			_, _ = w.Write([]byte(checksums))
+		case "/" + assetName:
+			_, _ = w.Write(tarBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	paths := config.ResolveWithOS(func(k string) string {
+		switch k {
+		case "H8S_CONFIG_DIR":
+			return h8sCfgDir
+		case "H8S_BIN":
+			return bundledH8S
+		default:
+			return ""
+		}
+	}, home, "darwin")
+
+	var installedCallbackPath string
+	mgr := NewManager(Options{
+		Paths:      paths,
+		HomeDir:    home,
+		BinDir:     binDir,
+		GOOS:       "darwin",
+		GOARCH:     "arm64",
+		APIBaseURL: srv.URL,
+		HTTPClient: srv.Client(),
+		Getenv:     func(string) string { return "" },
+		OnH8SInstalled: func(p string) {
+			installedCallbackPath = p
+		},
+		Runner: func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+			if name == bundledH8S && len(args) > 0 && args[0] == "version" {
+				return []byte(`{"version":"v0.3.0","commit":"aaa"}`), nil
+			}
+			if name == "codesign" {
+				return []byte("Identifier=io.github.hebi8.h8s\nSignature=adhoc\n"), nil
+			}
+			return nil, fmt.Errorf("unexpected cmd %s %v", name, args)
+		},
+	})
+
+	// 1. Up-to-date bundled h8s skips download and keeps existing bundled path untouched.
+	res, err := mgr.Install(t.Context(), InstallRequest{Target: "h8s"})
+	if err != nil {
+		t.Fatalf("Install up-to-date bundled h8s: %v", err)
+	}
+	if len(res.Results) != 1 || res.Results[0].Changed || res.Results[0].Path != bundledH8S {
+		t.Fatalf("expected unchanged bundled path %q, got %+v", bundledH8S, res.Results)
+	}
+	if installedCallbackPath != bundledH8S || mgr.getPaths().H8SBin != bundledH8S {
+		t.Fatalf("callback=%q paths.H8SBin=%q, want %q", installedCallbackPath, mgr.getPaths().H8SBin, bundledH8S)
+	}
+	if _, err := os.Stat(filepath.Join(binDir, "h8s")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected standalone bin created when download skipped: %v", err)
+	}
+
+	// 2. When a newer release is installed, write goes to ~/.local/bin/h8s and Spine.app remains sealed.
+	mu.Lock()
+	latestTag = "v0.3.1"
+	mu.Unlock()
+	resUp, err := mgr.Install(t.Context(), InstallRequest{Target: "h8s", Force: true})
+	if err != nil {
+		t.Fatalf("Install upgraded standalone h8s: %v", err)
+	}
+	wantStandalone := filepath.Join(binDir, "h8s")
+	if len(resUp.Results) != 1 || !resUp.Results[0].Changed || resUp.Results[0].Path != wantStandalone {
+		t.Fatalf("expected standalone install path %q, got %+v", wantStandalone, resUp.Results)
+	}
+	if installedCallbackPath != wantStandalone || mgr.getPaths().H8SBin != wantStandalone {
+		t.Fatalf("callback=%q paths.H8SBin=%q, want %q", installedCallbackPath, mgr.getPaths().H8SBin, wantStandalone)
+	}
+	if rawBundled, err := os.ReadFile(bundledH8S); err != nil || string(rawBundled) != "bundled-h8s-v0.3.0" {
+		t.Fatalf("bundled h8s inside Spine.app was modified: %q err=%v", rawBundled, err)
+	}
+	if rawStandalone, err := os.ReadFile(wantStandalone); err != nil || string(rawStandalone) != "standalone-h8s-v0.3.1" {
+		t.Fatalf("standalone h8s content = %q err=%v", rawStandalone, err)
+	}
+}

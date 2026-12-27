@@ -38,7 +38,7 @@ jobs:
           bash scripts/check-privacy.sh
           bash scripts/check-test-health.sh
           test -z "$(gofmt -l .)"
-          for s in desktop/scripts/*.sh; do bash -n "$s"; done
+          for s in desktop/scripts/*.sh; do bash -n "$s" || exit 1; done
 
       - name: Check verified CI run for this SHA
         id: ci-reuse

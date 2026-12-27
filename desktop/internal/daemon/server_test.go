@@ -172,13 +172,22 @@ func TestLoopbackSecurityAuthAccountsAndRetiredRoutes(t *testing.T) {
 	if err := os.MkdirAll(paths.H8SConfigDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(paths.H8SConfigFile(), []byte(`{"profile":"companion","web_accounts":[{"provider":"claude","account_key":"first","future_ext":{"v":1}}]}`), 0o600); err != nil {
+	if err := os.WriteFile(paths.H8SConfigFile(), []byte(`{"profile":"companion","web_accounts":[{"provider":"claude","account_key":"first","future_ext":{"v":1}},{"provider":"chatgpt","account_key":"disc1","label":"Old Disc","discovered":true}]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if res, _ := doJSON(t, client, "PUT", base+"/api/v1/accounts", exResp.SessionToken, base, "", spine.WebAccount{
 		Provider: "gemini", AccountKey: "bad", Scope: "repo:acme/app", Domain: "life",
 	}); res.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 on invalid lens, got %d", res.StatusCode)
+	}
+	resRename, bodyRename := doJSON(t, client, "PUT", base+"/api/v1/accounts", exResp.SessionToken, base, "", spine.WebAccount{
+		Provider: "chatgpt", AccountKey: "disc1", Label: "Renamed Disc", Discovered: true,
+	})
+	if resRename.StatusCode != http.StatusOK || !bytes.Contains(bodyRename, []byte(`"Renamed Disc"`)) {
+		t.Fatalf("PUT rename discovered=%d %s", resRename.StatusCode, bodyRename)
+	}
+	if cfgRaw, err := os.ReadFile(paths.H8SConfigFile()); err != nil || !bytes.Contains(cfgRaw, []byte(`"Renamed Disc"`)) || !bytes.Contains(cfgRaw, []byte(`"future_ext"`)) {
+		t.Fatalf("PUT rename discovered did not persist or dropped sibling field: err=%v raw=%s", err, cfgRaw)
 	}
 	resPut, bodyPut := doJSON(t, client, "PUT", base+"/api/v1/accounts", exResp.SessionToken, base, "", spine.WebAccount{
 		Provider: "gemini", AccountKey: "u1", Label: "Work", Scope: "repo:acme/app", Domain: "work", InjectMode: "auto", CompilePolicy: "compile",

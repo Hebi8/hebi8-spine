@@ -151,7 +151,20 @@ func (a WebAccount) CanFillLabel(next WebAccount) bool {
 
 // UpsertWebAccount patches only the relevant route in the on-disk JSON. Keep
 // unrelated keys (including fields from newer clients) and never persist flags.
+// Passive auto-discovery (a.Discovered=true) only fills an empty label on an
+// existing discovered stub and never overwrites an explicit route.
 func UpsertWebAccount(path string, a WebAccount) (*Config, error) {
+	return upsertWebAccount(path, a, false)
+}
+
+// SaveWebAccount applies an explicit user edit to a single web_accounts entry
+// while preserving route inheritance for discovered accounts and keeping all
+// unrelated top-level and sibling account JSON fields intact.
+func SaveWebAccount(path string, a WebAccount) (*Config, error) {
+	return upsertWebAccount(path, a, true)
+}
+
+func upsertWebAccount(path string, a WebAccount, explicitEdit bool) (*Config, error) {
 	fl, err := lock.AcquireExclusive(path + ".lock")
 	if err != nil {
 		return nil, err
@@ -181,10 +194,17 @@ func UpsertWebAccount(path string, a WebAccount) (*Config, error) {
 	for ; i < len(cfg.WebAccounts); i++ {
 		existing := cfg.WebAccounts[i]
 		if existing.Provider == a.Provider && existing.AccountKey == a.AccountKey {
-			if a == existing || (a.Discovered && !existing.CanFillLabel(a)) {
+			if a == existing {
 				return cfg, nil
 			}
-			if a.Label == "" {
+			if a.Discovered {
+				if !existing.Discovered {
+					return cfg, nil
+				}
+				if !explicitEdit && !existing.CanFillLabel(a) {
+					return cfg, nil
+				}
+			} else if !explicitEdit && a.Label == "" {
 				a.Label = existing.Label
 			}
 			break

@@ -106,3 +106,41 @@ func TestDeleteWebAccountLossless(t *testing.T) {
 		t.Fatalf("idempotent delete failed: cfg=%+v err=%v", cfg2, err)
 	}
 }
+
+func TestSaveWebAccountExplicitRenamePreservesDiscoveryAndSiblingFields(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "config.json")
+	initial := `{"profile":"companion","web_accounts":[{"provider":"claude","account_key":"keep","future_ext":{"v":1}},{"provider":"gemini","account_key":"u1","label":"Old Name","discovered":true}]}`
+	if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Passive UpsertWebAccount keeps existing discovered label untouched.
+	passive, err := config.UpsertWebAccount(path, config.WebAccount{
+		Provider: "gemini", AccountKey: "u1", Label: "Passive Attempt", Discovered: true,
+	})
+	if err != nil {
+		t.Fatalf("UpsertWebAccount: %v", err)
+	}
+	if passive.WebAccounts[1].Label != "Old Name" {
+		t.Fatalf("passive upsert overwrote label: %+v", passive.WebAccounts[1])
+	}
+
+	// Explicit SaveWebAccount renames discovered account while preserving discovered=true and sibling unknown fields.
+	saved, err := config.SaveWebAccount(path, config.WebAccount{
+		Provider: "gemini", AccountKey: "u1", Label: "New Name", Discovered: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveWebAccount: %v", err)
+	}
+	if !saved.WebAccounts[1].Discovered || saved.WebAccounts[1].Label != "New Name" {
+		t.Fatalf("expected renamed discovered account, got %+v", saved.WebAccounts[1])
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"New Name"`) || !strings.Contains(string(raw), `"future_ext"`) {
+		t.Fatalf("disk config missing renamed label or sibling unknown field: %s", raw)
+	}
+}

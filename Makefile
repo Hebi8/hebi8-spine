@@ -27,7 +27,7 @@ test:
 	go test -race $(GO_RACE_FLAGS) ./...
 
 desktop-check:
-	for s in desktop/scripts/*.sh; do bash -n "$$s"; done
+	for s in desktop/scripts/*.sh; do bash -n "$$s" || exit 1; done
 	npm --prefix desktop/web test
 	npm --prefix desktop/web run build
 	cd desktop && CGO_ENABLED=0 go vet ./...

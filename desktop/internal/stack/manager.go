@@ -850,13 +850,18 @@ func (m *Manager) installCLI(ctx context.Context, spec componentSpec, requestedV
 		prevVer, _ = m.inspectCLIVersion(ctx, existingPath, spec.name != "h8c")
 	}
 
+	needDownload := force || !installed || UpdateAvailable(prevVer, rel.TagName) || (strings.TrimSpace(requestedVersion) != "" && prevVer != rel.TagName)
+	activePath := dstPath
+	if !needDownload && installed && existingPath != "" {
+		activePath = existingPath
+	}
+
 	res := ComponentInstallResult{
 		Target:          spec.name,
 		PreviousVersion: prevVer,
-		Path:            dstPath,
+		Path:            activePath,
 	}
 
-	needDownload := force || !installed || UpdateAvailable(prevVer, rel.TagName) || (strings.TrimSpace(requestedVersion) != "" && prevVer != rel.TagName)
 	if needDownload {
 		archiveName := spec.assetName(rel.TagName, m.goos, m.goarch)
 		archiveAsset, ok := findAsset(rel.Assets, archiveName)
@@ -940,9 +945,9 @@ func (m *Manager) installCLI(ctx context.Context, spec componentSpec, requestedV
 
 	switch spec.name {
 	case "h8s":
-		m.setH8SBin(dstPath)
+		m.setH8SBin(activePath)
 		if m.onH8SInstalled != nil {
-			m.onH8SInstalled(dstPath)
+			m.onH8SInstalled(activePath)
 		}
 		paths := m.getPaths()
 		if !fileExists(paths.H8SConfigFile()) {
@@ -951,30 +956,30 @@ func (m *Manager) installCLI(ctx context.Context, spec componentSpec, requestedV
 				"H8S_DATA_DIR=" + paths.H8SDataDir,
 				"H8S_CACHE_DIR=" + paths.H8SCacheDir,
 			}
-			if out, ierr := m.runCmd(ctx, env, dstPath, "init"); ierr != nil {
+			if out, ierr := m.runCmd(ctx, env, activePath, "init"); ierr != nil {
 				return ComponentInstallResult{}, fmt.Errorf("h8s init failed: %w (%s)", ierr, strings.TrimSpace(string(out)))
 			}
 			res.Initialized = true
 			res.Changed = true
 		}
 	case "h8c":
-		m.setH8CBin(dstPath)
+		m.setH8CBin(activePath)
 		if m.onH8CInstalled != nil {
-			m.onH8CInstalled(dstPath)
+			m.onH8CInstalled(activePath)
 		}
 		if m.goos == "darwin" && res.Changed {
-			if err := m.ensureH8CLaunchAgent(ctx, dstPath); err != nil {
+			if err := m.ensureH8CLaunchAgent(ctx, activePath); err != nil {
 				return ComponentInstallResult{}, err
 			}
 			res.ServiceStarted = true
 		}
 	case "webchat":
-		m.setWebChatBin(dstPath)
+		m.setWebChatBin(activePath)
 		if m.onWebChatInstalled != nil {
-			m.onWebChatInstalled(dstPath)
+			m.onWebChatInstalled(activePath)
 		}
 		if m.goos == "darwin" && res.Changed {
-			if err := m.ensureWebChatLaunchAgent(ctx, dstPath); err != nil {
+			if err := m.ensureWebChatLaunchAgent(ctx, activePath); err != nil {
 				return ComponentInstallResult{}, err
 			}
 			res.ServiceStarted = true
