@@ -1,0 +1,95 @@
+import type {
+  CodeSignSummary,
+  StackComponentStatus,
+  StackStatusResponse,
+} from "../../typesExt.ts";
+
+export interface CodeSignBadgeInfo {
+  label: string;
+  tone: "ok" | "muted" | "warn";
+}
+
+export function formatCodeSignBadge(cs?: CodeSignSummary | null): CodeSignBadgeInfo | null {
+  if (!cs) return null;
+  if (cs.signed && !cs.adhoc && cs.team_id && (cs.authority || "").startsWith("Developer ID Application:")) {
+    return { label: "Developer ID", tone: "ok" };
+  }
+  if (cs.signed && cs.adhoc) {
+    return { label: "Ad-hoc", tone: "muted" };
+  }
+  if (cs.signed) {
+    return { label: "本地签名", tone: "warn" };
+  }
+  return { label: "未签名", tone: "warn" };
+}
+
+function normVersion(raw?: string): string {
+  return (raw || "").trim().replace(/^v/, "");
+}
+
+// Preserves previous remote check results (latest_version, check_error, checked_at_ms)
+// when a fast local check=0 refresh arrives from unrelated WS invalidations.
+export function mergeLocalStackStatus(
+  prev: StackStatusResponse | null,
+  next: StackStatusResponse,
+): StackStatusResponse {
+  if (next.checked_at_ms && next.checked_at_ms > 0) {
+    return next;
+  }
+  if (!prev || !prev.checked_at_ms) {
+    return next;
+  }
+  const merged: Record<string, StackComponentStatus> = {};
+  for (const [key, comp] of Object.entries(next.components || {})) {
+    const old = prev.components?.[key];
+    if (!old) {
+      merged[key] = comp;
+      continue;
+    }
+    const latest = comp.latest_version || old.latest_version || "";
+    const checkError = comp.check_error || old.check_error || "";
+    const curNorm = normVersion(comp.current_version);
+    const updateAvailable =
+      Boolean(comp.installed && latest) &&
+      curNorm !== normVersion(latest) &&
+      curNorm === normVersion(old.current_version) &&
+      Boolean(old.update_available);
+    merged[key] = {
+      ...comp,
+      latest_version: latest || undefined,
+      check_error: checkError || undefined,
+      update_available: updateAvailable,
+    };
+  }
+  return {
+    ...next,
+    checked_at_ms: prev.checked_at_ms,
+    components: merged,
+  };
+}
+
+export type ComponentUpdateState =
+  | "not_installed"
+  | "update_available"
+  | "check_failed"
+  | "up_to_date"
+  | "unchecked";
+
+export function getComponentUpdateState(
+  comp?: StackComponentStatus | null,
+  checkedAtMs?: number,
+): ComponentUpdateState {
+  if (!comp || !comp.installed) return "not_installed";
+  if (comp.update_available && comp.latest_version) return "update_available";
+  if (comp.check_error) return "check_failed";
+  if (checkedAtMs && checkedAtMs > 0 && comp.latest_version) return "up_to_date";
+  return "unchecked";
+}
+
+// Formats a user-home managed extension path into a compact ~/... display string without
+// hardcoding any OS username.
+export function formatManagedExtensionPath(raw?: string | null): string {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/^\/(?:Users|home)\/[^/]+(\/.*)?$/, (_, rest: string | undefined) => `~${rest || ""}`);
+}

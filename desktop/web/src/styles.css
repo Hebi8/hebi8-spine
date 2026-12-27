@@ -1,0 +1,93 @@
+@import "tailwindcss";
+@import "./styles/tokens.css";
+
+:root {
+  color-scheme: dark;
+  --swc-titlebar-height: var(--mygo-titlebar-height, 44px);
+  --swc-titlebar-inset-left: var(--mygo-titlebar-inset-left, 0px);
+  --swc-titlebar-inset-right: var(--mygo-titlebar-inset-right, 0px);
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: "Avenir Next", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+@keyframes folioRise {
+  from {
+    opacity: 0;
+    transform: translateY(22px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.folio-sheet-enter {
+  animation: folioRise 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes wingFade {
+  from {
+    opacity: 0.35;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.wing-zone-fade {
+  animation: wingFade 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+[data-wing-scroll="1"] {
+  overscroll-behavior: contain;
+  animation: wingFade 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.specimen-item.bone-coupled {
+  border-color: rgba(163, 184, 255, 0.42);
+  background: rgba(24, 31, 48, 0.84);
+  box-shadow: 0 0 20px rgba(163, 184, 255, 0.08);
+}
+
+.swc-topbar {
+  --app-region: drag;
+  box-sizing: border-box;
+  height: max(40px, var(--swc-titlebar-height));
+  min-height: max(40px, var(--swc-titlebar-height));
+  padding-left: calc(var(--swc-titlebar-inset-left) + 14px);
+  padding-right: calc(var(--swc-titlebar-inset-right) + 14px);
+  background: linear-gradient(var(--line), var(--line)) bottom / 100% 1px no-repeat, rgba(10, 13, 20, 0.76);
+  backdrop-filter: blur(12px);
+}
+
+.swc-topbar :is(button, input, select, textarea, a, summary, label, [role="button"], [role="menu"], [contenteditable], .nav-seg) {
+  --app-region: no-drag;
+}
+
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(163, 184, 255, 0.14);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(163, 184, 255, 0.28);
+}

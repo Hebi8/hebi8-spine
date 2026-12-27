@@ -20,8 +20,11 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: desktop/go.mod
           cache: true
+          cache-dependency-path: |
+            go.sum
+            desktop/go.sum
       - name: Run fast deterministic gates
         run: |
           set -euo pipefail
@@ -35,6 +38,7 @@ jobs:
           bash scripts/check-privacy.sh
           bash scripts/check-test-health.sh
           test -z "$(gofmt -l .)"
+          bash -n desktop/scripts/*.sh
 
       - name: Check verified CI run for this SHA
         id: ci-reuse
@@ -98,12 +102,28 @@ jobs:
             exit 0
           done
 
-      - name: Run Go vet & race tests
+      - name: Set up Node.js (when CI not reused)
+        if: steps.ci-reuse.outputs.reuse != 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: desktop/web/package-lock.json
+
+      - name: Run Go & desktop quality gates
         if: steps.ci-reuse.outputs.reuse != 'true'
         run: |
-          go vet ./...
+          set -euo pipefail
+          CGO_ENABLED=0 go vet ./...
           CGO_ENABLED=0 go build ./...
-          go test -race ./...
+          CGO_ENABLED=0 go test -race ./...
+          npm --prefix desktop/web ci
+          npm --prefix desktop/web test
+          npm --prefix desktop/web run build
+          cd desktop
+          CGO_ENABLED=0 go vet ./...
+          CGO_ENABLED=0 go build ./...
+          CGO_ENABLED=0 go test -race ./...
 
       - name: Build release targets
         run: |
@@ -170,13 +190,15 @@ jobs:
   sign:
     runs-on: [self-hosted, macOS, ARM64, hebi8-mini]
     needs: build
+    timeout-minutes: 45
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: unsigned-darwin
           path: ${{ runner.temp }}/stage
 
-      - name: Sign and notarize macOS binaries
+      - name: Sign and notarize macOS h8s binaries
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -225,7 +247,7 @@ jobs:
             --wait --timeout 30m --output-format json | tee "$tmp/result.json"
           test "$(plutil -extract status raw -o - "$tmp/result.json")" = Accepted
 
-      - name: Verify darwin/arm64 and package signed binaries
+      - name: Verify darwin/arm64 h8s and package signed tarballs
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/stage"
@@ -241,6 +263,26 @@ jobs:
               --uid 0 --gid 0 --uname root --gname wheel -C "darwin_$arch" -czf "$archive" h8s
             test "$(tar -tzf "$archive")" = h8s
           done
+
+      - name: Build, sign, notarize, and staple Spine.app DMG and ZIP (darwin/arm64)
+        env:
+          GOENV: off
+          GOARCH: arm64
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          : "${APPLE_CERTIFICATE_P12:?}" "${APPLE_CERTIFICATE_PASSWORD:?}"
+          : "${APPLE_API_KEY_P8_BASE64:?}" "${APPLE_API_KEY_ID:?}" "${APPLE_API_ISSUER_ID:?}"
+          npm --prefix desktop/web ci
+          SPINE_OUT="$RUNNER_TEMP/stage/spine-app"
+          OUT_DIR="$SPINE_OUT" bash desktop/scripts/release-macos.sh "$TAG" --no-publish
+          cp "$SPINE_OUT/Spine-${TAG}-darwin-arm64.dmg" "$RUNNER_TEMP/stage/dist/"
+          cp "$SPINE_OUT/Spine-${TAG}-darwin-arm64.zip" "$RUNNER_TEMP/stage/dist/"
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-darwin
@@ -263,10 +305,10 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/stage/dist"
-          shasum -a 256 h8s_"$TAG"_*.tar.gz h8s_"$TAG"_*.zip > checksums.txt
+          shasum -a 256 h8s_"$TAG"_*.tar.gz h8s_"$TAG"_*.zip Spine-"$TAG"-darwin-*.dmg Spine-"$TAG"-darwin-*.zip > checksums.txt
           shasum -a 256 -c checksums.txt
-          test "$(wc -l < checksums.txt)" -eq 6
-          test "$(find . -type f | wc -l)" -eq 7
+          test "$(wc -l < checksums.txt)" -eq 8
+          test "$(find . -type f | wc -l)" -eq 9
 
       - name: Publish GitHub Release
         env:

@@ -4,6 +4,11 @@ bin/
 *.exe
 *.out
 coverage.out
+desktop/bin/
+desktop/dist/
+desktop/web/node_modules/
+desktop/webui/dist/*
+!desktop/webui/dist/.keep
 
 # Local runtime data, snapshots & databases
 *.sqlite

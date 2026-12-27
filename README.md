@@ -1,18 +1,38 @@
-# hebi8/spine (`h8s`)
+# hebi8/spine (`h8s` & `Spine.app`)
 
-Universal Subject & Continuity Structure Layer between immutable session streams (such as `h8c`) and temporary compute shells (coding CLIs, multi-machine workbenches, and different underlying models).
+Universal Subject & Continuity Structure Layer between immutable session streams (such as [`h8c`](https://github.com/Hebi8/hebi8XC)) and temporary compute shells (coding CLIs, multi-machine workbenches, and different underlying models).
 
-Single pure-Go (`CGO_ENABLED=0`) binary `h8s` + read-only embeddable Go packages. Zero-copy provenance anchors, bounded anti-entropy folding, mechanism-keyed intuition marks, collision-driven three-ring self-iteration (zero idle wake), `< 20ms` offline local snapshot opening, zero-port SSH `stdio-sync`, and configurable profiles (`companion`, `craft`, `custom`).
+This repository ships two tightly aligned surfaces from one codebase:
+
+- **`h8s` (root Go module, pure Go `CGO_ENABLED=0`)**: Single-binary continuity kernel, stdio/HTTP MCP server, deterministic `< 20ms` offline snapshot opening, zero-copy provenance anchors, bounded anti-entropy folding, mechanism-keyed intuition marks, collision-driven three-ring self-iteration (zero idle wake), zero-port SSH `stdio-sync`, and read-only embeddable Go packages (`pkg/spine`, `pkg/opening`).
+- **`Spine.app` & `spine` CLI (`desktop/`, independent Go module)**: Native macOS Five-Bone Flight Stage desktop workbench and unified stack installer. Bundles `spine` and `h8s`, runs its local workbench server on `127.0.0.1:17880`, and manages external companion components from GitHub Releases without pulling GUI or browser-capture bloat into the core `h8s` kernel.
+
+## Ecosystem Architecture
+
+| Component | Repository | Role |
+| --- | --- | --- |
+| **Spine Kernel (`h8s`) & Desktop (`Spine.app`)** | [`Hebi8/hebi8-spine`](https://github.com/Hebi8/hebi8-spine) | Subject structure compiler, snapshot/opening protocol, MCP server, macOS desktop workbench (`127.0.0.1:17880`), and unified stack updater |
+| **H8C Raw Transcript Mesh (`h8c`)** | [`Hebi8/hebi8XC`](https://github.com/Hebi8/hebi8XC) | Cross-machine immutable session transcript collector & local `control.sock` archive service (external GitHub Release component) |
+| **H8C WebChat Sidecar (`h8c-webchat`)** | [`Hebi8/h8c-webchat`](https://github.com/Hebi8/h8c-webchat) | Optional WebChat browser capture sidecar for `h8c` (Gemini, ChatGPT, Claude web transcripts -> `h8c`, local daemon on `127.0.0.1:17890`, installed on demand from `Spine.app` or GitHub Releases) |
 
 ## Install
 
-On Linux or macOS, install the latest release into `~/.local/bin` and verify its SHA-256 checksum.
+### macOS Desktop App (`Spine.app`, Recommended)
+
+Download the signed and notarized **`Spine-<tag>-darwin-arm64.dmg`** (or `.zip`) from [GitHub Releases](https://github.com/Hebi8/hebi8-spine/releases), drag **Spine.app** into `/Applications`, and launch it.
+
+- On first launch, `Spine.app` links `~/.local/bin/spine` (and `~/.local/bin/h8s` if not already installed).
+- Open **Access & Stack** inside `Spine.app` to inspect, install, or update `Spine.app`, `h8s`, `h8c` (`Hebi8/hebi8XC`), and the optional `h8c-webchat` (`Hebi8/h8c-webchat`) browser capture sidecar directly from public GitHub Releases.
+
+### CLI Only (`h8s`)
+
+On Linux or macOS, install the latest `h8s` release into `~/.local/bin` and verify its SHA-256 checksum.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/Hebi8/hebi8-spine/master/scripts/install.sh | sh
 ```
 
-Set `H8S_INSTALL_DIR` to change the destination or `H8S_VERSION` to pin a tag. For example, replace the final `sh` with `H8S_VERSION=v0.1.0 H8S_INSTALL_DIR="$HOME/bin" sh`.
+Set `H8S_INSTALL_DIR` to change the destination or `H8S_VERSION` to pin a tag. For example, replace the final `sh` with `H8S_VERSION=v0.3.0 H8S_INSTALL_DIR="$HOME/bin" sh`.
 
 For a manual install, download the Linux, macOS or Windows archive for `amd64` or `arm64` from [GitHub Releases](https://github.com/Hebi8/hebi8-spine/releases), verify it against `checksums.txt`, then extract `h8s` or `h8s.exe` onto your `PATH`.
 
@@ -22,7 +42,7 @@ h8s update --check  # Check without installing
 h8s update          # Verify the archive and replace the executable
 ```
 
-To build the CLI from source with Go 1.27 or later, run
+To build the CLI from source with Go 1.27 or later, run:
 
 ```sh
 CGO_ENABLED=0 go install github.com/Hebi8/hebi8-spine/cmd/h8s@latest
@@ -71,11 +91,12 @@ Use `--bin PATH` to select a stable executable path. Setup saves a one-time `.ba
 
 For multiplexed hosts, configure [session and instance correlation](examples/adapters/README.md). A local stdio connection resolves both tools against its Hook context. An unbound connection without an operator-supplied read limit cannot recall. A successful `h8s_record` returns a local queue receipt. Compilation verifies the actual call before publishing a handoff or applying a decision. If a full opening shows a compact work entry, pass its work key as the query to `h8s_recall` for the complete handoff.
 
-## Connect a Browser
+## Optional WebChat Capture (`h8c-webchat`)
 
-After initialization, run `h8s web` and open the printed loopback address. In a second terminal, run `h8s web --print-token` and paste the token into the inspector. Load [extension/](extension/) as an unpacked Chrome extension, then copy the pairing information from the inspector into the extension popup.
+WebChat capture (Gemini, ChatGPT, and Claude browser sessions) lives in the dedicated external sidecar repository [`Hebi8/h8c-webchat`](https://github.com/Hebi8/h8c-webchat). It feeds browser transcripts into [`h8c`](https://github.com/Hebi8/hebi8XC) as canonical `webchat:*` sessions, which `h8s compile` then reads uniformly over `h8c` `control.sock` and routes according to `web_accounts` in `h8s`'s `config.json` (editable directly in `Spine.app`).
 
-The [browser guide](extension/README.md) covers Gemini, ChatGPT and Claude account routing, archive-only transcripts, the local HTTP API, packaging and tests. New accounts default to manual injection and normal compilation. Switching injection off still archives conversations. Choose `archive_only` to keep an account out of compilation.
+- Install `h8c-webchat` from **Access & Stack** inside `Spine.app` (or from `Hebi8/h8c-webchat` GitHub Releases).
+- Its local daemon listens on `127.0.0.1:17890` (`io.github.hebi8.h8c-webchat`), leaving `127.0.0.1:17880` dedicated to `Spine.app`.
 
 ### Split global instructions from conversation context
 
@@ -87,7 +108,7 @@ h8s open --tier static --scope workspace:general --mark-synced
 h8s open --tier delta --scope workspace:general
 ```
 
-Paste the **marked command's output** into the settings of every host using this snapshot. The mark applies only to the same scope and set of visible domains. Use `--domain work` or `H8S_DOMAIN=work` to restrict the export to one allowed domain. The marker records the scope, visible domains, `static_synced_rev` and fingerprints of the exported items in `$H8S_CACHE_DIR/snapshot.db.static.json`. Keep that file private. The browser bridge then sends dynamic context plus changes, including rules that did not fit. Rerun the marked export when refreshing global instructions. Removing the marker restores full openings for automatic callers. See [tier behavior](docs/design/03-opening-and-interfaces.md#opening-tiers).
+Paste the **marked command's output** into the settings of every host using this snapshot. The mark applies only to the same scope and set of visible domains. Use `--domain work` or `H8S_DOMAIN=work` to restrict the export to one allowed domain. The marker records the scope, visible domains, `static_synced_rev` and fingerprints of the exported items in `$H8S_CACHE_DIR/snapshot.db.static.json`. Keep that file private. Rerun the marked export when refreshing global instructions. Removing the marker restores full openings for automatic callers. See [tier behavior](docs/design/03-opening-and-interfaces.md#opening-tiers).
 
 ## Serve a Read-Only MCP Snapshot
 

@@ -1,8 +1,8 @@
 GO_RACE_FLAGS ?= -parallel=4
 
-.PHONY: check check-privacy check-test-health fmt-check vet build test test-fast test-ext
+.PHONY: check check-privacy check-test-health fmt-check vet build test test-fast desktop-check
 
-check: check-privacy check-test-health fmt-check vet build test
+check: check-privacy check-test-health fmt-check vet build test desktop-check
 
 check-privacy:
 	bash scripts/check-privacy.sh
@@ -21,11 +21,15 @@ build:
 
 test-fast:
 	CGO_ENABLED=0 go test ./...
-	$(MAKE) test-ext
+	cd desktop && CGO_ENABLED=0 go test ./...
 
 test:
 	CGO_ENABLED=0 go test -race $(GO_RACE_FLAGS) ./...
-	$(MAKE) test-ext
 
-test-ext:
-	node --test extension/test/core.test.cjs
+desktop-check:
+	bash -n desktop/scripts/*.sh
+	npm --prefix desktop/web test
+	npm --prefix desktop/web run build
+	cd desktop && CGO_ENABLED=0 go vet ./...
+	cd desktop && CGO_ENABLED=0 go build ./...
+	cd desktop && CGO_ENABLED=0 go test -race $(GO_RACE_FLAGS) ./...
