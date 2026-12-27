@@ -146,6 +146,12 @@ func NewServer(cfg Config) (*Server, error) {
 			OnH8SInstalled: func(binPath string) {
 				s.bridge.SetH8SBin(binPath)
 			},
+			OnH8CInstalled: func(binPath string) {
+				s.bridge.SetH8CBin(binPath)
+				syncCtx, cancel := context.WithTimeout(s.bgCtx, 10*time.Second)
+				defer cancel()
+				s.bridge.SyncH8CSkillsForEnabledHooks(syncCtx)
+			},
 		})
 	}
 

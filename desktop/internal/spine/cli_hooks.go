@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 )
+
+var cliHookTargets = []string{"claude", "codex", "antigravity"}
 
 // CLIHooksRequest describes a setup/enable/disable call against `h8s`.
 type CLIHooksRequest struct {
@@ -36,7 +39,8 @@ func parseDisableEnabledMap(clients []cliHookClient) map[string]bool {
 }
 
 // InspectCLIHooks runs `h8s setup all --dry-run --json` combined with
-// `h8s disable all --dry-run --json` to derive explicit `enabled` state per client.
+// `h8s disable all --dry-run --json` to derive explicit `enabled` state per client,
+// and best-effort enriches `h8c_skill` when an h8c binary supporting `disable --dry-run --json` is installed.
 func (b *Bridge) InspectCLIHooks(ctx context.Context) (json.RawMessage, error) {
 	setupRaw, err := b.ApplyCLIHooks(ctx, CLIHooksRequest{Action: "setup", Target: "all", DryRun: true})
 	if err != nil {
@@ -55,6 +59,26 @@ func (b *Bridge) InspectCLIHooks(ctx context.Context) (json.RawMessage, error) {
 	}
 	_ = json.Unmarshal(disableRaw, &disableDoc)
 	enabledMap := parseDisableEnabledMap(disableDoc.Clients)
+
+	var (
+		h8cEnabledMap map[string]bool
+		hasH8CSkill   bool
+	)
+	if _, ok := b.resolveInstalledH8CBin(); ok {
+		h8cCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		h8cOut, herr := b.runH8C(h8cCtx, "disable", "all", "--dry-run", "--json")
+		cancel()
+		if herr == nil {
+			var h8cDisableDoc struct {
+				Clients []cliHookClient `json:"clients"`
+			}
+			if json.Unmarshal(h8cOut, &h8cDisableDoc) == nil && h8cDisableDoc.Clients != nil {
+				h8cEnabledMap = parseDisableEnabledMap(h8cDisableDoc.Clients)
+				hasH8CSkill = true
+			}
+		}
+	}
+
 	if rawClients, ok := setupDoc["clients"].([]any); ok {
 		for _, item := range rawClients {
 			m, ok := item.(map[string]any)
@@ -62,7 +86,11 @@ func (b *Bridge) InspectCLIHooks(ctx context.Context) (json.RawMessage, error) {
 				continue
 			}
 			name, _ := m["name"].(string)
-			m["enabled"] = enabledMap[strings.ToLower(strings.TrimSpace(name))]
+			norm := strings.ToLower(strings.TrimSpace(name))
+			m["enabled"] = enabledMap[norm]
+			if hasH8CSkill {
+				m["h8c_skill"] = h8cEnabledMap[norm]
+			}
 		}
 	}
 	enriched, merr := json.Marshal(setupDoc)
@@ -72,7 +100,8 @@ func (b *Bridge) InspectCLIHooks(ctx context.Context) (json.RawMessage, error) {
 	return json.RawMessage(enriched), nil
 }
 
-// ApplyCLIHooks executes `h8s <setup|enable|disable> <target> [--dry-run] --json`.
+// ApplyCLIHooks executes `h8s <setup|enable|disable> <target> [--dry-run] --json`,
+// and when not dry-running best-effort mirrors the action to installed `h8c`.
 func (b *Bridge) ApplyCLIHooks(ctx context.Context, req CLIHooksRequest) (json.RawMessage, error) {
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	switch action {
@@ -103,5 +132,56 @@ func (b *Bridge) ApplyCLIHooks(ctx context.Context, req CLIHooksRequest) (json.R
 	if err := json.Unmarshal(out, &raw); err != nil {
 		return nil, fmt.Errorf("decode h8s %s output: %w", action, err)
 	}
+
+	if !req.DryRun {
+		if _, ok := b.resolveInstalledH8CBin(); ok {
+			h8cCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			h8cOut, herr := b.runH8C(h8cCtx, action, target, "--json")
+			cancel()
+			var doc map[string]any
+			if json.Unmarshal(raw, &doc) == nil && doc != nil {
+				if herr != nil {
+					doc["h8c_warning"] = herr.Error()
+				} else {
+					var h8cSummary any
+					if uerr := json.Unmarshal(h8cOut, &h8cSummary); uerr == nil {
+						doc["h8c"] = h8cSummary
+					} else {
+						doc["h8c_warning"] = fmt.Sprintf("decode h8c %s output: %v", action, uerr)
+					}
+				}
+				if patched, merr := json.Marshal(doc); merr == nil {
+					return json.RawMessage(patched), nil
+				}
+			}
+		}
+	}
 	return raw, nil
+}
+
+// SyncH8CSkillsForEnabledHooks best-effort refreshes already-installed h8c skills
+// and enables h8c skills only for CLI clients whose h8s hook is currently enabled.
+func (b *Bridge) SyncH8CSkillsForEnabledHooks(ctx context.Context) {
+	if _, ok := b.resolveInstalledH8CBin(); !ok {
+		return
+	}
+	_, _ = b.runH8C(ctx, "setup", "--refresh", "--json")
+
+	disableRaw, err := b.runH8S(ctx, nil, "disable", "all", "--dry-run", "--json")
+	if err != nil {
+		return
+	}
+	var disableDoc struct {
+		Clients []cliHookClient `json:"clients"`
+	}
+	if json.Unmarshal(disableRaw, &disableDoc) != nil {
+		return
+	}
+	enabledMap := parseDisableEnabledMap(disableDoc.Clients)
+	for _, client := range cliHookTargets {
+		if !enabledMap[client] {
+			continue
+		}
+		_, _ = b.runH8C(ctx, "enable", client, "--json")
+	}
 }

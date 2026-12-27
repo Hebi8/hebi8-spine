@@ -38,12 +38,15 @@ function parseHookClients(raw: Record<string, unknown> | null): ParsedHookClient
     const enabled = found
       ? Boolean(found.enabled ?? found.installed ?? found.configured ?? found.active ?? found.status === "installed" ?? found.status === "enabled")
       : false;
+    const h8cSkill = Boolean(found?.h8c_skill);
     const statusText = !found
       ? "未检测"
       : found.status
         ? String(found.status)
         : enabled
-          ? "已挂载"
+          ? h8cSkill
+            ? "已挂载 · 含 H8C Skill"
+            : "已挂载"
           : skipped
             ? "未安装/跳过"
             : "未挂载";

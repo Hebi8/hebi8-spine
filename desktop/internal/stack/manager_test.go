@@ -773,3 +773,74 @@ func TestStackInstallBundledH8SUpToDateKeepsExistingPath(t *testing.T) {
 		t.Fatalf("standalone h8s content = %q err=%v", rawStandalone, err)
 	}
 }
+
+func TestStackH8CVersionJSONFallbackAndSkillRefresh(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, tag, wantCom string
+		legacyCLI          bool
+	}{
+		{"v026_json_and_refresh", "v0.2.6", "fedcba987654", false},
+		{"v025_plain_fallback_and_safe_refresh", "v0.2.5", "112233445566", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			binDir := filepath.Join(home, ".local", "bin")
+			h8cPath := filepath.Join(binDir, "h8c")
+			tgz := buildTarGz(t, "h8c", []byte("#!/bin/sh\n"))
+			asset := fmt.Sprintf("h8c_%s_linux_amd64.tar.gz", tc.tag)
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/Hebi8/hebi8XC/releases/latest":
+					_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": tc.tag, "assets": []map[string]string{
+						{"name": "checksums.txt", "browser_download_url": srv.URL + "/checksums.txt"},
+						{"name": asset, "browser_download_url": srv.URL + "/" + asset},
+					}})
+				case "/checksums.txt":
+					_, _ = fmt.Fprintf(w, "%s  %s\n", sha256Hex(tgz), asset)
+				case "/" + asset:
+					_, _ = w.Write(tgz)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			var calls []string
+			var callbackPath string
+			mgr := NewManager(Options{
+				Paths: config.Paths{H8CBin: h8cPath}, HomeDir: home, BinDir: binDir, GOOS: "linux", GOARCH: "amd64",
+				APIBaseURL: srv.URL, HTTPClient: srv.Client(), Getenv: func(string) string { return "" },
+				OnH8CInstalled: func(p string) { callbackPath = p },
+				Runner: func(_ context.Context, _ []string, _ string, args ...string) ([]byte, error) {
+					line := strings.Join(args, " ")
+					calls = append(calls, line)
+					switch {
+					case line == "version --json" && !tc.legacyCLI:
+						return []byte(fmt.Sprintf(`{"version":%q,"commit":%q,"protocol":1}`, tc.tag, tc.wantCom)), nil
+					case line == "version":
+						return []byte("h8c " + tc.tag + "\ncommit " + tc.wantCom + "\n"), nil
+					case line == "setup --refresh --json" && !tc.legacyCLI:
+						return []byte(`{"changed":false,"clients":[]}`), nil
+					default:
+						return []byte("unsupported: " + line), fmt.Errorf("exit 1")
+					}
+				},
+			})
+			res, err := mgr.Install(t.Context(), InstallRequest{Target: "h8c"})
+			if err != nil || !res.OK || len(res.Results) != 1 || !res.Results[0].Changed || callbackPath != h8cPath {
+				t.Fatalf("Install h8c res=%+v err=%v cb=%q", res, err, callbackPath)
+			}
+			st, err := mgr.Status(t.Context(), false, false)
+			if err != nil || st.Components["h8c"].CurrentVersion != tc.tag || st.Components["h8c"].Commit != tc.wantCom {
+				t.Fatalf("h8c status = %+v err=%v", st.Components["h8c"], err)
+			}
+			joined := strings.Join(calls, "|")
+			if !strings.Contains(joined, "setup --refresh --json") || !strings.Contains(joined, "version --json") || (tc.legacyCLI && !strings.Contains(joined, "|version")) {
+				t.Fatalf("unexpected h8c calls: %v", calls)
+			}
+		})
+	}
+}

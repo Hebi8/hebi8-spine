@@ -30,6 +30,8 @@ type Bridge struct {
 	paths     config.Paths
 	h8sBinMu  sync.RWMutex
 	h8sBin    string
+	h8cBinMu  sync.RWMutex
+	h8cBin    string
 	reader    *sdk.Reader
 	editMu    sync.Mutex
 	compileMu sync.Mutex
@@ -39,6 +41,7 @@ func NewBridge(paths config.Paths) *Bridge {
 	return &Bridge{
 		paths:  paths,
 		h8sBin: paths.H8SBin,
+		h8cBin: paths.H8CBin,
 		reader: sdk.NewSnapshotReader(paths.H8SSnapshotDB(), nil),
 	}
 }
@@ -49,9 +52,16 @@ func (b *Bridge) H8SBin() string {
 	return b.h8sBin
 }
 
+func (b *Bridge) H8CBin() string {
+	b.h8cBinMu.RLock()
+	defer b.h8cBinMu.RUnlock()
+	return b.h8cBin
+}
+
 func (b *Bridge) Paths() config.Paths {
 	p := b.paths
 	p.H8SBin = b.H8SBin()
+	p.H8CBin = b.H8CBin()
 	return p
 }
 
@@ -63,6 +73,16 @@ func (b *Bridge) SetH8SBin(binPath string) {
 	b.h8sBinMu.Lock()
 	b.h8sBin = binPath
 	b.h8sBinMu.Unlock()
+}
+
+func (b *Bridge) SetH8CBin(binPath string) {
+	binPath = strings.TrimSpace(binPath)
+	if binPath == "" {
+		return
+	}
+	b.h8cBinMu.Lock()
+	b.h8cBin = binPath
+	b.h8cBinMu.Unlock()
 }
 
 func (b *Bridge) Close() error { return b.reader.Close() }

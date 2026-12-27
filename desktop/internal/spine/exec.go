@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -38,6 +39,55 @@ func (b *Bridge) runH8S(ctx context.Context, extraEnv []string, args ...string) 
 			msg = strings.TrimSpace(string(out))
 		}
 		return nil, fmt.Errorf("h8s %s: %w: %s", strings.Join(args, " "), err, msg)
+	}
+	return out, err
+}
+
+func isExecutableFile(p string) bool {
+	if strings.TrimSpace(p) == "" {
+		return false
+	}
+	st, err := os.Stat(p)
+	return err == nil && !st.IsDir() && st.Mode()&0o111 != 0
+}
+
+func (b *Bridge) resolveInstalledH8CBin() (string, bool) {
+	cand := strings.TrimSpace(b.H8CBin())
+	if cand == "" {
+		return "", false
+	}
+	if filepath.IsAbs(cand) || strings.ContainsRune(cand, filepath.Separator) {
+		if isExecutableFile(cand) {
+			return cand, true
+		}
+		return "", false
+	}
+	if found, err := exec.LookPath(cand); err == nil && isExecutableFile(found) {
+		return found, true
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		fallback := filepath.Join(home, ".local", "bin", cand)
+		if isExecutableFile(fallback) {
+			return fallback, true
+		}
+	}
+	return "", false
+}
+
+func (b *Bridge) runH8C(ctx context.Context, args ...string) ([]byte, error) {
+	binPath, ok := b.resolveInstalledH8CBin()
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	cmd := exec.CommandContext(ctx, binPath, args...)
+	configureProcessGroup(cmd)
+	out, err := cmd.Output()
+	if ee, ok := err.(*exec.ExitError); ok {
+		msg := strings.TrimSpace(string(ee.Stderr))
+		if msg == "" {
+			msg = strings.TrimSpace(string(out))
+		}
+		return nil, fmt.Errorf("h8c %s: %w: %s", strings.Join(args, " "), err, msg)
 	}
 	return out, err
 }

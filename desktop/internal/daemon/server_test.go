@@ -491,3 +491,68 @@ func TestStartupAutoBootstrapInstallsMissingH8S(t *testing.T) {
 		t.Fatalf("expected stack/status to report installed h8s v0.3.0, got %d %s", res.StatusCode, body)
 	}
 }
+
+func TestSpineHooksEndpointsCompanionH8C(t *testing.T) {
+	t.Parallel()
+	binDir := t.TempDir()
+	h8sBin := filepath.Join(binDir, "h8s")
+	h8cBin := filepath.Join(binDir, "h8c")
+	h8sScript := `#!/bin/sh
+if [ "$1" = "setup" ] && [ "$2" = "all" ] && [ "$3" = "--dry-run" ]; then
+  echo '{"changed":false,"dry_run":true,"clients":[{"name":"claude","changed":false,"files":[]}]}'
+  exit 0
+fi
+if [ "$1" = "disable" ] && [ "$2" = "all" ] && [ "$3" = "--dry-run" ]; then
+  echo '{"changed":true,"dry_run":true,"clients":[{"name":"claude","changed":true,"files":[{"path":"/tmp/c","action":"remove"}]}]}'
+  exit 0
+fi
+echo '{"changed":true,"dry_run":false,"clients":[{"name":"claude","changed":true}]}'
+`
+	h8cScript := `#!/bin/sh
+if [ "$1" = "disable" ] && [ "$2" = "all" ] && [ "$3" = "--dry-run" ]; then
+  echo '{"changed":true,"dry_run":true,"clients":[{"name":"claude","changed":true,"files":[{"path":"/tmp/c/SKILL.md","action":"remove"}]}]}'
+  exit 0
+fi
+echo '{"changed":true,"dry_run":false,"clients":[{"name":"claude","changed":true}]}'
+`
+	if err := os.WriteFile(h8sBin, []byte(h8sScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(h8cBin, []byte(h8cScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	paths := newTestPaths(t, map[string]string{"H8S_BIN": h8sBin, "H8C_BIN": h8cBin})
+	tok, _ := config.EnsureToken(paths.TokenFile)
+	bridge := spine.NewBridge(paths)
+	defer bridge.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0", Paths: paths, Bridge: bridge, PairingToken: tok, DisableAutoBootstrap: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, errCh, err := srv.Start(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		<-errCh
+	}()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resGet, bodyGet := doJSON(t, client, "GET", base+"/api/v1/spine/hooks", tok, base, "", nil)
+	if resGet.StatusCode != http.StatusOK || !bytes.Contains(bodyGet, []byte(`"h8c_skill":true`)) {
+		t.Fatalf("GET /api/v1/spine/hooks = %d %s", resGet.StatusCode, bodyGet)
+	}
+	resPost, bodyPost := doJSON(t, client, "POST", base+"/api/v1/spine/hooks", tok, base, "", map[string]string{
+		"action": "enable", "target": "claude",
+	})
+	if resPost.StatusCode != http.StatusOK || !bytes.Contains(bodyPost, []byte(`"h8c":`)) {
+		t.Fatalf("POST /api/v1/spine/hooks = %d %s", resPost.StatusCode, bodyPost)
+	}
+}

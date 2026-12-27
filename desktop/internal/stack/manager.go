@@ -507,7 +507,7 @@ func (m *Manager) Status(ctx context.Context, checkRemote, forceRemote bool) (St
 		ServiceRunning:   &h8cSvcRunning,
 	}
 	if h8cInstalled {
-		h8cComp.CurrentVersion, h8cComp.Commit = m.inspectCLIVersion(ctx, h8cPath, false)
+		h8cComp.CurrentVersion, h8cComp.Commit = m.inspectCLIVersion(ctx, h8cPath, true)
 		if m.goos == "darwin" {
 			if cs, err := m.inspectCodeSign(ctx, h8cPath); err == nil {
 				h8cComp.CodeSign = &cs
@@ -767,7 +767,7 @@ func (m *Manager) startH8CService(ctx context.Context) (ComponentInstallResult, 
 	if err := m.ensureH8CLaunchAgent(ctx, binPath); err != nil {
 		return ComponentInstallResult{}, err
 	}
-	ver, _ := m.inspectCLIVersion(ctx, binPath, false)
+	ver, _ := m.inspectCLIVersion(ctx, binPath, true)
 	return ComponentInstallResult{
 		Target:           "h8c",
 		Changed:          true,
@@ -847,7 +847,7 @@ func (m *Manager) installCLI(ctx context.Context, spec componentSpec, requestedV
 	dstPath, existingPath, installed := m.resolveCLITarget(spec)
 	var prevVer string
 	if installed {
-		prevVer, _ = m.inspectCLIVersion(ctx, existingPath, spec.name != "h8c")
+		prevVer, _ = m.inspectCLIVersion(ctx, existingPath, true)
 	}
 
 	needDownload := force || !installed || UpdateAvailable(prevVer, rel.TagName) || (strings.TrimSpace(requestedVersion) != "" && prevVer != rel.TagName)
@@ -966,6 +966,11 @@ func (m *Manager) installCLI(ctx context.Context, spec componentSpec, requestedV
 		m.setH8CBin(activePath)
 		if m.onH8CInstalled != nil {
 			m.onH8CInstalled(activePath)
+		}
+		if res.Changed {
+			rCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			_, _ = m.runCmd(rCtx, nil, activePath, "setup", "--refresh", "--json")
+			cancel()
 		}
 		if m.goos == "darwin" && res.Changed {
 			if err := m.ensureH8CLaunchAgent(ctx, activePath); err != nil {
