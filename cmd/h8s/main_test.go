@@ -526,3 +526,17 @@ func TestRunMCPRejectsInvalidSessionKeyFlag(t *testing.T) {
 		}
 	}
 }
+
+func TestRetiredWebSubcommandRejected(t *testing.T) {
+	h := newCLIHarness(t)
+	out, err := h.Run("--help")
+	if err != nil {
+		t.Fatalf("help failed: %v", err)
+	}
+	if strings.Contains(out, "h8s web") {
+		t.Fatalf("usage output must not advertise retired web subcommand:\n%s", out)
+	}
+	if _, err := h.Run("web"); err == nil || !strings.Contains(err.Error(), `unknown command "web"`) {
+		t.Fatalf("expected unknown command error for retired web subcommand, got %v", err)
+	}
+}

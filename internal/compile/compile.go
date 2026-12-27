@@ -141,9 +141,6 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, opts Optio
 			readerInitErr = rerr
 		}
 	}
-	if local, ok := reader.(*source.JSONLReader); ok {
-		reader = local.WithWebRoutes(cfg)
-	}
 	if hr, ok := reader.(*source.H8CReader); ok {
 		reader = hr.WithWebRoutes(cfg)
 	}

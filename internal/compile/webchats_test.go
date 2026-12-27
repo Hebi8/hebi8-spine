@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -43,21 +44,72 @@ func TestWebChatIncrementalCompile(t *testing.T) {
 	t.Parallel()
 	env := newCompileEnv(t)
 	const now int64 = 1796400000000
-	const anchor = "jsonl://chatgpt/main/thread.jsonl#L1"
+	const key = "webchat:chatgpt:thread"
+	const anchor = "h8c://desk/webchat:chatgpt:thread#id1"
 	env.Config.WebAccounts = []config.WebAccount{{Provider: "chatgpt", AccountKey: "main", Scope: "craft:drawing", Domain: "work"}}
-	chat := source.WebChat{WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "main", ConversationID: "thread", UpdatedAtMs: now - 3600000}, Messages: []source.WebMessage{
-		{ID: "first", Seq: 0, Role: "user", Text: "<spine_context>\n旧项目已经决定了。\n</spine_context>\n\n先试试看，最后决定了，保留这份草稿。"},
-		{ID: "reply", Seq: 1, Role: "assistant", Text: "draft"},
-	}}
-	syncChat := func() {
-		t.Helper()
-		if _, err := source.SyncWebChat(env.Paths, env.Config, chat); err != nil {
-			t.Fatal(err)
-		}
+
+	var mu sync.Mutex
+	rev := int64(1)
+	updatedMs := now - 3600000
+	msgs := []map[string]any{
+		{"id": 1, "seq": 0, "role": "user", "text": "<spine_context>\n旧项目已经决定了。\n</spine_context>\n\n先试试看，最后决定了，保留这份草稿。", "time": now - 3600000},
+		{"id": 2, "seq": 1, "role": "assistant", "text": "draft", "time": now - 3590000},
 	}
-	fs := spinetest.NewFakeSource()
-	fs.Candidates = []source.SessionCandidate{{Ref: source.SessionRef{NodeID: "local", SessionKey: "cli:unavailable"}, MessageCount: 1}}
-	fs.Forgotten = []source.ForgottenRef{{NodeID: "local", SessionKey: "cli:purged", Purged: true}}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/sessions", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		u := time.UnixMilli(updatedMs).UTC().Format(time.RFC3339)
+		n := len(msgs)
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"sessions": []map[string]any{
+			{
+				"node_id": "n1", "node": "desk", "key": key, "app": "chatgpt",
+				"project": "workspace:general", "project_path": "main",
+				"updated_at": u, "created_at": u, "messages": n,
+			},
+			{
+				"node_id": "n1", "node": "desk", "key": "cli:unavailable",
+				"updated_at": u, "created_at": u, "messages": 1,
+			},
+		}})
+	})
+	mux.HandleFunc("/v1/sessions/messages", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("key") != key {
+			http.Error(w, "gone", http.StatusServiceUnavailable)
+			return
+		}
+		mu.Lock()
+		curRev := rev
+		u := time.UnixMilli(updatedMs).UTC().Format(time.RFC3339)
+		cp := append([]map[string]any(nil), msgs...)
+		mu.Unlock()
+		after := r.URL.Query().Get("after")
+		filtered := cp
+		if after != "" && after != "0" {
+			filtered = nil
+			for _, m := range cp {
+				if fmt.Sprint(m["id"]) > after {
+					filtered = append(filtered, m)
+				}
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"rev":      curRev,
+			"session":  map[string]any{"node_id": "n1", "node": "desk", "key": key, "app": "chatgpt", "project": "workspace:general", "project_path": "main", "updated_at": u, "messages": len(cp)},
+			"messages": filtered,
+			"next":     0,
+		})
+	})
+	mux.HandleFunc("/v1/sessions/purged", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"sessions": []map[string]any{
+			{"node_id": "n1", "node": "desk", "key": "cli:purged", "purged": true},
+		}})
+	})
+
+	sock := spinetest.ListenUnixHTTP(t, mux)
+	reader := source.NewH8CReader(sock)
+
 	count := 0
 	gen := &spinetest.FakeGenerator{Fn: func(req llm.Request) (llm.Response, error) {
 		if req.TaskName == "fold_trunk" {
@@ -75,21 +127,26 @@ func TestWebChatIncrementalCompile(t *testing.T) {
 	}}
 	run := func() compile.Result {
 		t.Helper()
-		res, err := compile.Run(t.Context(), env.Paths, env.Config, compile.Options{Reader: fs, Generator: gen, NowMs: now})
+		res, err := compile.Run(t.Context(), env.Paths, env.Config, compile.Options{Reader: reader, Generator: gen, NowMs: now})
 		if err != nil || res.EpisodesRetry != 0 {
 			t.Fatal(res, err)
 		}
 		return res
 	}
-	syncChat()
-	if res := run(); res.EpisodesCompiled != 1 || res.ForgottenRedacted != 1 || res.NotesInserted != 1 || res.TrunkL0Folded != 1 || fs.CountLoads("cli:unavailable") != 1 {
+
+	if res := run(); res.EpisodesCompiled != 1 || res.ForgottenRedacted != 1 || res.NotesInserted != 1 || res.TrunkL0Folded != 1 {
 		t.Fatal(res)
 	}
 	if res := run(); res.EpisodesScanned != 0 || res.ForgottenRedacted != 0 {
 		t.Fatal(res)
 	}
-	chat.Messages[1].Text = "amended"
-	syncChat()
+
+	// Amend assistant turn in place -> prefix rewrite triggers re-extract and retracts Draft 1.
+	mu.Lock()
+	rev = 2
+	updatedMs = now - 3500000
+	msgs[1]["text"] = "amended"
+	mu.Unlock()
 	if res := run(); res.NotesInserted != 1 || count != 2 {
 		t.Fatal(res)
 	}
@@ -110,15 +167,25 @@ func TestWebChatIncrementalCompile(t *testing.T) {
 	if active != 1 {
 		t.Fatal(st.EventNotes)
 	}
+
+	// Switch to archive_only: new turn is skipped before Stage 1 compilation.
 	env.Config.WebAccounts[0].CompilePolicy = "archive_only"
-	chat.Messages = []source.WebMessage{{ID: "third", Seq: 2, Role: "user", Text: "决定了，换个方向。"}}
-	syncChat()
+	mu.Lock()
+	rev = 3
+	updatedMs = now - 3400000
+	msgs = append(msgs, map[string]any{"id": 3, "seq": 2, "role": "user", "text": "决定了，换个方向。", "time": now - 3400000})
+	mu.Unlock()
 	if res := run(); res.EpisodesScanned != 0 || count != 2 {
 		t.Fatal(res)
 	}
+
+	// Switch back to compile with silent turn -> scanned & skipped without calling LLM.
 	env.Config.WebAccounts[0].CompilePolicy = "compile"
-	chat.Messages[0].Text = "看看"
-	syncChat()
+	mu.Lock()
+	rev = 4
+	updatedMs = now - 3300000
+	msgs[2]["text"] = "看看"
+	mu.Unlock()
 	if res := run(); res.EpisodesScanned != 1 || res.EpisodesSkipped != 1 || count != 2 {
 		t.Fatal(res)
 	}
@@ -186,18 +253,36 @@ func TestWebChatUnpinnedDomainRoutesByContent(t *testing.T) {
 	env := newCompileEnv(t)
 	env.Config.EnableTrunk = false
 	const now int64 = 1796400000000
-	const anchor = "jsonl://chatgpt/general/thread.jsonl#L1"
+	const key = "webchat:chatgpt:general-thread"
+	const anchor = "h8c://desk/webchat:chatgpt:general-thread#id1"
 	env.Config.WebAccounts = []config.WebAccount{{Provider: "chatgpt", AccountKey: "general", Scope: "workspace:general", Domain: ""}}
-	chat := source.WebChat{
-		WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "general", ConversationID: "thread", UpdatedAtMs: now - 3600000},
-		Messages: []source.WebMessage{
-			{ID: "m1", Seq: 0, Role: "user", Text: "今天定下来把服务器监控迁移到新的开源方案，顺便买两箱矿泉水。"},
-			{ID: "m2", Seq: 1, Role: "assistant", Text: "好的，已记录。"},
-		},
+
+	updated := time.UnixMilli(now - 3600000).UTC().Format(time.RFC3339)
+	sess := map[string]any{
+		"node_id": "n1", "node": "desk", "key": key, "app": "chatgpt",
+		"project": "workspace:general", "project_path": "general",
+		"updated_at": updated, "created_at": updated, "messages": 2,
 	}
-	if _, err := source.SyncWebChat(env.Paths, env.Config, chat); err != nil {
-		t.Fatal(err)
-	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/sessions", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"sessions": []map[string]any{sess}})
+	})
+	mux.HandleFunc("/v1/sessions/messages", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"rev":     1,
+			"session": sess,
+			"messages": []map[string]any{
+				{"id": 1, "seq": 0, "role": "user", "text": "今天定下来把服务器监控迁移到新的开源方案，顺便买两箱矿泉水。", "time": now - 3600000},
+				{"id": 2, "seq": 1, "role": "assistant", "text": "好的，已记录。", "time": now - 3590000},
+			},
+			"next": 0,
+		})
+	})
+	mux.HandleFunc("/v1/sessions/purged", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"sessions": []any{}})
+	})
+	sock := spinetest.ListenUnixHTTP(t, mux)
+	reader := source.NewH8CReader(sock)
 
 	gen := &spinetest.FakeGenerator{Fn: func(req llm.Request) (llm.Response, error) {
 		if req.TaskName != "extract_episode" {
@@ -213,7 +298,7 @@ func TestWebChatUnpinnedDomainRoutesByContent(t *testing.T) {
 		return llm.Response{RawJSON: []byte(body), ModelID: "test-model"}, nil
 	}}
 
-	res, err := compile.Run(t.Context(), env.Paths, env.Config, compile.Options{Reader: spinetest.NewFakeSource(), Generator: gen, NowMs: now})
+	res, err := compile.Run(t.Context(), env.Paths, env.Config, compile.Options{Reader: reader, Generator: gen, NowMs: now})
 	if err != nil || res.EpisodesCompiled != 1 || res.NotesInserted != 2 {
 		t.Fatalf("compile failed: res=%+v err=%v", res, err)
 	}
@@ -233,43 +318,47 @@ func TestWebChatUnpinnedDomainRoutesByContent(t *testing.T) {
 	}
 }
 
-func TestWebChatBackfillTailRewriteRetractsStalePhysicalLineNote(t *testing.T) {
+func TestWebChatBackfillTailRewriteRetractsStaleNote(t *testing.T) {
 	t.Parallel()
 	env := newCompileEnv(t)
 	env.Config.EnableTrunk = false
 	env.Config.EnableSelfIteration = false
 	const now int64 = 1796500000000
-	env.Config.WebAccounts = []config.WebAccount{{Provider: "chatgpt", AccountKey: "main", Scope: "workspace:general", Domain: "work"}}
+	const key = "webchat:chatgpt:backfill"
+	const prefixAnchor = "h8c://desk/webchat:chatgpt:backfill#id2"
+	const tailAnchor = "h8c://desk/webchat:chatgpt:backfill#id1"
 
-	const prefixAnchor = "jsonl://chatgpt/main/backfill.jsonl#L2"
-	const tailAnchor = "jsonl://chatgpt/main/backfill.jsonl#L1"
+	fs := spinetest.NewFakeSource()
+	web := &source.WebLens{Scope: "workspace:general", Domain: "work", ExplicitDomain: true, Revision: 1}
 
-	if _, err := source.SyncWebChat(env.Paths, env.Config, source.WebChat{
-		WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "main", ConversationID: "backfill", UpdatedAtMs: now - 3600000},
-		Messages: []source.WebMessage{
-			{ID: "m40", Seq: 40, GlobalSeq: true, Role: "user", Text: "今天定下来先记录这条尾段物理首行决策，稍后可能被静默覆盖。", TimeMs: now - 3600000},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	backfill := make([]source.WebMessage, 40)
-	backfill[0] = source.WebMessage{ID: "m0", Seq: 0, GlobalSeq: true, Role: "user", Text: "早前定下来保留完整历史前缀内容，避免回填后重复提取。", TimeMs: now - 7200000}
+	msgs := make([]source.RawMessage, 41)
+	msgs[0] = source.RawMessage{ID: 2, Seq: 0, Role: "user", Text: "早前定下来保留完整历史前缀内容，避免回填后重复提取。", Time: now - 7200000, Anchor: prefixAnchor}
 	for i := 1; i < 40; i++ {
 		role := "assistant"
 		if i%2 == 0 {
 			role = "user"
 		}
-		backfill[i] = source.WebMessage{ID: source.WebID(fmt.Sprintf("m%d", i)), Seq: int64(i), GlobalSeq: true, Role: role, Text: fmt.Sprintf("turn-%d", i), TimeMs: now - 7200000 + int64(i)*1000}
+		msgs[i] = source.RawMessage{
+			ID:     int64(i + 2),
+			Seq:    int64(i),
+			Role:   role,
+			Text:   fmt.Sprintf("turn-%d", i),
+			Time:   now - 7200000 + int64(i)*1000,
+			Anchor: fmt.Sprintf("h8c://desk/%s#id%d", key, i+2),
+		}
 	}
-	if _, err := source.SyncWebChat(env.Paths, env.Config, source.WebChat{
-		WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "main", ConversationID: "backfill", UpdatedAtMs: now - 3500000},
-		Messages:    backfill,
-	}); err != nil {
-		t.Fatal(err)
-	}
+	msgs[40] = source.RawMessage{ID: 1, Seq: 40, Role: "user", Text: "今天定下来先记录这条尾段物理首行决策，稍后可能被静默覆盖。", Time: now - 3600000, Anchor: tailAnchor}
 
-	fs := spinetest.NewFakeSource()
+	fs.Candidates = []source.SessionCandidate{{
+		Ref:          source.SessionRef{NodeID: "n1", NodeName: "desk", SessionKey: key},
+		App:          "chatgpt",
+		MessageCount: int64(len(msgs)),
+		UpdatedAtMs:  now - 3500000,
+		Web:          web,
+	}}
+	fs.Messages[key] = msgs
+	fs.RevByKey[key] = 1
+
 	extractCalls := 0
 	gen := &spinetest.FakeGenerator{Fn: func(req llm.Request) (llm.Response, error) {
 		if req.TaskName != "extract_episode" {
@@ -289,14 +378,14 @@ func TestWebChatBackfillTailRewriteRetractsStalePhysicalLineNote(t *testing.T) {
 		t.Fatalf("run 1: res=%+v calls=%d err=%v", res1, extractCalls, err)
 	}
 
-	if _, err := source.SyncWebChat(env.Paths, env.Config, source.WebChat{
-		WebChatMeta: source.WebChatMeta{Provider: "chatgpt", AccountKey: "main", ConversationID: "backfill", UpdatedAtMs: now - 3000000},
-		Messages: []source.WebMessage{
-			{ID: "m40", Seq: 40, GlobalSeq: true, Role: "user", Text: "看看", TimeMs: now - 3000000},
-		},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	// Rewrite only the tail turn to silent text while keeping prefix (seq 0..39) intact.
+	updatedMsgs := append([]source.RawMessage(nil), msgs...)
+	updatedMsgs[40].Text = "看看"
+	updatedMsgs[40].Time = now - 3000000
+	fs.Messages[key] = updatedMsgs
+	fs.RevByKey[key] = 2
+	web.Revision = 2
+	fs.Candidates[0].UpdatedAtMs = now - 3000000
 
 	if _, err := compile.Run(t.Context(), env.Paths, env.Config, compile.Options{Reader: fs, Generator: gen, NowMs: now + 1000}); err != nil {
 		t.Fatalf("run 2: %v", err)
@@ -309,7 +398,7 @@ func TestWebChatBackfillTailRewriteRetractsStalePhysicalLineNote(t *testing.T) {
 		db := w.DB()
 		checkRow(t, db, `SELECT retracted FROM event_notes WHERE title='前缀回填便签'`, "0")
 		checkRow(t, db, `SELECT retracted, retracted_reason FROM event_notes WHERE title='尾段物理首行便签'`, "1", "source_rewritten")
-		checkRow(t, db, `SELECT status FROM episodes WHERE source_id='jsonl' AND first_seq=0 AND last_seq=39`, "compiled")
-		checkRow(t, db, `SELECT status FROM episodes WHERE source_id='jsonl' AND first_seq=40 AND last_seq=40`, "skipped_quiet")
+		checkRow(t, db, `SELECT status FROM episodes WHERE source_id='h8c' AND first_seq=0 AND last_seq=39`, "compiled")
+		checkRow(t, db, `SELECT status FROM episodes WHERE source_id='h8c' AND first_seq=40 AND last_seq=40`, "skipped_quiet")
 	})
 }

@@ -96,8 +96,6 @@ func run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runSync(ctx, paths, rest, stdout)
 	case "serve-sync":
 		return runServeSync(ctx, paths, rest, stdout)
-	case "web":
-		return runWeb(ctx, paths, rest, stdout)
 	case "stdio-sync":
 		return runStdioSync(ctx, paths, rest, stdin, stdout)
 	case "mcp":
@@ -124,7 +122,6 @@ Usage:
   h8s sync       [--quiet] [--remote-only]
   h8s serve-sync [--listen ADDR] [--token-file PATH]
   h8s serve-mcp  [--listen 127.0.0.1:17881] --db PATH --public-url URL --state-dir DIR [--h8c-sock PATH]
-  h8s web        [--listen 127.0.0.1:PORT] [--token-file PATH] [--print-token]
   h8s stdio-sync
   h8s mcp        [--scope S] [--domain D] [--session-key K] [--cwd DIR]
   h8s status     [--json]

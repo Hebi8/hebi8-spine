@@ -14,15 +14,12 @@ import (
 	"sort"
 	"strings"
 	"sync"
-
-	"github.com/Hebi8/hebi8-spine/internal/config"
 )
 
 // JSONLReader reads standard JSONL transcript files from a local directory,
 // emitting provenance anchors of the form jsonl://<rel_path>#L<1-based-line>.
 type JSONLReader struct {
 	dir      string
-	routes   *config.Config
 	mu       sync.Mutex
 	warnings []string
 }
@@ -30,12 +27,6 @@ type JSONLReader struct {
 // NewJSONLReader constructs a JSONL directory transcript adapter.
 func NewJSONLReader(dir string) *JSONLReader {
 	return &JSONLReader{dir: filepath.Clean(dir)}
-}
-
-// WithWebRoutes enables compile-time routing. A plain JSONL reader can still
-// read archive-only transcripts for local search and indexing.
-func (r *JSONLReader) WithWebRoutes(cfg *config.Config) *JSONLReader {
-	return &JSONLReader{dir: r.dir, routes: cfg}
 }
 
 // SourceID returns "jsonl".
@@ -60,7 +51,8 @@ func (r *JSONLReader) recordWarning(msg string) {
 }
 
 type jsonlRecord struct {
-	WebChatMeta
+	Title        string     `json:"title,omitempty"`
+	Model        string     `json:"model,omitempty"`
 	ID           int64      `json:"id,omitempty"`
 	Seq          *int64     `json:"seq,omitempty"`
 	Role         string     `json:"role"`
@@ -188,9 +180,6 @@ func (r *JSONLReader) LoadMessages(ctx context.Context, ref SessionRef, afterMsg
 		return MessageBatch{}, err
 	}
 	rev := info.ModTime().UnixMilli()
-	if cand.Web != nil {
-		rev = cand.Web.Revision
-	}
 	filtered := make([]RawMessage, 0, len(msgs))
 	for _, m := range msgs {
 		if afterMsgID > 0 && m.ID <= afterMsgID {
@@ -231,7 +220,6 @@ func (r *JSONLReader) readFile(relPath, fullPath string) (SessionCandidate, []Ra
 	nodeName := "local"
 	sessionKey := "jsonl:" + relPath
 	var app, projectPath string
-	var web *WebLens
 	var title, model string
 
 	lineNum := int64(0)
@@ -260,34 +248,14 @@ func (r *JSONLReader) readFile(relPath, fullPath string) (SessionCandidate, []Ra
 					}
 					continue
 				}
-				if rec.AccountKey != "" && rec.ConversationID != "" && rec.Provider != "" {
-					if r.routes != nil && web == nil {
-						route := r.routes.WebRoute(rec.Provider, rec.AccountKey)
-						if route.CompilePolicy == "archive_only" {
-							return SessionCandidate{}, nil, nil
-						}
-						scope, domain, err := route.Lens(r.routes)
-						if err != nil {
-							return SessionCandidate{}, nil, err
-						}
-						web = &WebLens{
-							Scope:          scope,
-							Domain:         domain,
-							Revision:       info.ModTime().UnixNano(),
-							ExplicitScope:  scope != "" && scope != "workspace:general",
-							ExplicitDomain: strings.TrimSpace(route.Domain) != "",
-						}
-					}
-					app = rec.Provider
-					if rec.UpdatedAtMs >= updatedMs {
-						title, model, updatedMs = rec.Title, rec.Model, rec.UpdatedAtMs
-					}
+				if rec.Title != "" && title == "" {
+					title = rec.Title
+				}
+				if rec.Model != "" && model == "" {
+					model = rec.Model
 				}
 				if rec.Scope == "" {
 					rec.Scope = rec.ScopeHint
-				}
-				if web != nil {
-					rec.Scope = web.Scope
 				}
 				if rec.NodeID != "" && nodeID == "local" {
 					nodeID = rec.NodeID
@@ -366,11 +334,7 @@ func (r *JSONLReader) readFile(relPath, fullPath string) (SessionCandidate, []Ra
 		updatedMs = mtimeMs
 	}
 
-	if web != nil {
-		orderWebMessages(msgs)
-	}
 	cand := SessionCandidate{
-		Web:   web,
 		Title: title,
 		Model: model,
 		Ref: SessionRef{

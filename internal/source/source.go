@@ -59,6 +59,15 @@ type SessionRef struct {
 	Locator    string // Optional adapter-specific locator (e.g. relative path for jsonl)
 }
 
+// WebLens holds compile-time routing metadata resolved from web_accounts for webchat:* sessions.
+type WebLens struct {
+	Scope, Domain  string
+	Revision       int64
+	ArchiveOnly    bool
+	ExplicitScope  bool
+	ExplicitDomain bool
+}
+
 // SessionCandidate describes one candidate session returned by ScanCandidates.
 type SessionCandidate struct {
 	Ref          SessionRef

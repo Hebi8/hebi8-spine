@@ -118,9 +118,6 @@ func runStage1(
 			stateChanged = true
 		}
 		readers = append(readers, primary)
-		if primary.SourceID() == "h8c" {
-			readers = append(readers, source.NewJSONLReader(paths.WebChatsDir()).WithWebRoutes(cfg))
-		}
 	}
 
 	// 2. Keep independent episode/watermark keys and use only the primary

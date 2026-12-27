@@ -68,3 +68,41 @@ func TestWebInvalidRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestDeleteWebAccountLossless(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if _, err := config.DeleteWebAccount(path, "invalid", "k"); err == nil {
+		t.Fatal("expected invalid provider error")
+	}
+	if _, err := config.DeleteWebAccount(path, "gemini", "missing"); err != nil {
+		t.Fatalf("delete on non-existent config file should succeed: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatal("delete on non-existent config file must not create file")
+	}
+
+	initial := `{"profile":"companion","future":{"keep":true},"web_accounts":[{"provider":"gemini","account_key":"u1","domain":"work"},{"provider":"claude","account_key":"u2","compile_policy":"archive_only"}]}`
+	if err := os.WriteFile(path, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.DeleteWebAccount(path, "gemini", "u1")
+	if err != nil {
+		t.Fatalf("DeleteWebAccount: %v", err)
+	}
+	if len(cfg.WebAccounts) != 1 || cfg.WebAccounts[0].Provider != "claude" || cfg.WebAccounts[0].AccountKey != "u2" {
+		t.Fatalf("unexpected remaining web_accounts: %+v", cfg.WebAccounts)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(saved), `"future"`) || strings.Contains(string(saved), `"u1"`) || !strings.Contains(string(saved), `"u2"`) {
+		t.Fatalf("lossless delete violated: %s", string(saved))
+	}
+	// Deleting a missing entry is an idempotent no-op.
+	cfg2, err := config.DeleteWebAccount(path, "gemini", "u1")
+	if err != nil || len(cfg2.WebAccounts) != 1 {
+		t.Fatalf("idempotent delete failed: cfg=%+v err=%v", cfg2, err)
+	}
+}

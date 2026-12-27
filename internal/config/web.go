@@ -207,3 +207,61 @@ func UpsertWebAccount(path string, a WebAccount) (*Config, error) {
 	}
 	return cfg, nil
 }
+
+// DeleteWebAccount removes a single (provider, account_key) route from the on-disk JSON
+// while preserving unrelated keys (including fields from newer clients).
+func DeleteWebAccount(path, provider, accountKey string) (*Config, error) {
+	provider = strings.TrimSpace(provider)
+	accountKey = strings.TrimSpace(accountKey)
+	if err := validateWebIdentity(provider, accountKey, true); err != nil {
+		return nil, err
+	}
+	fl, err := lock.AcquireExclusive(path + ".lock")
+	if err != nil {
+		return nil, err
+	}
+	defer fl.Close()
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return Parse([]byte("{}"))
+	}
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := Parse(data)
+	if err != nil {
+		return nil, err
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	var rows []json.RawMessage
+	if b := raw["web_accounts"]; b != nil {
+		if err := json.Unmarshal(b, &rows); err != nil {
+			return nil, err
+		}
+	}
+	idx := -1
+	for i, existing := range cfg.WebAccounts {
+		if existing.Provider == provider && existing.AccountKey == accountKey {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return cfg, nil
+	}
+	cfg.WebAccounts = append(cfg.WebAccounts[:idx], cfg.WebAccounts[idx+1:]...)
+	if idx < len(rows) {
+		rows = append(rows[:idx], rows[idx+1:]...)
+	}
+	raw["web_accounts"], err = json.Marshal(rows)
+	if err != nil {
+		return nil, err
+	}
+	if err := saveJSON(path, raw); err != nil {
+		return nil, err
+	}
+	return cfg, nil
+}
