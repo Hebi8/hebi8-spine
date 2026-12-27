@@ -121,6 +121,9 @@ func (b *Bridge) ApplyCLIHooks(ctx context.Context, req CLIHooksRequest) (json.R
 	args := []string{action, target}
 	if req.DryRun {
 		args = append(args, "--dry-run")
+	} else {
+		b.hooksMu.Lock()
+		defer b.hooksMu.Unlock()
 	}
 	args = append(args, "--json")
 
@@ -162,6 +165,9 @@ func (b *Bridge) ApplyCLIHooks(ctx context.Context, req CLIHooksRequest) (json.R
 // SyncH8CSkillsForEnabledHooks best-effort refreshes already-installed h8c skills
 // and enables h8c skills only for CLI clients whose h8s hook is currently enabled.
 func (b *Bridge) SyncH8CSkillsForEnabledHooks(ctx context.Context) {
+	b.hooksMu.Lock()
+	defer b.hooksMu.Unlock()
+
 	if _, ok := b.resolveInstalledH8CBin(); !ok {
 		return
 	}

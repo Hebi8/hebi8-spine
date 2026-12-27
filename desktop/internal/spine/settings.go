@@ -35,6 +35,7 @@ type Bridge struct {
 	reader    *sdk.Reader
 	editMu    sync.Mutex
 	compileMu sync.Mutex
+	hooksMu   sync.Mutex
 }
 
 func NewBridge(paths config.Paths) *Bridge {

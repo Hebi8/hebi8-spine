@@ -7,7 +7,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/Hebi8/hebi8-spine/desktop/internal/config"
 )
@@ -352,5 +354,123 @@ echo "{\"changed\":true,\"dry_run\":false,\"clients\":[{\"name\":\"$2\",\"change
 				}
 			}
 		})
+	}
+}
+
+func TestCLIHooksAndSyncSerialized(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	binDir := filepath.Join(home, "bin")
+	if err := os.MkdirAll(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	enteredFIFO := filepath.Join(home, "entered.fifo")
+	releaseFIFO := filepath.Join(home, "release.fifo")
+	if err := syscall.Mkfifo(enteredFIFO, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(releaseFIFO, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	enteredF, err := os.OpenFile(enteredFIFO, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer enteredF.Close()
+	releaseF, err := os.OpenFile(releaseFIFO, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_, _ = releaseF.WriteString("go\n")
+		_ = releaseF.Close()
+	}()
+
+	traceFile := filepath.Join(home, "trace.log")
+	fakeH8S := filepath.Join(binDir, "h8s")
+	fakeH8C := filepath.Join(binDir, "h8c")
+	h8sScript := `#!/bin/sh
+if [ "$1" = "disable" ] && [ "$2" = "all" ] && [ "$3" = "--dry-run" ]; then
+  printf x > "` + enteredFIFO + `"
+  read _ < "` + releaseFIFO + `"
+  echo '{"changed":true,"dry_run":true,"clients":[{"name":"claude","changed":true,"files":[{"path":"/tmp/claude","action":"remove"}]},{"name":"codex","changed":true,"files":[{"path":"/tmp/codex","action":"remove"}]}]}'
+  exit 0
+fi
+echo "h8s:$1:$2" >> "` + traceFile + `"
+echo '{"changed":true,"dry_run":false,"clients":[]}'
+`
+	h8cScript := `#!/bin/sh
+echo "h8c:$1:$2" >> "` + traceFile + `"
+echo '{"changed":true,"dry_run":false,"clients":[]}'
+`
+	if err := os.WriteFile(fakeH8S, []byte(h8sScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fakeH8C, []byte(h8cScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	paths := config.ResolveWith(func(k string) string {
+		switch k {
+		case "H8S_CONFIG_DIR":
+			return filepath.Join(home, "h8s-cfg")
+		case "H8S_DATA_DIR":
+			return filepath.Join(home, "h8s-data")
+		case "H8S_CACHE_DIR":
+			return filepath.Join(home, "h8s-cache")
+		case "H8S_BIN":
+			return fakeH8S
+		case "H8C_BIN":
+			return fakeH8C
+		default:
+			return ""
+		}
+	}, home)
+	b := NewBridge(paths)
+	defer b.Close()
+
+	syncDone := make(chan struct{})
+	go func() {
+		defer close(syncDone)
+		b.SyncH8CSkillsForEnabledHooks(t.Context())
+	}()
+
+	buf := make([]byte, 1)
+	if _, err := enteredF.Read(buf); err != nil {
+		t.Fatalf("wait for sync entry: %v", err)
+	}
+
+	disableStarted := make(chan struct{})
+	disableDone := make(chan error, 1)
+	go func() {
+		close(disableStarted)
+		_, err := b.ApplyCLIHooks(t.Context(), CLIHooksRequest{Action: "disable", Target: "codex"})
+		disableDone <- err
+	}()
+	<-disableStarted
+
+	// ApplyCLIHooks must block on hooksMu while SyncH8CSkillsForEnabledHooks holds it.
+	select {
+	case err := <-disableDone:
+		t.Fatalf("ApplyCLIHooks ran concurrently with SyncH8CSkillsForEnabledHooks (err=%v)", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	if _, err := releaseF.WriteString("go\n"); err != nil {
+		t.Fatal(err)
+	}
+	<-syncDone
+	if err := <-disableDone; err != nil {
+		t.Fatalf("ApplyCLIHooks(disable, codex): %v", err)
+	}
+
+	rawTrace, err := os.ReadFile(traceFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Split(strings.TrimSpace(string(rawTrace)), "\n")
+	want := []string{"h8c:setup:--refresh", "h8c:enable:claude", "h8c:enable:codex", "h8s:disable:codex", "h8c:disable:codex"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("serialized trace = %v, want %v", got, want)
 	}
 }

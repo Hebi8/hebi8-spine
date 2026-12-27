@@ -966,8 +966,7 @@ func (m *Manager) installCLI(ctx context.Context, spec componentSpec, requestedV
 		m.setH8CBin(activePath)
 		if m.onH8CInstalled != nil {
 			m.onH8CInstalled(activePath)
-		}
-		if res.Changed {
+		} else if res.Changed {
 			rCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			_, _ = m.runCmd(rCtx, nil, activePath, "setup", "--refresh", "--json")
 			cancel()

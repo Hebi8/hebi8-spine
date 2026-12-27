@@ -777,11 +777,12 @@ func TestStackInstallBundledH8SUpToDateKeepsExistingPath(t *testing.T) {
 func TestStackH8CVersionJSONFallbackAndSkillRefresh(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
-		name, tag, wantCom string
-		legacyCLI          bool
+		name, tag, wantCom    string
+		legacyCLI, withOnHook bool
 	}{
-		{"v026_json_and_refresh", "v0.2.6", "fedcba987654", false},
-		{"v025_plain_fallback_and_safe_refresh", "v0.2.5", "112233445566", true},
+		{"v026_standalone_refresh", "v0.2.6", "fedcba987654", false, false},
+		{"v025_plain_fallback_standalone", "v0.2.5", "112233445566", true, false},
+		{"v026_callback_delegates_sync", "v0.2.6", "fedcba987654", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -809,11 +810,10 @@ func TestStackH8CVersionJSONFallbackAndSkillRefresh(t *testing.T) {
 			defer srv.Close()
 
 			var calls []string
-			var callbackPath string
-			mgr := NewManager(Options{
+			callbackPath := ""
+			opts := Options{
 				Paths: config.Paths{H8CBin: h8cPath}, HomeDir: home, BinDir: binDir, GOOS: "linux", GOARCH: "amd64",
 				APIBaseURL: srv.URL, HTTPClient: srv.Client(), Getenv: func(string) string { return "" },
-				OnH8CInstalled: func(p string) { callbackPath = p },
 				Runner: func(_ context.Context, _ []string, _ string, args ...string) ([]byte, error) {
 					line := strings.Join(args, " ")
 					calls = append(calls, line)
@@ -828,18 +828,20 @@ func TestStackH8CVersionJSONFallbackAndSkillRefresh(t *testing.T) {
 						return []byte("unsupported: " + line), fmt.Errorf("exit 1")
 					}
 				},
-			})
-			res, err := mgr.Install(t.Context(), InstallRequest{Target: "h8c"})
-			if err != nil || !res.OK || len(res.Results) != 1 || !res.Results[0].Changed || callbackPath != h8cPath {
+			}
+			if tc.withOnHook {
+				opts.OnH8CInstalled = func(p string) { callbackPath = p }
+			}
+			mgr := NewManager(opts)
+			if res, err := mgr.Install(t.Context(), InstallRequest{Target: "h8c"}); err != nil || !res.OK || len(res.Results) != 1 || !res.Results[0].Changed || (tc.withOnHook && callbackPath != h8cPath) {
 				t.Fatalf("Install h8c res=%+v err=%v cb=%q", res, err, callbackPath)
 			}
-			st, err := mgr.Status(t.Context(), false, false)
-			if err != nil || st.Components["h8c"].CurrentVersion != tc.tag || st.Components["h8c"].Commit != tc.wantCom {
+			if st, err := mgr.Status(t.Context(), false, false); err != nil || st.Components["h8c"].CurrentVersion != tc.tag || st.Components["h8c"].Commit != tc.wantCom {
 				t.Fatalf("h8c status = %+v err=%v", st.Components["h8c"], err)
 			}
 			joined := strings.Join(calls, "|")
-			if !strings.Contains(joined, "setup --refresh --json") || !strings.Contains(joined, "version --json") || (tc.legacyCLI && !strings.Contains(joined, "|version")) {
-				t.Fatalf("unexpected h8c calls: %v", calls)
+			if strings.Contains(joined, "setup --refresh --json") == tc.withOnHook || !strings.Contains(joined, "version --json") || (tc.legacyCLI && !strings.Contains(joined, "|version")) {
+				t.Fatalf("unexpected h8c calls (withOnHook=%v): %v", tc.withOnHook, calls)
 			}
 		})
 	}
