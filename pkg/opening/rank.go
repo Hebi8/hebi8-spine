@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -55,11 +56,12 @@ var (
 	reWrapperBlocks = regexp.MustCompile(`(?is)<(?:spine_context|spine_turn_recall|SYSTEM_MESSAGE|turn_presence|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b[^>]*>.*?</(?:spine_context|spine_turn_recall|SYSTEM_MESSAGE|turn_presence|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>`)
 	reSysMsgIntro   = regexp.MustCompile(`(?im)^\s*The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*\n?`)
 	reUserReqTag    = regexp.MustCompile(`(?i)</?USER_REQUEST\b[^>]*>`)
+	reUIEchoBlock   = regexp.MustCompile(`(?m)^\[界面交互(?:调整|操作)\][^\r\n]*(?:\r?\n|$)(?:[ \t]*-[ \t]+[^\r\n]*(?:\r?\n|$))*`)
 	reCodeExt       = regexp.MustCompile(`(?i)\.(?:go|ts|tsx|js|cjs|mjs|py|rs|sh|sql|json|jsonl|toml|ya?ml|md|swift|db|lock|proto|css|html|c|cc|cpp|h|hpp)$`)
 )
 
-// CleanIntentText strips XML/system hook wrappers, unwraps <USER_REQUEST>, and truncates
-// clean intent text to at most 4,096 runes.
+// CleanIntentText strips XML/system hook wrappers, UI control echo sections, unwraps
+// <USER_REQUEST>, and truncates clean intent text to at most 4,096 runes.
 func CleanIntentText(raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return ""
@@ -77,6 +79,7 @@ func CleanIntentText(raw string) string {
 		}
 	}
 	s = reUserReqTag.ReplaceAllString(s, "\n")
+	s = reUIEchoBlock.ReplaceAllString(s, "\n")
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return ""
@@ -188,9 +191,11 @@ func (DeterministicRanker) Rank(req RankRequest, candidates []RankCandidate) []R
 
 	idf := make([]float64, len(pq.features))
 	highIDF := make([]bool, len(pq.features))
+	rareIDF := make([]bool, len(pq.features))
 	for fi := range pq.features {
 		idf[fi] = math.Log(1.0 + float64(n+1)/float64(df[fi]+1))
 		highIDF[fi] = isHighIDF(df[fi], n)
+		rareIDF[fi] = isRareIDF(df[fi], n)
 	}
 
 	for i, c := range candidates {
@@ -202,8 +207,10 @@ func (DeterministicRanker) Rank(req RankRequest, candidates []RankCandidate) []R
 		matchedLexGroups := make(map[int]bool)
 		directLexGroups := make(map[int]bool)
 
-		// Track non-overlapping high-IDF domain terms.
+		// Track non-overlapping high-IDF domain terms and distinct token sources.
 		distinctHighIDF := 0
+		distinctHighIDFSources := make(map[string]struct{})
+		hasRareHighIDF := false
 		distinctDomainOutsideLex := make(map[string]struct{})
 		lastCJKPos := make(map[int]int) // runID -> end offset of last counted high-IDF CJK bigram
 		seenASCII := make(map[string]struct{})
@@ -240,6 +247,10 @@ func (DeterministicRanker) Rank(req RankRequest, candidates []RankCandidate) []R
 						seenASCII[f.text] = struct{}{}
 						if highIDF[fi] {
 							distinctHighIDF++
+							distinctHighIDFSources["ascii:"+f.text] = struct{}{}
+							if rareIDF[fi] {
+								hasRareHighIDF = true
+							}
 						}
 						distinctDomainOutsideLex["ascii:"+f.text] = struct{}{}
 					}
@@ -250,6 +261,10 @@ func (DeterministicRanker) Rank(req RankRequest, candidates []RankCandidate) []R
 					directLexGroups[f.lexGroup] = true
 				} else {
 					if highIDF[fi] {
+						distinctHighIDFSources["cjk_run:"+strconv.Itoa(f.runID)] = struct{}{}
+						if rareIDF[fi] {
+							hasRareHighIDF = true
+						}
 						prevEnd, ok := lastCJKPos[f.runID]
 						if !ok || f.runeOffset >= prevEnd {
 							distinctHighIDF++
@@ -279,7 +294,8 @@ func (DeterministicRanker) Rank(req RankRequest, candidates []RankCandidate) []R
 		hasLexHit := lexAliasHit || len(directLexGroups) > 0
 		hasPairedDomainTerm := len(distinctDomainOutsideLex) >= 1 && (distinctHighIDF >= 1 || exactHit)
 
-		hc := exactHit || (hasLexHit && hasPairedDomainTerm) || distinctHighIDF >= 2
+		hc := exactHit || (hasLexHit && hasPairedDomainTerm) ||
+			(hasRareHighIDF && (len(distinctHighIDFSources) >= 2 || distinctHighIDF >= 3))
 		results[i] = RankedItem{
 			ID:                c.ID,
 			Score:             score,
@@ -319,6 +335,16 @@ func isHighIDF(df, n int) bool {
 		return df*2 <= n
 	}
 	return df*4 <= n
+}
+
+func isRareIDF(df, n int) bool {
+	if df <= 0 {
+		return false
+	}
+	if n < 20 {
+		return isHighIDF(df, n)
+	}
+	return df*10 <= n
 }
 
 func recencyTieBreak(nowMs, tsMs int64) float64 {

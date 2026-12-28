@@ -442,3 +442,137 @@ func TestStage1ExtractFieldTruncationAuditAndTokenUsage(t *testing.T) {
 		}
 	}
 }
+
+func TestStage1WorkerUnattendedDenoisingTakeoverAndHeadRetry(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := newCompileEnv(t)
+	env.Config.Source.QuietWindowMin = 0
+	env.Config.EnableSelfIteration = false
+	env.Config.EnvelopeRules.WorkerFirstMessageRegex = `(?m)^Delegated Child Context:`
+
+	msgMs := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC).UnixMilli()
+	nowMs := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC).UnixMilli()
+
+	fs := spinetest.NewFakeSource()
+
+	// 1. Quiet delegated worker with synthetic Codex Turn-0 wrappers -> zero_human_quiet, mode="worker", 0 LLM calls.
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "nw1", SessionKey: "codex:worker-quiet"}, UpdatedAtMs: msgMs + 1000,
+	},
+		h8cMsg("codex:worker-quiet", 1, 0, msgMs, "user", "# AGENTS.md instructions for /work/repo\n\nFollow rules."),
+		h8cMsg("codex:worker-quiet", 2, 1, msgMs+100, "user", "<contract>\nDelegated Child Context:\nImplement helper and run tests with full coverage.\n</contract>"),
+		h8cMsg("codex:worker-quiet", 3, 2, msgMs+1000, "assistant", "Done, all tests pass."),
+	)
+
+	// 2. Unattended wakeup with repeated errors -> MarksOnly, mode="worker", notes dropped, marks kept.
+	unattendedReply := h8cMsg("antigravity:unattended-friction", 2, 1, msgMs+2000, "assistant", "Hit lock error twice.")
+	unattendedReply.Calls = []source.ToolCall{
+		{Tool: "bash", Input: "go test ./...", Output: "database is locked", Error: true},
+		{Tool: "bash", Input: "go test ./...", Output: "database is locked", Error: true},
+	}
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "nw1", SessionKey: "antigravity:unattended-friction"}, UpdatedAtMs: msgMs + 2000,
+	},
+		h8cMsg("antigravity:unattended-friction", 1, 0, msgMs+1500, "user", "<USER_REQUEST>\nVerify snapshot sync state across nodes.\n<turn_presence mode=\"unattended\">No human initiated this turn.</turn_presence>\n</USER_REQUEST>"),
+		unattendedReply,
+	)
+
+	// 3. Delegated worker with Turn-2 human takeover -> enters via human_takeover_after_agent_or_schedule, emits decided note, mode="worker".
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "nw1", SessionKey: "antigravity:worker-takeover"}, UpdatedAtMs: msgMs + 3500,
+	},
+		h8cMsg("antigravity:worker-takeover", 1, 0, msgMs+2500, "user", "<USER_REQUEST>\nDelegated Child Context:\nDraft cache policy.\n</USER_REQUEST>"),
+		h8cMsg("antigravity:worker-takeover", 2, 1, msgMs+3000, "assistant", "Drafted two options. Which one should we keep?"),
+		h8cMsg("antigravity:worker-takeover", 3, 2, msgMs+3500, "user", "定下来保留单写者方案，不要叠兼容层。"),
+	)
+
+	// 4. Head-retry high-friction worker: fails Run 1 (retry_pending), succeeds Run 2 with head WorkerFirstMessageRegex still active (MarksOnly).
+	retryReply := h8cMsg("codex:worker-retry", 2, 1, msgMs+4500, "assistant", "Build failed twice on missing tag.")
+	retryReply.Calls = []source.ToolCall{
+		{Tool: "bash", Input: "go build", Output: "missing build tag", Error: true},
+		{Tool: "bash", Input: "go build", Output: "missing build tag", Error: true},
+	}
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "nw1", SessionKey: "codex:worker-retry"}, UpdatedAtMs: msgMs + 4500,
+	},
+		h8cMsg("codex:worker-retry", 1, 0, msgMs+4000, "user", "Delegated Child Context:\nRun cross-compile verification across linux and macOS targets."),
+		retryReply,
+	)
+
+	// 5. Routine session prefixed with <spine_turn_recall> containing decision words -> stripped, skipped_quiet (0 LLM calls).
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "nw1", SessionKey: "claude-code:turn-recall-echo"}, UpdatedAtMs: msgMs + 5500,
+	},
+		h8cMsg("claude-code:turn-recall-echo", 1, 0, msgMs+5000, "user", "<spine_turn_recall>\n[跨话题瞬态补注 · 仅本轮有效]\n- [note · decided] 决定了采用全新协议并且超过四十个字符的完整历史决定文本。\n</spine_turn_recall>\nok"),
+		h8cMsg("claude-code:turn-recall-echo", 2, 1, msgMs+5500, "assistant", "Got it."),
+	)
+
+	// 6. Long unattended prompt with <turn_presence mode="unattended"> inside trailing <ADDITIONAL_METADATA> -> AuthorAgent, zero_human_quiet (0 LLM calls).
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "nw1", SessionKey: "antigravity:meta-unattended"}, UpdatedAtMs: msgMs + 6500,
+	},
+		h8cMsg("antigravity:meta-unattended", 1, 0, msgMs+6000, "user", "<USER_REQUEST>\n这是一段超过四十个字符的自动化后台巡检指令，用来验证置于系统元数据块内的无人值守标记仍能正确归为代理回合。\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n<turn_presence mode=\"unattended\">No human initiated this turn.</turn_presence>\n</ADDITIONAL_METADATA>"),
+		h8cMsg("antigravity:meta-unattended", 2, 1, msgMs+6500, "assistant", "All checks healthy."),
+	)
+
+	retryAttempts := 0
+	gen := &spinetest.FakeGenerator{Fn: func(req llm.Request) (llm.Response, error) {
+		if req.TaskName == "fold_trunk" {
+			return llm.Response{ModelID: "fake", RawJSON: []byte(`{"nodes":[{"summary_text":"确立单写者方案并沉淀子会话降噪印记","anchors":[],"covered_ids":[]}]}`)}, nil
+		}
+		switch {
+		case strings.Contains(req.Prompt, "codex:worker-quiet") || strings.Contains(req.Prompt, "claude-code:turn-recall-echo") || strings.Contains(req.Prompt, "antigravity:meta-unattended"):
+			t.Errorf("quiet session unexpectedly sent to LLM: %s", req.Prompt[:min(len(req.Prompt), 120)])
+			return llm.Response{ModelID: "fake", RawJSON: []byte(`{"notes":[],"rule_updates":[],"marks":[]}`)}, nil
+		case strings.Contains(req.Prompt, "antigravity:unattended-friction"):
+			return llm.Response{ModelID: "fake", RawJSON: []byte(fmt.Sprintf(`{
+				"notes":[{"title":"无人值守过程卡","decision":"不应写入","tech_why":"","human_quote":"","premise":"","pain_summary":"","kind":"exploration","status_tag":"proposed_unconfirmed","domain":"work","occurred_at":%d,"anchors":["h8c://desk/antigravity:unattended-friction#id2"],"authority_anchor":"","supersedes_id":""}],
+				"rule_updates":[],
+				"marks":[{"trigger_key":"mech:unattended-lock","match_tokens":"go,sqlite","valence":-0.7,"lesson":"无人值守校验必须使用只读连接","is_self_friction":false,"anchors":["h8c://desk/antigravity:unattended-friction#id2"]}]
+			}`, msgMs+2000))}, nil
+		case strings.Contains(req.Prompt, "antigravity:worker-takeover"):
+			return llm.Response{ModelID: "fake", RawJSON: []byte(fmt.Sprintf(`{
+				"notes":[{"title":"真人接管拍板","decision":"保留单写者方案，不叠兼容层","tech_why":"","human_quote":"定下来保留单写者方案，不要叠兼容层","premise":"单用户工作台","pain_summary":"","kind":"decision","status_tag":"decided","domain":"work","occurred_at":%d,"anchors":["h8c://desk/antigravity:worker-takeover#id3"],"authority_anchor":"h8c://desk/antigravity:worker-takeover#id3","supersedes_id":""}],
+				"rule_updates":[],
+				"marks":[]
+			}`, msgMs+3500))}, nil
+		case strings.Contains(req.Prompt, "codex:worker-retry"):
+			retryAttempts++
+			if retryAttempts == 1 {
+				return llm.Response{}, errors.New("temporary parse failure")
+			}
+			return llm.Response{ModelID: "fake", RawJSON: []byte(fmt.Sprintf(`{
+				"notes":[{"title":"重试阶段伪过程卡","decision":"MarksOnly 必须拦住","tech_why":"","human_quote":"","premise":"","pain_summary":"","kind":"exploration","status_tag":"implemented_unverified","domain":"work","occurred_at":%d,"anchors":["h8c://desk/codex:worker-retry#id2"],"authority_anchor":"","supersedes_id":""}],
+				"rule_updates":[],
+				"marks":[{"trigger_key":"mech:retry-build-tag","match_tokens":"go,build","valence":-0.6,"lesson":"跨平台构建前检查 CGO_ENABLED=0 标签","is_self_friction":false,"anchors":["h8c://desk/codex:worker-retry#id2"]}]
+			}`, msgMs+4500))}, nil
+		default:
+			return llm.Response{ModelID: "fake", RawJSON: []byte(`{"notes":[],"rule_updates":[],"marks":[]}`)}, nil
+		}
+	}}
+
+	res1, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{NowMs: nowMs, Reader: fs, Generator: gen})
+	if err != nil || res1.EpisodesSkipped != 3 || res1.EpisodesCompiled != 2 || res1.EpisodesRetry != 1 || res1.NotesInserted != 1 || res1.MarksUpserted != 1 {
+		t.Fatalf("unexpected run 1 stats: %+v err=%v", res1, err)
+	}
+
+	// Run 2 retries codex:worker-retry from head and MUST preserve DetectedWorker + AuthorAgent (MarksOnly, 0 notes, +1 mark).
+	res2, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{NowMs: nowMs + 1000, Reader: fs, Generator: gen})
+	if err != nil || res2.EpisodesCompiled != 1 || res2.NotesInserted != 0 || res2.MarksUpserted != 1 {
+		t.Fatalf("unexpected run 2 retry stats: %+v err=%v", res2, err)
+	}
+
+	env.WithWriter(func(w *store.Writer) {
+		db := w.DB()
+		checkRow(t, db, `SELECT mode, status FROM episodes WHERE session_key = 'codex:worker-quiet'`, "worker", "skipped_quiet")
+		checkRow(t, db, `SELECT mode, status FROM episodes WHERE session_key = 'antigravity:unattended-friction'`, "worker", "compiled")
+		checkRow(t, db, `SELECT mode, status FROM episodes WHERE session_key = 'antigravity:worker-takeover'`, "worker", "compiled")
+		checkRow(t, db, `SELECT mode, status FROM episodes WHERE session_key = 'codex:worker-retry'`, "worker", "compiled")
+		checkRow(t, db, `SELECT status FROM episodes WHERE session_key = 'claude-code:turn-recall-echo'`, "skipped_quiet")
+		checkRow(t, db, `SELECT mode, status FROM episodes WHERE session_key = 'antigravity:meta-unattended'`, "worker", "skipped_quiet")
+		checkRow(t, db, `SELECT COUNT(*) FROM event_notes`, "1")
+		checkRow(t, db, `SELECT status_tag FROM event_notes WHERE title = '真人接管拍板'`, "decided")
+		checkRow(t, db, `SELECT COUNT(*) FROM marks WHERE trigger_key IN ('mech:unattended-lock','mech:retry-build-tag')`, "2")
+	})
+}

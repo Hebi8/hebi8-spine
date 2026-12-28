@@ -292,7 +292,7 @@ func TestRenderTurnRecallBoundedUnseenAndDomainIsolated(t *testing.T) {
 	}
 }
 
-func TestPendingNotesExcludedFromRadarAndTaggedInTurnRecall(t *testing.T) {
+func TestPendingAndNonDecidedNotesExcludedFromRadarAndTurnRecall(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
 	nowMs := now.UnixMilli()
@@ -314,9 +314,29 @@ func TestPendingNotesExcludedFromRadarAndTaggedInTurnRecall(t *testing.T) {
 				Title: "拟撤回决定", Decision: "pkg/opening/turn_recall.go pending retract rule", Premise: "old",
 				AuthorityAnchor: "h8c://desk/codex:s1#id9",
 			},
+			{
+				ID: "n_proposed_draft", Scope: scope, Domain: "work", DayLocal: "2026-12-22", StatusTag: "proposed_unconfirmed",
+				OccurredAt: nowMs - 8*86400000,
+				Title:      "未确认草案", Decision: "pkg/opening/turn_recall.go proposed draft",
+			},
+			{
+				ID: "n_impl_unverified", Scope: scope, Domain: "work", DayLocal: "2026-12-23", StatusTag: "implemented_unverified",
+				OccurredAt: nowMs - 7*86400000,
+				Title:      "未核验实现", Decision: "pkg/opening/turn_recall.go unverified impl",
+			},
+			{
+				ID: "n_paused", Scope: scope, Domain: "work", DayLocal: "2026-12-24", StatusTag: "paused_by_context",
+				OccurredAt: nowMs - 6*86400000,
+				Title:      "暂停项", Decision: "pkg/opening/turn_recall.go paused work",
+			},
+			{
+				ID: "n_abandoned", Scope: scope, Domain: "work", DayLocal: "2026-12-25", StatusTag: "abandoned_dead_end",
+				OccurredAt: nowMs - 5*86400000,
+				Title:      "废弃路线", Decision: "pkg/opening/turn_recall.go dead end",
+			},
 		},
 	}
-	// Add 6 verified decided notes newer than the pending ones so pending notes fall beyond L1 (5).
+	// Add 6 verified decided notes newer than the pending/draft ones so only verified notes fill L1 (5) + L2 (1).
 	for i := range 6 {
 		st.EventNotes = append(st.EventNotes, spine.EventNote{
 			ID: fmt.Sprintf("n_ver_%02d", i), Scope: scope, Domain: "work", DayLocal: "2026-12-28",
@@ -326,26 +346,178 @@ func TestPendingNotesExcludedFromRadarAndTaggedInTurnRecall(t *testing.T) {
 		})
 	}
 
-	// L2 Radar must exclude PendingVerify and PendingRetract notes (only n_ver_05 enters radar).
+	// L2 Radar must exclude PendingVerify, PendingRetract, and all non-decided notes (only n_ver_05 enters radar).
 	res := opening.Render(cfg, st, opening.Options{Scope: scope, Now: now})
-	if res.Sections.NotesIncluded != 5 || res.Sections.NotesRadarIncluded != 1 || res.Sections.NotesFolded != 2 {
-		t.Fatalf("expected 5 L1, 1 verified radar, 2 folded pending notes; got %+v\n%s", res.Sections, res.XML)
+	if res.Sections.NotesIncluded != 5 || res.Sections.NotesRadarIncluded != 1 || res.Sections.NotesFolded != 6 {
+		t.Fatalf("expected 5 L1, 1 verified radar, 6 folded non-decided/pending notes; got %+v\n%s", res.Sections, res.XML)
 	}
-	if strings.Contains(res.XML, "n_pending_verify") || strings.Contains(res.XML, "n_pending_retract") {
-		t.Fatalf("pending notes must not appear in L2 radar as confirmed decisions:\n%s", res.XML)
+	for _, excluded := range []string{"n_pending_verify", "n_pending_retract", "n_proposed_draft", "n_impl_unverified", "n_paused", "n_abandoned"} {
+		if strings.Contains(res.XML, excluded) {
+			t.Fatalf("%s must not appear in L1/L2:\n%s", excluded, res.XML)
+		}
 	}
 
-	// TurnRecall in interactive mode preserves 待核 / 待核·拟撤回 tags; worker mode excludes them.
-	inter := opening.RenderTurnRecall(cfg, st, opening.TurnRecallOptions{
-		Mode: "interactive", Scope: scope, Query: "check pkg/opening/turn_recall.go", Now: now,
-	})
-	if !strings.Contains(inter.XML, "id=n_pending_verify · 待核") || !strings.Contains(inter.XML, "id=n_pending_retract · 待核·拟撤回") {
-		t.Fatalf("interactive TurnRecall must preserve pending authority tags:\n%s", inter.XML)
+	// RenderTurnRecall must exclude pending and non-decided drafts in ALL modes (interactive and worker).
+	for _, mode := range []string{"interactive", "worker"} {
+		got := opening.RenderTurnRecall(cfg, st, opening.TurnRecallOptions{
+			Mode: mode, Scope: scope, Query: "check pkg/opening/turn_recall.go", Now: now,
+		})
+		if got.XML != "" {
+			t.Fatalf("%s TurnRecall must exclude pending and non-decided notes, got:\n%s", mode, got.XML)
+		}
 	}
-	worker := opening.RenderTurnRecall(cfg, st, opening.TurnRecallOptions{
-		Mode: "worker", Scope: scope, Query: "check pkg/opening/turn_recall.go", Now: now,
+
+	// Adding a verified decided note matching the query surfaces cleanly in both interactive and worker TurnRecall.
+	st.EventNotes = append(st.EventNotes, spine.EventNote{
+		ID: "n_ver_turn_recall", Scope: scope, Domain: "work", DayLocal: "2026-12-27",
+		StatusTag: "decided", OccurredAt: nowMs - 24*3600000,
+		Title: "瞬态补注定论", Decision: "pkg/opening/turn_recall.go 仅投送已核定 decided 便签",
+		AuthorityAnchor: "h8c://desk/codex:tr#id5",
 	})
-	if worker.XML != "" {
-		t.Fatalf("worker TurnRecall must exclude PendingVerify/PendingRetract notes, got:\n%s", worker.XML)
+	for _, mode := range []string{"interactive", "worker"} {
+		got := opening.RenderTurnRecall(cfg, st, opening.TurnRecallOptions{
+			Mode: mode, Scope: scope, Query: "check pkg/opening/turn_recall.go", Now: now,
+		})
+		if !strings.Contains(got.XML, "id=n_ver_turn_recall") {
+			t.Fatalf("%s TurnRecall failed to surface verified decided note:\n%s", mode, got.XML)
+		}
+		for _, excluded := range []string{"n_pending_verify", "n_pending_retract", "n_proposed_draft", "n_impl_unverified", "n_paused", "n_abandoned"} {
+			if strings.Contains(got.XML, excluded) {
+				t.Fatalf("%s TurnRecall leaked %s:\n%s", mode, excluded, got.XML)
+			}
+		}
+	}
+}
+
+func TestOpeningL1CapsRecentInFlightAndProtectsDecided(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	nowMs := now.UnixMilli()
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	const scope = "repo:acme/l1-guard"
+
+	// Newest verified decided is 24h ago; add 5 verified decided notes total,
+	// plus older/stale query-matching drafts, plus 3 recent post-decision drafts, plus a PendingRetract draft.
+	st := &spine.State{
+		Rev: 30,
+		EventNotes: []spine.EventNote{
+			// 5 verified decided notes (newest at now-24h).
+			{ID: "n_dec_0", Scope: scope, Domain: "work", DayLocal: "2026-12-27", StatusTag: "decided", OccurredAt: nowMs - 24*3600000, Title: "定论零", Decision: "核心架构定论零", AuthorityAnchor: "h8c://desk/c:0#id1"},
+			{ID: "n_dec_1", Scope: scope, Domain: "work", DayLocal: "2026-12-26", StatusTag: "decided", OccurredAt: nowMs - 48*3600000, Title: "定论一", Decision: "核心架构定论一", AuthorityAnchor: "h8c://desk/c:1#id1"},
+			{ID: "n_dec_2", Scope: scope, Domain: "work", DayLocal: "2026-12-25", StatusTag: "decided", OccurredAt: nowMs - 72*3600000, Title: "定论二", Decision: "核心架构定论二", AuthorityAnchor: "h8c://desk/c:2#id1"},
+			{ID: "n_dec_3", Scope: scope, Domain: "work", DayLocal: "2026-12-24", StatusTag: "decided", OccurredAt: nowMs - 96*3600000, Title: "定论三", Decision: "pkg/opening/opening.go 定论三", AuthorityAnchor: "h8c://desk/c:3#id1"},
+			{ID: "n_dec_4", Scope: scope, Domain: "work", DayLocal: "2026-12-23", StatusTag: "decided", OccurredAt: nowMs - 120*3600000, Title: "定论四", Decision: "核心架构定论四", AuthorityAnchor: "h8c://desk/c:4#id1"},
+			// Older query-matching process cards (<= newestDecidedAt or > 72h): must NEVER enter L1.
+			{ID: "n_old_draft_a", Scope: scope, Domain: "work", DayLocal: "2026-12-26", StatusTag: "proposed_unconfirmed", OccurredAt: nowMs - 30*3600000, Title: "旧过程卡 A", Decision: "pkg/opening/opening.go 旧过程草案 A"},
+			{ID: "n_old_draft_b", Scope: scope, Domain: "work", DayLocal: "2026-12-24", StatusTag: "implemented_unverified", OccurredAt: nowMs - 80*3600000, Title: "超期过程卡 B", Decision: "pkg/opening/opening.go 超期未核实现 B"},
+			// PendingRetract recent draft (> newestDecidedAt, <= 72h): must NEVER enter L1.
+			{ID: "n_retract_draft", Scope: scope, Domain: "work", DayLocal: "2026-12-28", StatusTag: "implemented_unverified", PendingRetract: true, OccurredAt: nowMs - 10*60000, Title: "拟撤回过程卡", Decision: "pkg/opening/opening.go 拟撤回草稿"},
+			// 3 recent post-decision in-flight drafts (> newestDecidedAt, <= 72h): at most 1 slot total in interactive L1.
+			{ID: "n_inflight_1", Scope: scope, Domain: "work", DayLocal: "2026-12-28", StatusTag: "implemented_unverified", OccurredAt: nowMs - 1*3600000, Title: "在途进展一", Decision: "最新在途实现一"},
+			{ID: "n_inflight_2", Scope: scope, Domain: "work", DayLocal: "2026-12-28", StatusTag: "proposed_unconfirmed", OccurredAt: nowMs - 2*3600000, Title: "在途进展二", Decision: "pkg/opening/opening.go 在途进展二"},
+			{ID: "n_inflight_3", Scope: scope, Domain: "work", DayLocal: "2026-12-28", StatusTag: "paused_by_context", OccurredAt: nowMs - 3*3600000, Title: "在途进展三", Decision: "pkg/opening/opening.go 在途进展三"},
+		},
+	}
+
+	// 1. Scoped interactive without query: 4 decided + at most 1 newest post-decision in-flight (n_inflight_1), 1 remaining decided in radar.
+	noQuery := opening.Render(cfg, st, opening.Options{Scope: scope, Now: now})
+	if noQuery.Sections.NotesIncluded != 5 || noQuery.Sections.NotesRadarIncluded != 1 {
+		t.Fatalf("no-query interactive expected 5 L1 + 1 radar, got %+v\n%s", noQuery.Sections, noQuery.XML)
+	}
+	if !slices.Contains(noQuery.ShownIDs, "n_inflight_1") {
+		t.Fatalf("expected newest post-decision in-flight note in L1: %v", noQuery.ShownIDs)
+	}
+	for _, blocked := range []string{"n_old_draft_a", "n_old_draft_b", "n_retract_draft", "n_inflight_2", "n_inflight_3"} {
+		if strings.Contains(noQuery.XML, blocked) {
+			t.Fatalf("no-query opening leaked %s:\n%s", blocked, noQuery.XML)
+		}
+	}
+
+	// 2. Scoped interactive WITH query matching older drafts & multiple in-flight drafts:
+	// old/retract drafts stay excluded, at most 1 in-flight slot used, decided hit n_dec_3 promoted into L1.
+	withQuery := opening.Render(cfg, st, opening.Options{Scope: scope, Query: "inspect pkg/opening/opening.go", Now: now})
+	if withQuery.Sections.NotesIncluded != 5 || withQuery.Sections.NotesRadarIncluded != 1 {
+		t.Fatalf("query interactive expected 5 L1 + 1 radar, got %+v\n%s", withQuery.Sections, withQuery.XML)
+	}
+	if !slices.Contains(withQuery.ShownIDs, "n_dec_3") {
+		t.Fatalf("expected query-matched decided n_dec_3 in L1: %v", withQuery.ShownIDs)
+	}
+	inFlightShown := 0
+	for _, id := range []string{"n_inflight_1", "n_inflight_2", "n_inflight_3"} {
+		if slices.Contains(withQuery.ShownIDs, id) {
+			inFlightShown++
+		}
+	}
+	if inFlightShown > 1 {
+		t.Fatalf("expected at most 1 in-flight note in L1, got %d (%v)", inFlightShown, withQuery.ShownIDs)
+	}
+	for _, blocked := range []string{"n_old_draft_a", "n_old_draft_b", "n_retract_draft"} {
+		if strings.Contains(withQuery.XML, blocked) {
+			t.Fatalf("query opening leaked %s:\n%s", blocked, withQuery.XML)
+		}
+	}
+
+	// 3. PendingVerify and PendingRetract decided notes must NOT crowd out 5 confirmed decided notes (with or without query),
+	// while an authoritative PendingRetract decided note still backfills unused L1 capacity when confirmed slots are open.
+	pendingSt := &spine.State{
+		Rev: 32,
+		EventNotes: []spine.EventNote{
+			{ID: "n_c0", Scope: scope, Domain: "work", DayLocal: "2026-12-27", StatusTag: "decided", OccurredAt: nowMs - 24*3600000, Title: "已确认零", Decision: "已确认决定零", AuthorityAnchor: "h8c://desk/c:0#id1"},
+			{ID: "n_c1", Scope: scope, Domain: "work", DayLocal: "2026-12-26", StatusTag: "decided", OccurredAt: nowMs - 48*3600000, Title: "已确认一", Decision: "已确认决定一", AuthorityAnchor: "h8c://desk/c:1#id1"},
+			{ID: "n_c2", Scope: scope, Domain: "work", DayLocal: "2026-12-25", StatusTag: "decided", OccurredAt: nowMs - 72*3600000, Title: "已确认二", Decision: "已确认决定二", AuthorityAnchor: "h8c://desk/c:2#id1"},
+			{ID: "n_c3", Scope: scope, Domain: "work", DayLocal: "2026-12-24", StatusTag: "decided", OccurredAt: nowMs - 96*3600000, Title: "已确认三", Decision: "已确认决定三", AuthorityAnchor: "h8c://desk/c:3#id1"},
+			{ID: "n_c4", Scope: scope, Domain: "work", DayLocal: "2026-12-23", StatusTag: "decided", OccurredAt: nowMs - 120*3600000, Title: "已确认四", Decision: "已确认决定四", AuthorityAnchor: "h8c://desk/c:4#id1"},
+			{ID: "n_pv_newer", Scope: scope, Domain: "work", DayLocal: "2026-12-28", StatusTag: "decided", PendingVerify: true, OccurredAt: nowMs - 1*3600000, Title: "待核新决定", Decision: "pkg/opening/opening.go 待核 MCP 决定"},
+			{ID: "n_pr_newer", Scope: scope, Domain: "work", DayLocal: "2026-12-28", StatusTag: "decided", PendingRetract: true, OccurredAt: nowMs - 2*3600000, Title: "拟撤回新决定", Decision: "pkg/opening/opening.go 拟撤回权威决定", AuthorityAnchor: "h8c://desk/c:9#id1"},
+		},
+	}
+	for _, q := range []string{"", "inspect pkg/opening/opening.go"} {
+		got := opening.Render(cfg, pendingSt, opening.Options{Scope: scope, Query: q, Now: now})
+		if got.Sections.NotesIncluded != 5 || got.Sections.NotesRadarIncluded != 0 {
+			t.Fatalf("query=%q expected all 5 confirmed decided in L1, got %+v\n%s", q, got.Sections, got.XML)
+		}
+		for _, want := range []string{"n_c0", "n_c1", "n_c2", "n_c3", "n_c4"} {
+			if !slices.Contains(got.ShownIDs, want) {
+				t.Fatalf("query=%q confirmed decided %s displaced by pending note: %v", q, want, got.ShownIDs)
+			}
+		}
+		for _, blocked := range []string{"n_pv_newer", "n_pr_newer"} {
+			if strings.Contains(got.XML, blocked) {
+				t.Fatalf("query=%q pending decided %s crowded out confirmed L1 slots:\n%s", q, blocked, got.XML)
+			}
+		}
+	}
+	// With fewer than 5 confirmed notes, authoritative PendingRetract still backfills unused L1 slots (anti-hiding), while PendingVerify stays excluded.
+	sparseSt := &spine.State{
+		Rev: 33,
+		EventNotes: []spine.EventNote{
+			pendingSt.EventNotes[0], // 1 confirmed
+			pendingSt.EventNotes[5], // PendingVerify
+			pendingSt.EventNotes[6], // PendingRetract authoritative
+		},
+	}
+	sparseRes := opening.Render(cfg, sparseSt, opening.Options{Scope: scope, Now: now})
+	if !slices.Contains(sparseRes.ShownIDs, "n_c0") || !slices.Contains(sparseRes.ShownIDs, "n_pr_newer") || slices.Contains(sparseRes.ShownIDs, "n_pv_newer") {
+		t.Fatalf("expected confirmed + authoritative PendingRetract backfill without PendingVerify, got %v", sparseRes.ShownIDs)
+	}
+
+	// 4. workspace:general query-matched L1 must require confirmed decided (!PendingVerify && !PendingRetract).
+	genSt := &spine.State{
+		Rev: 31,
+		EventNotes: []spine.EventNote{
+			{ID: "n_gen_draft", Scope: "workspace:general", Domain: "work", DayLocal: "2026-12-28", StatusTag: "proposed_unconfirmed", OccurredAt: nowMs - 1000, Title: "通用草案", Decision: "pkg/opening/opening.go draft"},
+			{ID: "n_gen_pv", Scope: "workspace:general", Domain: "work", DayLocal: "2026-12-28", StatusTag: "decided", PendingVerify: true, OccurredAt: nowMs - 2000, Title: "通用待核", Decision: "pkg/opening/opening.go pending"},
+			{ID: "n_gen_pr", Scope: "workspace:general", Domain: "work", DayLocal: "2026-12-28", StatusTag: "decided", PendingRetract: true, OccurredAt: nowMs - 3000, Title: "通用拟撤", Decision: "pkg/opening/opening.go retract"},
+			{ID: "n_gen_ok", Scope: "workspace:general", Domain: "work", DayLocal: "2026-12-28", StatusTag: "decided", OccurredAt: nowMs - 4000, Title: "通用定论", Decision: "pkg/opening/opening.go confirmed"},
+		},
+	}
+	genRes := opening.Render(cfg, genSt, opening.Options{Scope: "workspace:general", Query: "inspect pkg/opening/opening.go", Now: now})
+	if genRes.Sections.NotesIncluded != 1 || !slices.Contains(genRes.ShownIDs, "n_gen_ok") {
+		t.Fatalf("workspace:general expected only confirmed decided n_gen_ok in L1, got %+v shown=%v", genRes.Sections, genRes.ShownIDs)
+	}
+	for _, excluded := range []string{"n_gen_draft", "n_gen_pv", "n_gen_pr"} {
+		if strings.Contains(genRes.XML, excluded) {
+			t.Fatalf("workspace:general leaked %s:\n%s", excluded, genRes.XML)
+		}
 	}
 }

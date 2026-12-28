@@ -15,12 +15,13 @@ import (
 )
 
 const (
-	interactiveL1NoteCap = 5
-	workerL1NoteCap      = 3
-	interactiveRadarCap  = 60
-	workerRadarCap       = 25
-	radarDecisionRunes   = 28
-	lexicalMatchFloor    = 0.30
+	interactiveL1NoteCap   = 5
+	workerL1NoteCap        = 3
+	interactiveRadarCap    = 60
+	workerRadarCap         = 25
+	radarDecisionRunes     = 28
+	lexicalMatchFloor      = 0.30
+	recentInFlightWindowMs = 72 * 3600 * 1000
 )
 
 // Options controls deterministic 3-section opening assembly (doc 03 §I).
@@ -368,7 +369,7 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	if opts.Scope != "workspace:general" {
 		decidedInL1 := 0
 		for _, n := range l1Notes {
-			if n.StatusTag == "decided" && !n.PendingVerify {
+			if isConfirmedDecided(n) {
 				decidedInL1++
 			}
 		}
@@ -522,7 +523,7 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 		}
 		radarCandidates := make([]string, 0, min(radarCap, len(notes)))
 		for _, n := range notes {
-			if n.StatusTag != "decided" || n.PendingVerify || n.PendingRetract {
+			if !isConfirmedDecided(n) {
 				continue
 			}
 			if _, inL1 := l1IncludedSet[n]; inL1 {
@@ -951,6 +952,10 @@ func isNoteDuplicateOfPreference(n spine.EventNote, prefAnchors map[string]struc
 	return false
 }
 
+func isConfirmedDecided(n *spine.EventNote) bool {
+	return n.StatusTag == "decided" && !n.PendingVerify && !n.PendingRetract
+}
+
 func selectAndRankOpeningNotes(notes []*spine.EventNote, scope, cleanQuery string, lexRules []spine.SlotRule, ranker Ranker, isWorker bool, nowMs int64) (ordered []*spine.EventNote, l1 []*spine.EventNote) {
 	if len(notes) == 0 {
 		return nil, nil
@@ -964,10 +969,19 @@ func selectAndRankOpeningNotes(notes []*spine.EventNote, scope, cleanQuery strin
 		if cleanQuery == "" {
 			return notes, nil
 		}
-		cands := buildNoteRankCandidates(notes)
-		ranked := ranker.Rank(RankRequest{Query: cleanQuery, Scope: scope, Lexicon: lexRules, NowMs: nowMs}, cands)
-		byID := make(map[string]*spine.EventNote, len(notes))
+		var eligible []*spine.EventNote
 		for _, n := range notes {
+			if isConfirmedDecided(n) {
+				eligible = append(eligible, n)
+			}
+		}
+		if len(eligible) == 0 {
+			return notes, nil
+		}
+		cands := buildNoteRankCandidates(eligible)
+		ranked := ranker.Rank(RankRequest{Query: cleanQuery, Scope: scope, Lexicon: lexRules, NowMs: nowMs}, cands)
+		byID := make(map[string]*spine.EventNote, len(eligible))
+		for _, n := range eligible {
 			byID[n.ID] = n
 		}
 		var hcNotes []*spine.EventNote
@@ -994,33 +1008,103 @@ func selectAndRankOpeningNotes(notes []*spine.EventNote, scope, cleanQuery strin
 		return ordered, slices.Clone(hcNotes[:min(l1Cap, len(hcNotes))])
 	}
 
-	if cleanQuery == "" {
-		return notes, slices.Clone(notes[:min(l1Cap, len(notes))])
+	var newestDecidedAt int64
+	hasConfirmedDecided := false
+	decided := make([]*spine.EventNote, 0, len(notes))
+	var pendingRetractAuth []*spine.EventNote
+	for _, n := range notes {
+		if isConfirmedDecided(n) {
+			decided = append(decided, n)
+			if !hasConfirmedDecided || n.OccurredAt > newestDecidedAt {
+				newestDecidedAt = n.OccurredAt
+				hasConfirmedDecided = true
+			}
+		} else if !isWorker && n.StatusTag == "decided" && !n.PendingVerify && n.PendingRetract {
+			// Authoritative decided note annotated with an unverified MCP retract overlay:
+			// keep separate from normal confirmed slots, but backfill unused L1 capacity so
+			// unverified MCP ops cannot hide an authoritative decision before Stage 0.
+			pendingRetractAuth = append(pendingRetractAuth, n)
+		}
 	}
 
-	cands := buildNoteRankCandidates(notes)
+	var inFlight []*spine.EventNote
+	if !isWorker {
+		for _, n := range notes {
+			if n.StatusTag == "decided" || n.PendingRetract {
+				continue
+			}
+			if nowMs-n.OccurredAt > recentInFlightWindowMs {
+				continue
+			}
+			if hasConfirmedDecided && n.OccurredAt <= newestDecidedAt {
+				continue
+			}
+			inFlight = append(inFlight, n)
+		}
+	}
+
+	appendPendingRetractBackfill := func(l1Sel []*spine.EventNote) []*spine.EventNote {
+		if len(l1Sel) >= l1Cap || len(pendingRetractAuth) == 0 {
+			return l1Sel
+		}
+		need := min(l1Cap-len(l1Sel), len(pendingRetractAuth))
+		return append(l1Sel, pendingRetractAuth[:need]...)
+	}
+
+	buildOrdered := func(l1Sel, decidedOrder []*spine.EventNote) ([]*spine.EventNote, []*spine.EventNote) {
+		inOrdered := make(map[*spine.EventNote]struct{}, len(notes))
+		out := make([]*spine.EventNote, 0, len(notes))
+		for _, n := range l1Sel {
+			out = append(out, n)
+			inOrdered[n] = struct{}{}
+		}
+		for _, n := range decidedOrder {
+			if _, ok := inOrdered[n]; !ok {
+				out = append(out, n)
+				inOrdered[n] = struct{}{}
+			}
+		}
+		for _, n := range notes {
+			if _, ok := inOrdered[n]; !ok {
+				out = append(out, n)
+				inOrdered[n] = struct{}{}
+			}
+		}
+		return out, slices.Clone(l1Sel)
+	}
+
+	if cleanQuery == "" {
+		l1Sel := make([]*spine.EventNote, 0, l1Cap)
+		if len(inFlight) > 0 {
+			decidedCap := min(len(decided), max(0, l1Cap-1))
+			l1Sel = append(l1Sel, decided[:decidedCap]...)
+			l1Sel = append(l1Sel, inFlight[0])
+		} else {
+			l1Sel = append(l1Sel, decided[:min(len(decided), l1Cap)]...)
+		}
+		l1Sel = appendPendingRetractBackfill(l1Sel)
+		return buildOrdered(l1Sel, decided)
+	}
+
+	eligible := make([]*spine.EventNote, 0, len(decided)+len(inFlight))
+	eligible = append(eligible, decided...)
+	eligible = append(eligible, inFlight...)
+	if len(eligible) == 0 {
+		if len(pendingRetractAuth) == 0 {
+			return notes, nil
+		}
+		return buildOrdered(appendPendingRetractBackfill(nil), nil)
+	}
+
+	cands := buildNoteRankCandidates(eligible)
 	ranked := ranker.Rank(RankRequest{Query: cleanQuery, Scope: scope, Lexicon: lexRules, NowMs: nowMs}, cands)
 	scoreByID := make(map[string]RankedItem, len(ranked))
 	for _, r := range ranked {
 		scoreByID[r.ID] = r
 	}
 
-	keepRecent := 2
-	if isWorker {
-		keepRecent = 1
-	}
-	pinned := make([]*spine.EventNote, 0, keepRecent)
-	rest := make([]*spine.EventNote, 0, len(notes))
-	for _, n := range notes {
-		if len(pinned) < keepRecent && n.StatusTag == "decided" && !n.PendingVerify {
-			pinned = append(pinned, n)
-			continue
-		}
-		rest = append(rest, n)
-	}
-
-	sort.SliceStable(rest, func(i, j int) bool {
-		ri, rj := scoreByID[rest[i].ID], scoreByID[rest[j].ID]
+	compareByQuery := func(a, b *spine.EventNote) bool {
+		ri, rj := scoreByID[a.ID], scoreByID[b.ID]
 		hi := ri.Score > lexicalMatchFloor
 		hj := rj.Score > lexicalMatchFloor
 		if hi != hj {
@@ -1033,18 +1117,61 @@ func selectAndRankOpeningNotes(notes []*spine.EventNote, scope, cleanQuery strin
 			if ri.Score != rj.Score {
 				return ri.Score > rj.Score
 			}
-			if rest[i].OccurredAt != rest[j].OccurredAt {
-				return rest[i].OccurredAt > rest[j].OccurredAt
+			if a.OccurredAt != b.OccurredAt {
+				return a.OccurredAt > b.OccurredAt
 			}
-			return rest[i].ID < rest[j].ID
+			return a.ID < b.ID
 		}
 		return false
+	}
+
+	keepRecent := 2
+	if isWorker {
+		keepRecent = 1
+	}
+	pinnedCount := min(keepRecent, len(decided))
+	pinned := decided[:pinnedCount]
+	restDecided := slices.Clone(decided[pinnedCount:])
+	sort.SliceStable(restDecided, func(i, j int) bool {
+		return compareByQuery(restDecided[i], restDecided[j])
 	})
 
-	ordered = make([]*spine.EventNote, 0, len(notes))
-	ordered = append(ordered, pinned...)
-	ordered = append(ordered, rest...)
-	return ordered, slices.Clone(ordered[:min(l1Cap, len(ordered))])
+	decidedOrder := make([]*spine.EventNote, 0, len(decided))
+	decidedOrder = append(decidedOrder, pinned...)
+	decidedOrder = append(decidedOrder, restDecided...)
+
+	var bestInFlight *spine.EventNote
+	if len(inFlight) > 0 {
+		sortedInFlight := slices.Clone(inFlight)
+		sort.SliceStable(sortedInFlight, func(i, j int) bool {
+			return compareByQuery(sortedInFlight[i], sortedInFlight[j])
+		})
+		bestInFlight = sortedInFlight[0]
+	}
+
+	l1Sel := make([]*spine.EventNote, 0, l1Cap)
+	l1Sel = append(l1Sel, pinned...)
+	remSlots := l1Cap - len(l1Sel)
+	if remSlots > 0 {
+		if bestInFlight == nil {
+			l1Sel = append(l1Sel, restDecided[:min(len(restDecided), remSlots)]...)
+		} else if len(restDecided) < remSlots {
+			l1Sel = append(l1Sel, restDecided...)
+			l1Sel = append(l1Sel, bestInFlight)
+		} else {
+			worstKept := restDecided[remSlots-1]
+			worstMatched := scoreByID[worstKept.ID].Score > lexicalMatchFloor
+			if !worstMatched || compareByQuery(bestInFlight, worstKept) {
+				l1Sel = append(l1Sel, restDecided[:remSlots-1]...)
+				l1Sel = append(l1Sel, bestInFlight)
+			} else {
+				l1Sel = append(l1Sel, restDecided[:remSlots]...)
+			}
+		}
+	}
+	l1Sel = appendPendingRetractBackfill(l1Sel)
+
+	return buildOrdered(l1Sel, decidedOrder)
 }
 
 func buildNoteRankCandidates(notes []*spine.EventNote) []RankCandidate {
@@ -1231,8 +1358,8 @@ func selectOpeningNotes(all []spine.EventNote, visibleDomains []string, scope st
 	repo := strings.HasPrefix(scope, "repo:")
 	sort.SliceStable(out, func(i, j int) bool {
 		if repo {
-			a := out[i].StatusTag == "decided" && !out[i].PendingVerify
-			b := out[j].StatusTag == "decided" && !out[j].PendingVerify
+			a := isConfirmedDecided(out[i])
+			b := isConfirmedDecided(out[j])
 			if a != b {
 				return a
 			}

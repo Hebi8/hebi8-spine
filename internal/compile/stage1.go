@@ -365,6 +365,7 @@ func processCandidateSession(
 	var extractedScope string
 	var lastIntactScope string
 	var rewritePlan *rewriteCleanup
+	detectedWorker := false
 	sourceRewritten := false
 
 	handleFullHeadLoad := func(allMsgs []source.RawMessage, rev int64, cleanup *rewriteCleanup) (bool, bool, error) {
@@ -421,6 +422,7 @@ func processCandidateSession(
 			}
 		}
 
+		detectedWorker = envHead.DetectedWorker
 		extractedScope = envHead.ExtractedScope
 		contentRev = rev
 		chunks = splitEpisodeChunks(allMsgs, envHead.Messages, maxEpisodeChunkMessages, maxEpisodeChunkRunes)
@@ -492,7 +494,9 @@ func processCandidateSession(
 			return changed, nil
 		}
 
-		// If retrying from session head (no preceding prefix messages), still honor Step 1 head skip even when initial seq >= 1.
+		// If retrying from session head (no preceding prefix messages), still honor Step 1 head skip
+		// and reuse head-aware envelope cleaning (DetectedWorker / Turn-1 AuthorAgent) even when initial seq >= 1.
+		var retryCleaned, afterCleaned []envelope.CleanedMessage
 		if len(prefix) == 0 && len(retryRaw) > 0 && (!hasFirst || firstEp.FirstSeq == prev.FirstSeq) {
 			envHead := envelope.ProcessSession(batch.Messages, cfg, envelope.SessionOptions{
 				SessionApp:     cand.App,
@@ -513,18 +517,26 @@ func processCandidateSession(
 				watermarks.Set(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey, cand.UpdatedAtMs, cand.MessageCount)
 				return changed, nil
 			}
+			detectedWorker = envHead.DetectedWorker
+			retryCleaned = envHead.Messages[:len(retryRaw)]
+			afterCleaned = envHead.Messages[len(retryRaw):]
+		} else {
+			if len(retryRaw) > 0 {
+				retryCleaned = envelope.CleanMessages(retryRaw, cfg.EnvelopeRules, cfg.ScopeExtractRegexes)
+			}
+			if len(afterRaw) > 0 {
+				afterCleaned = envelope.CleanMessages(afterRaw, cfg.EnvelopeRules, cfg.ScopeExtractRegexes)
+			}
 		}
 
 		priorRaw = tailMessages(prefix, 2)
 		basePrefixHash = chainPrefixHash("", prefix)
 		contentRev = batch.Rev
 		if len(retryRaw) > 0 {
-			retryCleaned := envelope.CleanMessages(retryRaw, cfg.EnvelopeRules, cfg.ScopeExtractRegexes)
 			extractedScope = firstExtractedScope(retryCleaned)
 			chunks = append(chunks, splitEpisodeChunks(retryRaw, retryCleaned, maxEpisodeChunkMessages, maxEpisodeChunkRunes)...)
 		}
 		if len(afterRaw) > 0 {
-			afterCleaned := envelope.CleanMessages(afterRaw, cfg.EnvelopeRules, cfg.ScopeExtractRegexes)
 			if extractedScope == "" {
 				extractedScope = firstExtractedScope(afterCleaned)
 			}
@@ -739,6 +751,7 @@ func processCandidateSession(
 			chunkScopeHint = lastConcreteScope
 		}
 		envChunk := envelope.SessionResult{
+			DetectedWorker: detectedWorker,
 			ExtractedScope: chunkScopeHint,
 			Messages:       ch.Cleaned,
 		}
@@ -1757,6 +1770,8 @@ func resolveEpisodeAttribution(
 			} else {
 				mode = "automated"
 			}
+		} else if mode == "" && envRes.DetectedWorker {
+			mode = "worker"
 		}
 		return scope, domain, mode
 	}
@@ -1778,7 +1793,7 @@ func resolveEpisodeAttribution(
 		return scope, domain, "automated"
 	}
 
-	if cand.Spawned {
+	if cand.Spawned || envRes.DetectedWorker {
 		mode = "worker"
 	} else {
 		firstAuthor := ""

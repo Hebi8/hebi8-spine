@@ -39,11 +39,14 @@
 │       retracted=0 & redacted=0 & 未被有效 decided 新卡 supersedes_id 取代  │
 │       （自动跳过与已渲染 preference 重复的便签）；                          │
 │       - L1 全文：interactive 最多 5 条（worker 最多 3 条；workspace:general│
-│         默认 0 条，仅在 --query / 意图高置信命中时按需展开）；带意图时保留  │
-│         最新 2 条（worker 1 条）已确认决定 + 纯 Go <2ms 意图排序前排项；    │
-│       - L2 历史定论雷达（非 workspace:general 且非 static）：剩余 decided  │
-│         浓缩为 `- <id>: <标题或 <=28 字摘要>`（interactive 最多 60 条，     │
-│         worker 最多 25 条），提示按需调 h8s_recall("<id>") 核对前提与原片  │
+│         默认 0 条，仅在 --query / 意图高置信命中已核定 decided 时展开）；  │
+│         scoped interactive 最多保留 1 条近期未决在途卡（须非待撤回、72h 内 │
+│         且晚于同场域最新已核定 decided），其余 L1 与全部 worker/L2 槽位仅  │
+│         取已核定 decided；带意图时保留最新 2 条（worker 1 条）已核定决定 + │
+│         纯 Go <2ms 意图排序前排项；                                        │
+│       - L2 历史定论雷达（非 workspace:general 且非 static）：剩余已核定    │
+│         decided 浓缩为 `- <id>: <标题或 <=28 字摘要>`（interactive 最多 60 │
+│         条，worker 最多 25 条），提示按需调 h8s_recall("<id>") 核对前提    │
 ├────────────────────────────────────────────────────────────────────────────┤
 │ 段 ③ 待确认自迭代提案与当下实时坐标（预算上限 300 tokens）                   │
 │   3.1 [待确认自迭代提案 · proposals] <= 2 条 pending 提案（仅 interactive， │
@@ -118,7 +121,7 @@
    - **明确禁止**仅凭外部进程携带父会话追踪环境变量（如 `parent_session_id_envs`）就自动把会话降级为 `worker`。
 6. **双拍周期注入与瞬态补注契约（Dual-Beat Epoch / Volatile-Tail Hooks）**：
    - **拍 ①（周期起点：`SessionStart` / `SubagentStart` + Antigravity `PreInvocation` 压缩重注）**：从 `H8S_INTENT` / `prompt` / `lastUserInput` / transcript 尾部 `16 KB`（含最新 `CHECKPOINT` 摘要）提取意图，经 `DeterministicRanker` 重排开场并输出完整 `<spine_context>`，同时将本周期已全文呈现的 `shown_ids` 写入本地 `recent_sessions.json` 的 `epoch_shown_ids`。Antigravity 的 `PreInvocation` 流式扫描 `transcriptPath`：若在最后一条含 `<spine_context` 的 `SYSTEM_MESSAGE` 之后出现新的非错误/非取消 `CHECKPOINT`，即以摘要 + `lastUserInput` 重排重注完整 `<spine_context>`（`systemMessage`）并重置 `epoch_shown_ids`。
-   - **拍 ②（周期中途跨话题瞬态补注：`PreInvocation` / `UserPromptSubmit`）**：对本轮用户输入执行 `RenderTurnRecall`（严格遵循 `scope_visibility`，排除 `epoch_shown_ids` 已展示项，默认上限 `tail_recall_max = 350 tokens`、最多 `3` 条）。仅当存在未展示的高置信命中（精确代码路径/符号/`trigger_key` 命中、简称配对领域词、或 `>= 2` 个不同高 IDF 技术词/双字）时才输出 `<spine_turn_recall>`（Antigravity 用 `ephemeralMessage`，Claude/Codex 用 `UserPromptSubmit` `additionalContext`）并追加已展示 ID；常规短句（如「继续」「好的，跑一下测试」「commit it」）零注入直返空信封。
+   - **拍 ②（周期中途跨话题瞬态补注：`PreInvocation` / `UserPromptSubmit`）**：对本轮用户输入先剥离系统包裹与行首 `[界面交互调整]` / `[界面交互操作]` 表单回显块，再执行 `RenderTurnRecall`（严格遵循 `scope_visibility`，所有模式下便签均限定为已核定 `decided` 且 `!pending_verify && !pending_retract`，排除 `epoch_shown_ids` 已展示项，默认上限 `tail_recall_max = 350 tokens`、最多 `3` 条）。仅当存在未展示的高置信命中（精确代码路径/符号/`trigger_key` 命中、简称配对领域词、或至少 1 项稀有 IDF 特征且满足 `>= 2` 个独立高 IDF 词源或 `>= 3` 个非重叠高 IDF 项）时才输出 `<spine_turn_recall>`（Antigravity 用 `ephemeralMessage`，Claude/Codex 用 `UserPromptSubmit` `additionalContext`）并追加已展示 ID；常规短句与单个普通四字中文词（如「继续」「可视化」「重新渲染」「commit it」）零注入直返空信封。
 
 ---
 

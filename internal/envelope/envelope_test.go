@@ -455,3 +455,190 @@ func TestIndentedClosingExampleDoesNotEndOpening(t *testing.T) {
 		}
 	}
 }
+
+func TestSpineTurnRecallAndTurnPresenceStripping(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.EnvelopeRules.ScheduledFirstMessageRegex = `^\[ScheduledTask\]`
+	cfg.EnvelopeRules.ContextSplitMarkers = []string{"=== Active ==="}
+	cfg.ScopeExtractRegexes = []config.ScopeExtractRegex{{Pattern: `scope=(\S+)`, ScopeTemplate: "$1"}}
+
+	// 1. Leading standalone and inline <spine_turn_recall> blocks are unconditionally stripped.
+	turnRecallOpening := strings.Join([]string{
+		"<spine_turn_recall>",
+		"[跨话题瞬态补注 · 仅本轮有效]",
+		"- 示例含  </spine_turn_recall> 说明且 scope=repo:hidden 决定了旧方案",
+		"</spine_turn_recall>",
+		"",
+		"只检查构建脚本。",
+	}, "\n")
+	resRecall := envelope.ProcessSession([]source.RawMessage{
+		{ID: 1, Seq: 0, Role: "user", Text: turnRecallOpening},
+		{ID: 2, Seq: 1, Role: "assistant", Text: "好的。<spine_turn_recall>old recall</spine_turn_recall>"},
+	}, cfg, envelope.SessionOptions{})
+	if len(resRecall.Messages) != 2 {
+		t.Fatalf("expected 2 messages, got %d", len(resRecall.Messages))
+	}
+	if resRecall.Messages[0].CleanText != "只检查构建脚本。" || resRecall.ExtractedScope != "" {
+		t.Fatalf("turn_recall leaked into clean text or scope: clean=%q scope=%q", resRecall.Messages[0].CleanText, resRecall.ExtractedScope)
+	}
+	if resRecall.Messages[1].CleanText != "好的。" {
+		t.Fatalf("assistant turn_recall not stripped: %q", resRecall.Messages[1].CleanText)
+	}
+
+	// 2. <turn_presence mode="..."> classification and body stripping.
+	cases := []struct {
+		name      string
+		text      string
+		wantKind  string
+		wantClean string
+	}{
+		{
+			name:      "unattended_in_user_request",
+			text:      "<USER_REQUEST>\nRun background verification.\n<turn_presence mode=\"unattended\">No human initiated this turn.</turn_presence>\n</USER_REQUEST>",
+			wantKind:  envelope.AuthorAgent,
+			wantClean: "Run background verification.",
+		},
+		{
+			name:      "subscribed_wakeup_case_insensitive",
+			text:      "Process queued wakeup items.\n<turn_presence mode='SUBSCRIBED_WAKEUP'>Subscribed wakeup turn.</turn_presence>",
+			wantKind:  envelope.AuthorAgent,
+			wantClean: "Process queued wakeup items.",
+		},
+		{
+			name:      "human_present_stays_human_and_stripped",
+			text:      "<USER_REQUEST>\n请确认发版计划。\n<turn_presence mode=\"human_present\">Human is actively watching.</turn_presence>\n</USER_REQUEST>",
+			wantKind:  envelope.AuthorHuman,
+			wantClean: "请确认发版计划。",
+		},
+		{
+			name:      "scheduled_beats_unattended",
+			text:      "[ScheduledTask] Nightly health check\n<turn_presence mode=\"unattended\">Automated wakeup.</turn_presence>",
+			wantKind:  envelope.AuthorSchedule,
+			wantClean: "[ScheduledTask] Nightly health check",
+		},
+		{
+			name:      "system_envelope_beats_unattended",
+			text:      "<task-notification>completed</task-notification>\n<turn_presence mode=\"unattended\">Automated wakeup.</turn_presence>",
+			wantKind:  envelope.AuthorSystem,
+			wantClean: "",
+		},
+		{
+			name:      "empty_after_stripping_turn_presence_is_system",
+			text:      "<turn_presence mode=\"unattended\">Only presence wrapper.</turn_presence>",
+			wantKind:  envelope.AuthorSystem,
+			wantClean: "",
+		},
+		{
+			name:      "prose_mention_plus_human_present_stays_human",
+			text:      "请检查 `<turn_presence mode=\"unattended\">` 逻辑。\n<turn_presence mode=\"human_present\">Human here.</turn_presence>",
+			wantKind:  envelope.AuthorHuman,
+			wantClean: "请检查 `<turn_presence mode=\"unattended\">` 逻辑。",
+		},
+		{
+			name:      "unattended_inside_additional_metadata",
+			text:      "<USER_REQUEST>\nRun long background check across all workspace packages and report status.\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n<turn_presence mode=\"unattended\">No human initiated this turn.</turn_presence>\n</ADDITIONAL_METADATA>",
+			wantKind:  envelope.AuthorAgent,
+			wantClean: "Run long background check across all workspace packages and report status.",
+		},
+		{
+			name:      "subscribed_wakeup_inside_system_message",
+			text:      "<USER_REQUEST>\nProcess queued wakeup tasks cleanly.\n</USER_REQUEST>\n<SYSTEM_MESSAGE>\n<turn_presence mode=\"subscribed_wakeup\">Wakeup.</turn_presence>\n</SYSTEM_MESSAGE>",
+			wantKind:  envelope.AuthorAgent,
+			wantClean: "Process queued wakeup tasks cleanly.",
+		},
+		{
+			name:      "spine_context_turn_presence_does_not_leak",
+			text:      "<SYSTEM_MESSAGE>\n<spine_context profile=\"companion\" mode=\"interactive\">\n- recalled note quoting <turn_presence mode=\"unattended\">example</turn_presence>\n</spine_context>\n</SYSTEM_MESSAGE>\n<USER_REQUEST>\n真人继续确认架构方向。\n</USER_REQUEST>",
+			wantKind:  envelope.AuthorHuman,
+			wantClean: "真人继续确认架构方向。",
+		},
+		{
+			name:      "split_history_unattended_active_human",
+			text:      "Old turn <turn_presence mode=\"unattended\">auto</turn_presence>\n=== Active ===\n真人回复确认",
+			wantKind:  envelope.AuthorHuman,
+			wantClean: "真人回复确认",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := envelope.ProcessSession([]source.RawMessage{{ID: 1, Seq: 0, Role: "user", Text: tc.text}}, cfg, envelope.SessionOptions{})
+			cm := res.Messages[0]
+			if cm.AuthorKind != tc.wantKind || cm.CleanText != tc.wantClean {
+				t.Fatalf("got kind=%q clean=%q, want kind=%q clean=%q", cm.AuthorKind, cm.CleanText, tc.wantKind, tc.wantClean)
+			}
+			if strings.Contains(cm.CleanText, "turn_presence") && tc.name != "prose_mention_plus_human_present_stays_human" {
+				t.Fatalf("turn_presence tag leaked into CleanText: %q", cm.CleanText)
+			}
+		})
+	}
+}
+
+func TestHeadWorkerFirstMessageRegexAndSyntheticTurn0(t *testing.T) {
+	t.Parallel()
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.EnvelopeRules.WorkerFirstMessageRegex = `(?m)^Delegated Child Context:`
+	cfg.EnvelopeRules.ScheduledFirstMessageRegex = `^\[ScheduledTask\]`
+
+	// 1. Codex Turn-0 synthetic wrappers are AuthorSystem; Turn 1 matching regex sets DetectedWorker & AuthorAgent; Turn 2 human takeover stays AuthorHuman.
+	codexMsgs := []source.RawMessage{
+		{ID: 1, Seq: 0, Role: "user", Text: "# AGENTS.md instructions for /work/repo\n\n<INSTRUCTIONS>\nFollow rules.\n</INSTRUCTIONS>"},
+		{ID: 2, Seq: 1, Role: "user", Text: "<environment_context>\n  <cwd>/work/repo</cwd>\n</environment_context>"},
+		{ID: 3, Seq: 2, Role: "user", Text: "<contract>\nTask: tighten ranker\n\nDelegated Child Context:\n- role=worker\n</contract>"},
+		{ID: 4, Seq: 3, Role: "assistant", Text: "Implemented changes."},
+		{ID: 5, Seq: 4, Role: "user", Text: "定下来保留这个实现，直接收尾。"},
+	}
+	res := envelope.ProcessSession(codexMsgs, cfg, envelope.SessionOptions{})
+	if !res.DetectedWorker {
+		t.Fatalf("expected DetectedWorker=true, got %+v", res)
+	}
+	if res.Messages[0].AuthorKind != envelope.AuthorSystem || res.Messages[1].AuthorKind != envelope.AuthorSystem {
+		t.Fatalf("expected synthetic Turn-0 wrappers to be AuthorSystem, got %q, %q", res.Messages[0].AuthorKind, res.Messages[1].AuthorKind)
+	}
+	if res.Messages[2].AuthorKind != envelope.AuthorAgent || !strings.Contains(res.Messages[2].CleanText, "Task: tighten ranker") {
+		t.Fatalf("expected Turn-1 worker prompt to be AuthorAgent with CleanText preserved: %+v", res.Messages[2])
+	}
+	if res.Messages[4].AuthorKind != envelope.AuthorHuman {
+		t.Fatalf("expected Turn-2 human takeover to remain AuthorHuman, got %q", res.Messages[4].AuthorKind)
+	}
+
+	// 2. Outer preamble before <USER_REQUEST> matching WorkerFirstMessageRegex still detects worker.
+	preambleMsgs := []source.RawMessage{
+		{ID: 1, Seq: 0, Role: "user", Text: "Delegated Child Context:\n- role=worker\n<USER_REQUEST>\nRun lint check\n</USER_REQUEST>"},
+	}
+	resPre := envelope.ProcessSession(preambleMsgs, cfg, envelope.SessionOptions{})
+	if !resPre.DetectedWorker || resPre.Messages[0].AuthorKind != envelope.AuthorAgent || resPre.Messages[0].CleanText != "Run lint check" {
+		t.Fatalf("preamble worker detection failed: %+v", resPre)
+	}
+
+	// 3. Explicit PersonaMode="worker" marks Turn 1 AuthorAgent without regex, while preserving AuthorSchedule.
+	cfgNoRegex := config.DefaultConfig(config.ProfileCompanion)
+	resWorkerMode := envelope.ProcessSession([]source.RawMessage{
+		{ID: 1, Seq: 0, Role: "user", Text: "Run verification suite"},
+	}, cfgNoRegex, envelope.SessionOptions{PersonaMode: "worker"})
+	if !resWorkerMode.DetectedWorker || resWorkerMode.Messages[0].AuthorKind != envelope.AuthorAgent {
+		t.Fatalf("PersonaMode=worker failed: %+v", resWorkerMode)
+	}
+	resSched := envelope.ProcessSession([]source.RawMessage{
+		{ID: 1, Seq: 0, Role: "user", Text: "[ScheduledTask] Daily report"},
+	}, cfg, envelope.SessionOptions{PersonaMode: "worker"})
+	if !resSched.DetectedWorker || resSched.Messages[0].AuthorKind != envelope.AuthorSchedule {
+		t.Fatalf("AuthorSchedule must not be overwritten by worker mode: %+v", resSched)
+	}
+
+	// 4. Continuation segment must NOT apply head worker classification.
+	resCont := envelope.ProcessSession([]source.RawMessage{
+		{ID: 6, Seq: 5, Role: "user", Text: "Delegated Child Context:\n讨论后续改动"},
+	}, cfg, envelope.SessionOptions{IsContinuation: true, PersonaMode: "worker"})
+	if resCont.DetectedWorker || resCont.Messages[0].AuthorKind != envelope.AuthorHuman {
+		t.Fatalf("continuation segment must not trigger head worker reclassification: %+v", resCont)
+	}
+
+	// 5. <spine_context> or <SYSTEM_MESSAGE> containing WorkerFirstMessageRegex must NOT trigger false worker detection.
+	resNormal := envelope.ProcessSession([]source.RawMessage{
+		{ID: 1, Seq: 0, Role: "user", Text: "<SYSTEM_MESSAGE>Delegated Child Context:\nfrom recalled note</SYSTEM_MESSAGE><USER_REQUEST>正常人类提问</USER_REQUEST>"},
+	}, cfg, envelope.SessionOptions{})
+	if resNormal.DetectedWorker || resNormal.Messages[0].AuthorKind != envelope.AuthorHuman {
+		t.Fatalf("system block must not trigger worker detection: %+v", resNormal)
+	}
+}

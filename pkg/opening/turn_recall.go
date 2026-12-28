@@ -71,7 +71,6 @@ func RenderTurnRecall(cfg *config.Config, st *spine.State, opts TurnRecallOption
 		opts.Now = time.Now()
 	}
 	nowMs := opts.Now.UnixMilli()
-	isWorker := opts.Mode == "worker"
 	visibleDomains := cfg.VisibleDomains(opts.Scope)
 
 	excludeSet := make(map[string]struct{}, len(opts.ExcludeIDs))
@@ -100,7 +99,7 @@ func RenderTurnRecall(cfg *config.Config, st *spine.State, opts TurnRecallOption
 		if !slices.Contains(visibleDomains, n.Domain) {
 			continue
 		}
-		if isWorker && (n.StatusTag != "decided" || n.PendingVerify || n.PendingRetract) {
+		if n.StatusTag != "decided" || n.PendingVerify || n.PendingRetract {
 			continue
 		}
 		noteByID[n.ID] = n
@@ -247,12 +246,6 @@ func formatTurnRecallNote(n spine.EventNote) string {
 		tags = append(tags, n.StatusTag)
 	}
 	tags = append(tags, "id="+n.ID)
-	if n.PendingVerify {
-		tags = append(tags, "待核")
-	}
-	if n.PendingRetract {
-		tags = append(tags, "待核·拟撤回")
-	}
 
 	var parts []string
 	if n.Title != "" && n.Title != n.Decision {

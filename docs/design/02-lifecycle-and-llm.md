@@ -70,12 +70,14 @@ type Reader interface {
 
 ### Step 2：全轮次（`seq >= 0`）独立 `author_kind` 判定与头尾边界加固
 对**每一条 `seq >= 0` 的 `role == "user"` 消息**逐条独立判定 `author_kind ∈ {'human', 'agent', 'schedule', 'system'}`：
-1. **不可关闭的内置防回音剥离**：先无条件剔除 `<spine_context>...</spine_context>` 块（不可在配置中关闭），彻底掐断 `spine` 开场注入被下轮再次编译的回音自激。
-2. **系统消息识别（`system`）**。`kind == "meta"` 和非空 `sidechain` 直接判为系统消息。其余消息先解包可选的 `<USER_REQUEST>`，统一剔除系统引导行、`<SYSTEM_MESSAGE>`、`<ADDITIONAL_METADATA>`、`<USER_SETTINGS_CHANGE>` 和 `strip_block_regexes` 匹配的文本块。若正文为空，或去掉开头空白后在首字符命中内置交接、回执等信封或 `system_message_regexes`，则将净文置空并判为系统消息。
-3. **固定边界代理派发拦截与真人接管恢复（`agent` / `human`）**：
+1. **不可关闭的内置防回音剥离**：先无条件剔除 `<spine_context>...</spine_context>` 与 `<spine_turn_recall>...</spine_turn_recall>` 块（含独立首行闭合块，不可在配置中关闭），彻底掐断拍 ① 开场注入与拍 ② 瞬态补注被下轮再次编译的回音自激。
+2. **系统消息识别（`system`）**。`kind == "meta"` 和非空 `sidechain` 直接判为系统消息。其余消息先在剥离系统块前识别当前轮次 `<turn_presence mode="...">` 属性，再解包可选的 `<USER_REQUEST>`，统一剔除系统引导行、`<SYSTEM_MESSAGE>`、`<ADDITIONAL_METADATA>`、`<USER_SETTINGS_CHANGE>`、`<turn_presence>...</turn_presence>` 和 `strip_block_regexes` 匹配的文本块。若正文为空，或去掉开头空白后在首字符命中内置交接/回执/宿主合成 Turn-0 指令信封（如 `# AGENTS.md instructions for `、`<environment_context>`）或 `system_message_regexes`，则将净文置空并判为系统消息。
+3. **固定边界代理派发拦截、无人值守轮次判定与真人接管恢复（`agent` / `human`）**：
    - `agent_message_regexes`（在 `config.json` 配置的外层代理转发头或子代理派发头正则）与 `scheduled_first_message_regex` **严格锚定在消息头部固定信封区匹配**（如去掉可选包裹标签后的起始位置），防止真人在消息正文中粘贴、引用或讨论转发头文本时把整条真人消息误判为 `agent`；
-   - 仅将命中头部转发信封的单条消息判为 `author_kind = "agent"`（可用正则命名捕获组 `(?P<parent_ref>...)` 提取来源）；
-   - **子线程真人接管恢复**：即使某会话首条由代理或定时任务派出，只要后续轮次未命中头部代理/定时信封且含真实用户输入，该后续轮次照常判为 `author_kind = "human"`，绝不误杀真人在子会话里的当场拍板。
+   - **无人值守与唤醒轮次判定**：若某条 `role == "user"` 消息在活跃轮次携带 `<turn_presence mode="unattended">` 或 `<turn_presence mode="subscribed_wakeup">`（大小写不敏感），且未被 `system` / `schedule` 规则接管，则默认判为 `author_kind = "agent"`（`mode="human_present"` 或缺省时保持常规人类判定），且 `<turn_presence>` 指令正文始终从 `clean_human_text` 中剥除；
+   - **会话首轮 `worker` 识别**：在会话首段（`!IsContinuation`），若 `persona_mode == "worker"` 或 `worker_first_message_regex` 命中跳过系统/合成 Turn-0 后的首条真实用户消息正文，标记 `DetectedWorker = true` 并将该首条消息判为 `author_kind = "agent"`（保留 `CleanText` / `QuotedContext` 供后续真人接管作上下文；无显式绑定模式时将对应 `episodes.mode` 归属为 `"worker"`，且首段失败重试复用首段清洗结果）；
+   - 仅将命中代理/无人值守/首轮派发规则的单条消息判为 `author_kind = "agent"`（可用正则命名捕获组 `(?P<parent_ref>...)` 提取来源）；
+   - **子线程真人接管恢复**：即使某会话首条由代理、worker 派单或定时任务派出，只要后续轮次未命中头部代理/定时信封与无人值守 `<turn_presence>` 且含真实用户输入，该后续轮次照常判为 `author_kind = "human"`，绝不误杀真人在子会话里的当场拍板。
 
 ### Step 3：净荷提取（`clean_human_text`）、尾注整段截除与引用剥离
 对判定为 `human`（及需读取任务上下文的 `agent`）的消息按严格顺序执行清洗：

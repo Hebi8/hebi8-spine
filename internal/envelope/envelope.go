@@ -28,10 +28,16 @@ var (
 	// closing tag in a note must not turn later notes into human evidence.
 	reOpeningContext     = regexp.MustCompile(`(?is)^[\s\x{feff}]*<spine_context\b[^>]*>\s*\n.*?\n[ \t]*</spine_context>[ \t]*(?:\r?\n|$)`)
 	reSpineContext       = regexp.MustCompile(`(?is)<spine_context\b[^>]*>.*?</spine_context>`)
+	reOpeningTurnRecall  = regexp.MustCompile(`(?is)^[\s\x{feff}]*<spine_turn_recall\b[^>]*>\s*\n.*?\n[ \t]*</spine_turn_recall>[ \t]*(?:\r?\n|$)`)
+	reSpineTurnRecall    = regexp.MustCompile(`(?is)<spine_turn_recall\b[^>]*>.*?</spine_turn_recall>`)
 	reUserRequest        = regexp.MustCompile(`(?is)<USER_REQUEST\b[^>]*>(.*?)</USER_REQUEST>`)
+	reUserRequestTag     = regexp.MustCompile(`(?i)</?USER_REQUEST\b[^>]*>`)
 	reSystemBlock        = regexp.MustCompile(`(?is)<(?:SYSTEM_MESSAGE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b[^>]*>.*?</(?:SYSTEM_MESSAGE|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>`)
+	reTurnPresenceOpen   = regexp.MustCompile(`(?is)<turn_presence\b([^>]*?)>`)
+	reTurnPresenceClose  = regexp.MustCompile(`(?i)</turn_presence>`)
+	reTurnPresenceMode   = regexp.MustCompile(`(?i)\bmode\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>` + "`" + `]+))`)
 	reSystemIntroLine    = regexp.MustCompile(`(?im)^\s*The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*\n?`)
-	reSystemEnvelopeHead = regexp.MustCompile(`(?is)^(?:<system-reminder\b|<task-notification\b|<local-command-stdout\b|<context_handoff\b|<subagent_notification\b|<!--\s*handoff\b|This session is being continued from a previous conversation|Context rollover|Conversation compacted)`)
+	reSystemEnvelopeHead = regexp.MustCompile(`(?is)^(?:<system-reminder\b|<task-notification\b|<local-command-stdout\b|<context_handoff\b|<subagent_notification\b|<environment_context\b|<permissions instructions\b|<collaboration_mode\b|<app-context\b|# AGENTS\.md instructions for |<!--\s*handoff\b|This session is being continued from a previous conversation|Context rollover|Conversation compacted)`)
 	rePastedOrQuoteTag   = regexp.MustCompile(`(?is)<(?:pasted_content|message-quote)\b[^>]*>.*?</(?:pasted_content|message-quote)>`)
 	reSlashCmdTag        = regexp.MustCompile(`(?is)<(?:command-message|command-name|command-args|local-command-caveat)\b[^>]*>.*?</(?:command-message|command-name|command-args|local-command-caveat)>`)
 	reTimestampCue       = regexp.MustCompile(`\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}`)
@@ -61,6 +67,7 @@ type SessionResult struct {
 	Empty          bool
 	SkipQuiet      bool
 	SkipReason     string
+	DetectedWorker bool
 	ExtractedScope string
 	Messages       []CleanedMessage
 }
@@ -101,10 +108,13 @@ func ProcessSession(messages []source.RawMessage, cfg *config.Config, opts Sessi
 			}
 			if !checkedFirstUser && strings.EqualFold(m.Role, "user") &&
 				!strings.EqualFold(strings.TrimSpace(m.Kind), "meta") && strings.TrimSpace(m.Sidechain) == "" {
-				checkedFirstUser = true
 				if compiled.hasLeadingCompilerSentinel(m.Text) {
 					return SessionResult{SkipQuiet: true, SkipReason: "compiler_internal"}
 				}
+				if compiled.isSystem(trimEnvelopeSpace(compiled.stripBlocks(unwrapUserRequest(stripSpineContext(m.Text))))) {
+					continue
+				}
+				checkedFirstUser = true
 				break
 			}
 		}
@@ -130,6 +140,37 @@ func ProcessSession(messages []source.RawMessage, cfg *config.Config, opts Sessi
 
 	// Step 2 & 3: Per-turn independent classification and payload extraction.
 	cleaned := compiled.cleanMessages(messages)
+
+	// Session-head worker classification: explicit PersonaMode=="worker" or
+	// declarative WorkerFirstMessageRegex on the first real non-system user message.
+	detectedWorker := false
+	if isSessionHead {
+		firstRealIdx := -1
+		for i, cm := range cleaned {
+			if strings.EqualFold(cm.Raw.Role, "user") &&
+				!strings.EqualFold(strings.TrimSpace(cm.Raw.Kind), "meta") &&
+				strings.TrimSpace(cm.Raw.Sidechain) == "" &&
+				cm.AuthorKind != AuthorSystem {
+				firstRealIdx = i
+				break
+			}
+		}
+		isWorkerMode := strings.EqualFold(strings.TrimSpace(opts.PersonaMode), "worker")
+		workerMatched := false
+		if !isWorkerMode && firstRealIdx >= 0 && compiled.workerFirst != nil {
+			body := compiled.unwrappedTurn1ForWorkerMatch(cleaned[firstRealIdx].Raw.Text)
+			workerMatched = compiled.workerFirst.MatchString(body)
+		}
+		if isWorkerMode || workerMatched {
+			detectedWorker = true
+			if firstRealIdx >= 0 &&
+				cleaned[firstRealIdx].AuthorKind != AuthorSystem &&
+				cleaned[firstRealIdx].AuthorKind != AuthorSchedule {
+				cleaned[firstRealIdx].AuthorKind = AuthorAgent
+			}
+		}
+	}
+
 	extractedScope := ""
 	for _, cm := range cleaned {
 		if cm.ExtractedScope != "" {
@@ -139,6 +180,7 @@ func ProcessSession(messages []source.RawMessage, cfg *config.Config, opts Sessi
 	}
 
 	return SessionResult{
+		DetectedWorker: detectedWorker,
 		ExtractedScope: extractedScope,
 		Messages:       cleaned,
 	}
@@ -153,6 +195,7 @@ func CleanMessages(messages []source.RawMessage, rules config.EnvelopeRulesConfi
 type compiledRules struct {
 	agents, systems, prefixes, blocks []*regexp.Regexp
 	scheduled                         *regexp.Regexp
+	workerFirst                       *regexp.Regexp
 	suffixes, splits                  []string
 	scopes                            []compiledScopeRegex
 }
@@ -169,6 +212,9 @@ func compileRules(rules config.EnvelopeRulesConfig, scopes []config.ScopeExtract
 	}
 	if pat := strings.TrimSpace(rules.ScheduledFirstMessageRegex); pat != "" {
 		r.scheduled, _ = regexp.Compile(pat)
+	}
+	if pat := strings.TrimSpace(rules.WorkerFirstMessageRegex); pat != "" {
+		r.workerFirst, _ = regexp.Compile(pat)
 	}
 	return r
 }
@@ -219,15 +265,128 @@ func (r compiledRules) hasLeadingCompilerSentinel(raw string) bool {
 }
 
 func (r compiledRules) firstUserUnwrappedText(messages []source.RawMessage) string {
-	first := messages[0]
+	var fallback string
 	for _, m := range messages {
 		if strings.EqualFold(m.Role, "user") &&
 			!strings.EqualFold(strings.TrimSpace(m.Kind), "meta") && strings.TrimSpace(m.Sidechain) == "" {
-			first = m
-			break
+			text := trimEnvelopeSpace(r.stripBlocks(unwrapUserRequest(stripSpineContext(m.Text))))
+			if !r.isSystem(text) {
+				return text
+			}
+			if fallback == "" {
+				fallback = text
+			}
 		}
 	}
-	return trimEnvelopeSpace(r.stripBlocks(unwrapUserRequest(stripSpineContext(first.Text))))
+	if fallback != "" {
+		return fallback
+	}
+	return trimEnvelopeSpace(r.stripBlocks(unwrapUserRequest(stripSpineContext(messages[0].Text))))
+}
+
+func (r compiledRules) unwrappedTurn1ForWorkerMatch(raw string) string {
+	noSpine := stripSpineContext(raw)
+	noSys := stripTurnPresenceBlocks(
+		reSystemBlock.ReplaceAllString(
+			reSystemIntroLine.ReplaceAllString(noSpine, ""),
+			"",
+		),
+	)
+	return trimEnvelopeSpace(reUserRequestTag.ReplaceAllString(noSys, "\n"))
+}
+
+type turnPresenceSpan struct {
+	start, end int
+	attrs      string
+}
+
+func findTurnPresenceSpans(s string) []turnPresenceSpan {
+	opens := reTurnPresenceOpen.FindAllStringSubmatchIndex(s, -1)
+	if len(opens) == 0 {
+		return nil
+	}
+	closes := reTurnPresenceClose.FindAllStringIndex(s, -1)
+	var spans []turnPresenceSpan
+	openIdx := 0
+	closeIdx := 0
+	for openIdx < len(opens) {
+		o := opens[openIdx]
+		attrs := s[o[2]:o[3]]
+		if trimmed := strings.TrimSpace(attrs); strings.HasSuffix(trimmed, "/") {
+			spans = append(spans, turnPresenceSpan{
+				start: o[0],
+				end:   o[1],
+				attrs: strings.TrimSuffix(trimmed, "/"),
+			})
+			openIdx++
+			continue
+		}
+		for closeIdx < len(closes) && closes[closeIdx][0] < o[1] {
+			closeIdx++
+		}
+		if closeIdx >= len(closes) {
+			break
+		}
+		c := closes[closeIdx]
+		// Pair each </turn_presence> with the nearest preceding non-self-closing opening tag
+		// so an unclosed prose mention like `<turn_presence mode="unattended">` never swallows
+		// user text up to a later real <turn_presence> block.
+		best := o
+		for openIdx+1 < len(opens) && opens[openIdx+1][0] < c[0] {
+			nxt := opens[openIdx+1]
+			if strings.HasSuffix(strings.TrimSpace(s[nxt[2]:nxt[3]]), "/") {
+				openIdx++
+				continue
+			}
+			best = nxt
+			openIdx++
+		}
+		spans = append(spans, turnPresenceSpan{
+			start: best[0],
+			end:   c[1],
+			attrs: s[best[2]:best[3]],
+		})
+		openIdx++
+		closeIdx++
+	}
+	return spans
+}
+
+func stripTurnPresenceBlocks(s string) string {
+	spans := findTurnPresenceSpans(s)
+	if len(spans) == 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	pos := 0
+	for _, sp := range spans {
+		if sp.start > pos {
+			b.WriteString(s[pos:sp.start])
+		}
+		pos = sp.end
+	}
+	if pos < len(s) {
+		b.WriteString(s[pos:])
+	}
+	return b.String()
+}
+
+func lastTurnPresenceMode(text string) string {
+	spans := findTurnPresenceSpans(text)
+	if len(spans) == 0 {
+		return ""
+	}
+	m := reTurnPresenceMode.FindStringSubmatch(spans[len(spans)-1].attrs)
+	if m == nil {
+		return ""
+	}
+	for _, g := range m[1:] {
+		if g != "" {
+			return strings.TrimSpace(g)
+		}
+	}
+	return ""
 }
 
 func trimEnvelopeSpace(text string) string {
@@ -238,6 +397,7 @@ func (r compiledRules) stripBlocks(text string) string {
 	// The intro itself mentions the opening tag. Remove it before matching paired tags.
 	text = reSystemIntroLine.ReplaceAllString(text, "")
 	text = reSystemBlock.ReplaceAllString(text, "")
+	text = stripTurnPresenceBlocks(text)
 	for _, re := range r.blocks {
 		// Match anchored blocks at the head but keep indentation for the split check.
 		head := strings.TrimLeft(text, " \t\r\n\ufeff")
@@ -259,10 +419,19 @@ func (r compiledRules) isSystem(text string) bool {
 }
 
 func stripSpineContext(s string) string {
-	if head := reOpeningContext.FindStringIndex(s); head != nil {
-		s = s[head[1]:]
+	for {
+		if head := reOpeningContext.FindStringIndex(s); head != nil {
+			s = s[head[1]:]
+			continue
+		}
+		if head := reOpeningTurnRecall.FindStringIndex(s); head != nil {
+			s = s[head[1]:]
+			continue
+		}
+		break
 	}
-	return reSpineContext.ReplaceAllString(s, "")
+	s = reSpineContext.ReplaceAllString(s, "")
+	return reSpineTurnRecall.ReplaceAllString(s, "")
 }
 
 func unwrapUserRequest(s string) string {
@@ -315,8 +484,22 @@ func (r compiledRules) cleanSingleMessage(m source.RawMessage) CleanedMessage {
 		return cm
 	}
 
+	// Detect <turn_presence mode="..."> on the active turn before stripping system blocks.
+	unwrapped := unwrapUserRequest(noSpine)
+	presenceSource := unwrapped
+	if len(r.splits) > 0 {
+		if _, rawActive, split := splitActiveTurn(unwrapped, r.splits); split {
+			presenceSource = rawActive
+		}
+	}
+	presenceMode := lastTurnPresenceMode(presenceSource)
+	if presenceMode == "" && unwrapped != noSpine {
+		presenceMode = lastTurnPresenceMode(reUserRequest.ReplaceAllString(noSpine, ""))
+	}
+	unattendedPresence := strings.EqualFold(presenceMode, "unattended") || strings.EqualFold(presenceMode, "subscribed_wakeup")
+
 	// A system summary may quote a turn boundary and a human reply.
-	body := r.stripBlocks(unwrapUserRequest(noSpine))
+	body := r.stripBlocks(unwrapped)
 	outer := trimEnvelopeSpace(body)
 	if r.isSystem(outer) {
 		cm.AuthorKind = AuthorSystem
@@ -359,6 +542,9 @@ func (r compiledRules) cleanSingleMessage(m source.RawMessage) CleanedMessage {
 	if cm.AuthorKind == AuthorHuman && cleaned == "" {
 		cm.AuthorKind = AuthorSystem
 		return cm
+	}
+	if cm.AuthorKind == AuthorHuman && unattendedPresence {
+		cm.AuthorKind = AuthorAgent
 	}
 	cleanText, quoted := splitQuotedContext(cleaned)
 	cm.CleanText = cleanText
