@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
@@ -16,13 +17,14 @@ import (
 const mcpBackbindTimeoutMs = 6 * 3600 * 1000 // measured from Hub receipt
 
 type stage0Stats struct {
-	Applied    int
-	Rejected   int
-	Deferred   int
-	Rebound    int
-	Backbound  int
-	Expired    bool
-	StateDirty bool
+	Applied       int
+	Rejected      int
+	Deferred      int
+	Rebound       int
+	Backbound     int
+	Expired       bool
+	StateDirty    bool
+	SeenOutboxOps map[string]struct{}
 }
 
 // runStage0 consumes inbox/*.json and local outbox.jsonl in deterministic order,
@@ -61,10 +63,12 @@ func runStage0(
 	if err != nil {
 		return st, fmt.Errorf("read local outbox: %w", err)
 	}
+	st.SeenOutboxOps = make(map[string]struct{}, len(localOps))
 	for _, op := range localOps {
 		if op.OpID == "" {
 			continue
 		}
+		st.SeenOutboxOps[op.OpID] = struct{}{}
 		if _, exists := byOpID[op.OpID]; exists {
 			continue
 		}
@@ -246,11 +250,4 @@ func runStage0(
 
 func isDeferredMCPKind(op outbox.Op) bool { return op.Origin == outbox.OriginMCP }
 
-func containsString(list []string, target string) bool {
-	for _, s := range list {
-		if s == target {
-			return true
-		}
-	}
-	return false
-}
+func containsString(list []string, target string) bool { return slices.Contains(list, target) }

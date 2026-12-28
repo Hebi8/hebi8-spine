@@ -17,33 +17,36 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/schema"
+	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 	"github.com/Hebi8/hebi8-spine/internal/store"
 )
 
-func newTestPaths(t *testing.T) config.Paths {
+func openInitWriter(t *testing.T, rootMD string, nowMs int64) (context.Context, config.Paths, *config.Config, *store.Writer) {
 	t.Helper()
+	ctx := t.Context()
 	base := t.TempDir()
-	return config.Paths{
-		ConfigDir: filepath.Join(base, "config"),
-		DataDir:   filepath.Join(base, "data"),
-		CacheDir:  filepath.Join(base, "cache"),
-	}
-}
-
-func TestSchema14Tables7TriggersAndRootImmutability(t *testing.T) {
-	ctx := context.Background()
-	paths := newTestPaths(t)
+	paths := config.Paths{ConfigDir: filepath.Join(base, "config"), DataDir: filepath.Join(base, "data"), CacheDir: filepath.Join(base, "cache")}
 	cfg := config.DefaultConfig(config.ProfileCompanion)
-
 	w, err := store.OpenWriter(ctx, paths)
 	if err != nil {
 		t.Fatalf("OpenWriter: %v", err)
 	}
-	defer w.Close()
-
-	if err := w.Init(ctx, cfg, "在每一次真实的碰撞里长出自己的判断。", 1796382000000); err != nil {
+	t.Cleanup(func() { _ = w.Close() })
+	if err := w.Init(ctx, cfg, rootMD, nowMs); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
+	return ctx, paths, cfg, w
+}
+
+func mustNoErr(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSchema14Tables7TriggersAndRootImmutability(t *testing.T) {
+	ctx, _, _, w := openInitWriter(t, "在每一次真实的碰撞里长出自己的判断。", 1796382000000)
 
 	// Verify secure_delete PRAGMA is enabled via WriterDSN.
 	var sd int
@@ -53,9 +56,7 @@ func TestSchema14Tables7TriggersAndRootImmutability(t *testing.T) {
 
 	// Verify exact 14 tables and 0 virtual tables.
 	rows, err := w.DB().QueryContext(ctx, `SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name`)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	var gotTables []string
 	for rows.Next() {
 		var name, sqlStr string
@@ -76,9 +77,7 @@ func TestSchema14Tables7TriggersAndRootImmutability(t *testing.T) {
 
 	// Verify exact 7 constitutional triggers.
 	tRows, err := w.DB().QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='trigger' ORDER BY name`)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	var gotTriggers []string
 	for tRows.Next() {
 		var name string
@@ -110,102 +109,42 @@ func TestSchema14Tables7TriggersAndRootImmutability(t *testing.T) {
 }
 
 func TestAllColumnsImmutabilityReflection(t *testing.T) {
-	ctx := context.Background()
-	paths := newTestPaths(t)
-	cfg := config.DefaultConfig(config.ProfileCompanion)
-
-	w, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	if err := w.Init(ctx, cfg, "", 1796382000000); err != nil {
-		t.Fatal(err)
-	}
+	ctx, _, cfg, w := openInitWriter(t, "", 1796382000000)
 
 	// Seed one trunk_nodes row and two event_notes rows (one as supersedes target).
 	tx, err := w.DB().BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	tnID, err := store.InsertTrunkNode(ctx, tx, cfg, store.TrunkNodeInput{
-		ID:          "t_20261204_01",
-		Level:       0,
-		Kind:        "entry",
-		Domain:      "work",
-		DayLocal:    "2026-12-04",
-		OccurredAt:  1796382000000,
-		SummaryText: "完成核心数据结构设计",
-		Anchors:     []string{"h8c://desk/claude-code:abc#id1"},
-		AuthorModel: "test-model",
-		CreatedAt:   1796382000000,
+		ID: "t_20261204_01", Level: 0, Kind: "entry", Domain: "work", DayLocal: "2026-12-04",
+		OccurredAt: 1796382000000, SummaryText: "完成核心数据结构设计",
+		Anchors: []string{"h8c://desk/claude-code:abc#id1"}, AuthorModel: "test-model", CreatedAt: 1796382000000,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	n0ID, err := store.InsertEventNote(ctx, tx, cfg, store.EventNoteInput{
-		ID:              "n_20261203_000001",
-		OccurredAt:      1796300000000,
-		Scope:           "repo:acme/sync-bus",
-		Domain:          "work",
-		Kind:            "decision",
-		StatusTag:       "decided",
-		ActorKind:       "human",
-		Title:           "旧方案",
-		Decision:        "旧决策文本",
-		Anchors:         []string{"h8c://desk/claude-code:abc#id2"},
-		AuthorityAnchor: "h8c://desk/claude-code:abc#id2",
+		ID: "n_20261203_000001", OccurredAt: 1796300000000, Scope: "repo:acme/sync-bus", Domain: "work",
+		Kind: "decision", StatusTag: "decided", ActorKind: "human", Title: "旧方案", Decision: "旧决策文本",
+		Anchors: []string{"h8c://desk/claude-code:abc#id2"}, AuthorityAnchor: "h8c://desk/claude-code:abc#id2",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	n1ID, err := store.InsertEventNote(ctx, tx, cfg, store.EventNoteInput{
-		ID:              "n_20261204_000002",
-		OccurredAt:      1796382000000,
-		Scope:           "repo:acme/sync-bus",
-		Domain:          "work",
-		Kind:            "decision",
-		StatusTag:       "decided",
-		ActorKind:       "human",
-		NodeID:          "desk",
-		AuthorModel:     "test-model",
-		Title:           "新方案",
-		Decision:        "新决策文本",
-		TechWhy:         "单写者更稳",
-		HumanQuote:      "就按这个做",
-		Premise:         "单机和多机通用",
-		PainSummary:     "锁竞争",
-		FrictionScore:   1.5,
-		Anchors:         []string{"h8c://desk/claude-code:abc#id3"},
-		AuthorityAnchor: "h8c://desk/claude-code:abc#id3",
-		SupersedesID:    n0ID,
+		ID: "n_20261204_000002", OccurredAt: 1796382000000, Scope: "repo:acme/sync-bus", Domain: "work",
+		Kind: "decision", StatusTag: "decided", ActorKind: "human", NodeID: "desk", AuthorModel: "test-model",
+		Title: "新方案", Decision: "新决策文本", TechWhy: "单写者更稳", HumanQuote: "就按这个做",
+		Premise: "单机和多机通用", PainSummary: "锁竞争", FrictionScore: 1.5,
+		Anchors: []string{"h8c://desk/claude-code:abc#id3"}, AuthorityAnchor: "h8c://desk/claude-code:abc#id3", SupersedesID: n0ID,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
 
 	// ---- Reflection test 1: trunk_nodes ----
 	trunkMut := map[string]any{
-		"id":               "t_changed",
-		"level":            1,
-		"kind":             "fold",
-		"domain":           "life",
-		"day_local":        "2026-12-05",
-		"occurred_at":      1796400000000,
-		"covers_from":      "2026-12-01",
-		"covers_to":        "2026-12-05",
-		"summary_text":     "被篡改的主干",
-		"anchors_json":     `["h8c://desk/claude-code:other#id9"]`,
-		"covered_ids_json": `["n_20261204_000002"]`,
-		"pinned":           1,
-		"folded_into":      "f_202612",
-		"superseded_by":    "t_20261204_02",
-		"redacted":         1, // Changing only redacted without erasing text must fail!
-		"author_model":     "evil-model",
-		"created_at":       1796400000000,
+		"id": "t_changed", "level": 1, "kind": "fold", "domain": "life", "day_local": "2026-12-05",
+		"occurred_at": 1796400000000, "covers_from": "2026-12-01", "covers_to": "2026-12-05",
+		"summary_text": "被篡改的主干", "anchors_json": `["h8c://desk/claude-code:other#id9"]`,
+		"covered_ids_json": `["n_20261204_000002"]`, "pinned": 1, "folded_into": "f_202612",
+		"superseded_by": "t_20261204_02", "redacted": 1, "author_model": "evil-model", "created_at": 1796400000000,
 	}
 	verifyAllColumns(t, ctx, w.DB(), "trunk_nodes", tnID, schema.TrunkNodesSpec, trunkMut, []string{"pinned", "folded_into", "superseded_by"})
 
@@ -238,30 +177,13 @@ INSERT INTO trunk_nodes (
 
 	// ---- Reflection test 2: event_notes ----
 	noteMut := map[string]any{
-		"id":               "n_changed",
-		"occurred_at":      1796400000000,
-		"day_local":        "2026-12-05",
-		"sealed_at":        1796400000000,
-		"scope":            "repo:acme/other",
-		"domain":           "life",
-		"kind":             "pitfall",
-		"status_tag":       "proposed_unconfirmed",
-		"actor_kind":       "worker",
-		"node_id":          "other-node",
-		"author_model":     "evil-model",
-		"title":            "篡改标题",
-		"decision":         "篡改决定",
-		"tech_why":         "篡改理由",
-		"human_quote":      "篡改原话",
-		"premise":          "篡改前提",
-		"pain_summary":     "篡改痛觉",
-		"friction_score":   3.0,
-		"anchors_json":     `["h8c://desk/claude-code:other#id9"]`,
-		"authority_anchor": "h8c://desk/claude-code:other#id9",
-		"supersedes_id":    nil,
-		"retracted":        1,
-		"retracted_reason": "手工撤回测试",
-		"redacted":         1, // Changing only redacted without erasing text must fail!
+		"id": "n_changed", "occurred_at": 1796400000000, "day_local": "2026-12-05", "sealed_at": 1796400000000,
+		"scope": "repo:acme/other", "domain": "life", "kind": "pitfall", "status_tag": "proposed_unconfirmed",
+		"actor_kind": "worker", "node_id": "other-node", "author_model": "evil-model", "title": "篡改标题",
+		"decision": "篡改决定", "tech_why": "篡改理由", "human_quote": "篡改原话", "premise": "篡改前提",
+		"pain_summary": "篡改痛觉", "friction_score": 3.0, "anchors_json": `["h8c://desk/claude-code:other#id9"]`,
+		"authority_anchor": "h8c://desk/claude-code:other#id9", "supersedes_id": nil, "retracted": 1,
+		"retracted_reason": "手工撤回测试", "redacted": 1,
 	}
 	verifyAllColumns(t, ctx, w.DB(), "event_notes", n1ID, schema.EventNotesSpec, noteMut, []string{"retracted", "retracted_reason"})
 
@@ -311,9 +233,7 @@ INSERT INTO event_notes (
 func verifyAllColumns(t *testing.T, ctx context.Context, db *sql.DB, table, rowID string, spec schema.ImmutabilitySpec, mutations map[string]any, allowedInNormal []string) {
 	t.Helper()
 	rows, err := db.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s);", table))
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	var cols []string
 	for rows.Next() {
 		var cid int
@@ -357,18 +277,7 @@ func verifyAllColumns(t *testing.T, ctx context.Context, db *sql.DB, table, rowI
 }
 
 func TestSlotRulesMonotonicAndSameMsRetirePrecedence(t *testing.T) {
-	ctx := context.Background()
-	paths := newTestPaths(t)
-	cfg := config.DefaultConfig(config.ProfileCompanion)
-
-	w, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	if err := w.Init(ctx, cfg, "", 1796382000000); err != nil {
-		t.Fatal(err)
-	}
+	ctx, _, cfg, w := openInitWriter(t, "", 1796382000000)
 
 	execTx := func(fn func(*sql.Tx) error) error {
 		tx, err := w.DB().BeginTx(ctx, nil)
@@ -382,67 +291,32 @@ func TestSlotRulesMonotonicAndSameMsRetirePrecedence(t *testing.T) {
 		return tx.Commit()
 	}
 
-	// 1. Insert A at t=1000
-	if err := execTx(func(tx *sql.Tx) error {
-		applied, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
-			SlotKey: "rl:no-push", Domain: "work", Category: "redline", ScopeFilter: "*",
-			Statement: "Rule A", AuthorityAnchor: "cli://desk@t1000", DecidedAt: 1000,
-		})
-		if err != nil || !applied {
-			return fmt.Errorf("expected insert A applied=true, got %v err=%v", applied, err)
+	for _, step := range []struct {
+		stmt, anchor string
+		at           int64
+		wantApplied  bool
+	}{
+		{"Rule A", "cli://desk@t1000", 1000, true},
+		{"Rule B", "cli://desk@t2000", 2000, true},
+		{"Rule B", "cli://desk@t2500", 2500, true},
+		{"Stale Rule", "cli://desk@t1500", 1500, false},
+	} {
+		if err := execTx(func(tx *sql.Tx) error {
+			applied, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
+				SlotKey: "rl:no-push", Domain: "work", Category: "redline", ScopeFilter: "*",
+				Statement: step.stmt, AuthorityAnchor: step.anchor, DecidedAt: step.at,
+			})
+			if err != nil || applied != step.wantApplied {
+				return fmt.Errorf("step %q@%d: applied=%v want=%v err=%v", step.stmt, step.at, applied, step.wantApplied, err)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	// 2. Update to B at t=2000 -> previous_statement becomes "Rule A"
-	if err := execTx(func(tx *sql.Tx) error {
-		applied, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
-			SlotKey: "rl:no-push", Domain: "work", Category: "redline", ScopeFilter: "*",
-			Statement: "Rule B", AuthorityAnchor: "cli://desk@t2000", DecidedAt: 2000,
-		})
-		if err != nil || !applied {
-			return fmt.Errorf("expected update B applied=true, got %v err=%v", applied, err)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-
-	// 3. Replay identical B at t=2500 -> previous_statement MUST stay "Rule A"
-	if err := execTx(func(tx *sql.Tx) error {
-		applied, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
-			SlotKey: "rl:no-push", Domain: "work", Category: "redline", ScopeFilter: "*",
-			Statement: "Rule B", AuthorityAnchor: "cli://desk@t2500", DecidedAt: 2500,
-		})
-		if err != nil || !applied {
-			return fmt.Errorf("expected replay B applied=true, got %v err=%v", applied, err)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
 	}
 	var stmt, prev string
-	if err := w.DB().QueryRowContext(ctx, `SELECT statement, COALESCE(previous_statement,'') FROM slot_rules WHERE slot_key='rl:no-push'`).Scan(&stmt, &prev); err != nil {
-		t.Fatal(err)
-	}
-	if stmt != "Rule B" || prev != "Rule A" {
-		t.Fatalf("after replay: got stmt=%q prev=%q, want B / A", stmt, prev)
-	}
-
-	// 4. Stale decided_at=1500 is skipped (applied=false)
-	if err := execTx(func(tx *sql.Tx) error {
-		applied, err := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
-			SlotKey: "rl:no-push", Domain: "work", Category: "redline", ScopeFilter: "*",
-			Statement: "Stale Rule", AuthorityAnchor: "cli://desk@t1500", DecidedAt: 1500,
-		})
-		if err != nil || applied {
-			return fmt.Errorf("stale upsert should return applied=false, got %v err=%v", applied, err)
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	if err := w.DB().QueryRowContext(ctx, `SELECT statement, COALESCE(previous_statement,'') FROM slot_rules WHERE slot_key='rl:no-push'`).Scan(&stmt, &prev); err != nil || stmt != "Rule B" || prev != "Rule A" {
+		t.Fatalf("after replay: got stmt=%q prev=%q err=%v", stmt, prev, err)
 	}
 
 	// 5. Retract at t=2500 (same ms) -> active=0; replaying Rule B at t=2500 MUST NOT revive it!
@@ -492,18 +366,7 @@ func TestSlotRulesMonotonicAndSameMsRetirePrecedence(t *testing.T) {
 }
 
 func TestRedactionCascadeAndZeroPlaintextSnapshotExport(t *testing.T) {
-	ctx := context.Background()
-	paths := newTestPaths(t)
-	cfg := config.DefaultConfig(config.ProfileCompanion)
-
-	w, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	if err := w.Init(ctx, cfg, "保持清晰与真实。", 1796382000000); err != nil {
-		t.Fatal(err)
-	}
+	ctx, paths, cfg, w := openInitWriter(t, "保持清晰与真实。", 1796382000000)
 
 	const (
 		secretNoteTitle   = "UNIQUE_SENSITIVE_TITLE_9911"
@@ -521,77 +384,33 @@ func TestRedactionCascadeAndZeroPlaintextSnapshotExport(t *testing.T) {
 	)
 
 	tx, err := w.DB().BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Seed forgotten note + retracted_reason
+	mustNoErr(t, err)
 	noteID, err := store.InsertEventNote(ctx, tx, cfg, store.EventNoteInput{
-		ID:              "n_20261204_forgot1",
-		OccurredAt:      1796382000000,
-		Scope:           "workspace:notes",
-		Domain:          "life",
-		Kind:            "decision",
-		StatusTag:       "decided",
-		ActorKind:       "human",
-		Title:           secretNoteTitle,
-		Decision:        secretNoteDec,
-		HumanQuote:      secretNoteQuote,
-		Anchors:         []string{forgottenAnchor},
-		AuthorityAnchor: forgottenAnchor,
+		ID: "n_20261204_forgot1", OccurredAt: 1796382000000, Scope: "workspace:notes", Domain: "life",
+		Kind: "decision", StatusTag: "decided", ActorKind: "human", Title: secretNoteTitle,
+		Decision: secretNoteDec, HumanQuote: secretNoteQuote, Anchors: []string{forgottenAnchor}, AuthorityAnchor: forgottenAnchor,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	if _, err := store.RetractEventNote(ctx, tx, cfg, noteID, secretRetractWhy); err != nil {
 		t.Fatal(err)
 	}
-
-	// Seed L0 (forgotten), L0 (innocent sibling), and L1 covering both!
 	l0Forgot, err := store.InsertTrunkNode(ctx, tx, cfg, store.TrunkNodeInput{
-		ID:          "t_20261204_fg",
-		Level:       0,
-		Kind:        "entry",
-		Domain:      "life",
-		DayLocal:    "2026-12-04",
-		OccurredAt:  1796382000000,
-		SummaryText: secretTrunkText,
-		Anchors:     []string{forgottenAnchor},
-		CoveredIDs:  []string{noteID},
-		Pinned:      true,
-		AuthorModel: "m",
+		ID: "t_20261204_fg", Level: 0, Kind: "entry", Domain: "life", DayLocal: "2026-12-04",
+		OccurredAt: 1796382000000, SummaryText: secretTrunkText, Anchors: []string{forgottenAnchor},
+		CoveredIDs: []string{noteID}, Pinned: true, AuthorModel: "m",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	l0Innocent, err := store.InsertTrunkNode(ctx, tx, cfg, store.TrunkNodeInput{
-		ID:          "t_20261203_ok",
-		Level:       0,
-		Kind:        "entry",
-		Domain:      "life",
-		DayLocal:    "2026-12-03",
-		OccurredAt:  1796300000000,
-		SummaryText: "无辜兄弟日主干节点",
-		Anchors:     []string{innocentAnchor},
-		AuthorModel: "m",
+		ID: "t_20261203_ok", Level: 0, Kind: "entry", Domain: "life", DayLocal: "2026-12-03",
+		OccurredAt: 1796300000000, SummaryText: "无辜兄弟日主干节点", Anchors: []string{innocentAnchor}, AuthorModel: "m",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	l1ID, err := store.InsertTrunkNode(ctx, tx, cfg, store.TrunkNodeInput{
-		ID:          "f_20261204_w1",
-		Level:       1,
-		Kind:        "fold",
-		Domain:      "life",
-		DayLocal:    "2026-12-04",
-		OccurredAt:  1796383000000,
-		SummaryText: "周折包含 " + secretTrunkText,
-		Anchors:     []string{innocentAnchor},
-		CoveredIDs:  []string{l0Forgot, l0Innocent},
-		AuthorModel: "m",
+		ID: "f_20261204_w1", Level: 1, Kind: "fold", Domain: "life", DayLocal: "2026-12-04",
+		OccurredAt: 1796383000000, SummaryText: "周折包含 " + secretTrunkText, Anchors: []string{innocentAnchor},
+		CoveredIDs: []string{l0Forgot, l0Innocent}, AuthorModel: "m",
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	if _, err := tx.ExecContext(ctx, `UPDATE trunk_nodes SET folded_into = ? WHERE id IN (?, ?)`, l1ID, l0Forgot, l0Innocent); err != nil {
 		t.Fatal(err)
 	}
@@ -685,9 +504,7 @@ func TestRedactionCascadeAndZeroPlaintextSnapshotExport(t *testing.T) {
 
 	// Verify latest.meta.json matches returned meta and latest.db.zst decompresses cleanly to snapshot.db.
 	metaBytes, err := os.ReadFile(paths.LatestSnapshotMeta())
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	var diskMeta store.SnapshotMeta
 	if err := json.Unmarshal(metaBytes, &diskMeta); err != nil {
 		t.Fatal(err)
@@ -697,17 +514,11 @@ func TestRedactionCascadeAndZeroPlaintextSnapshotExport(t *testing.T) {
 	}
 
 	rawSnap, err := os.ReadFile(paths.SnapshotDB())
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	zstBytes, err := os.ReadFile(paths.LatestSnapshotZst())
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	dec, err := zstd.NewReader(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	defer dec.Close()
 	decompressed, err := dec.DecodeAll(zstBytes, nil)
 	if err != nil {
@@ -719,19 +530,9 @@ func TestRedactionCascadeAndZeroPlaintextSnapshotExport(t *testing.T) {
 
 	// Raw byte scan on exported snapshot.db: ZERO occurrences of sensitive plaintext or dropped internal tables!
 	forbiddenPlaintexts := []string{
-		secretNoteTitle,
-		secretNoteDec,
-		secretNoteQuote,
-		secretRetractWhy,
-		secretTrunkText,
-		secretRuleText,
-		secretPropText,
-		secretWorkText,
-		secretInternalTxt,
-		forgottenSessKey,
-		"core_diffs",
-		"session_bindings",
-		"tombstones",
+		secretNoteTitle, secretNoteDec, secretNoteQuote, secretRetractWhy, secretTrunkText,
+		secretRuleText, secretPropText, secretWorkText, secretInternalTxt, forgottenSessKey,
+		"core_diffs", "session_bindings", "tombstones",
 	}
 	for _, needle := range forbiddenPlaintexts {
 		if bytes.Contains(rawSnap, []byte(needle)) {
@@ -741,22 +542,10 @@ func TestRedactionCascadeAndZeroPlaintextSnapshotExport(t *testing.T) {
 }
 
 func TestTombstoneRejectionAndCLINoteProtection(t *testing.T) {
-	paths := newTestPaths(t)
-	cfg := config.DefaultConfig(config.ProfileCompanion)
-	ctx := t.Context()
-	w, err := store.OpenWriter(ctx, paths)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	if err := w.Init(ctx, cfg, "", 100); err != nil {
-		t.Fatal(err)
-	}
+	ctx, _, cfg, w := openInitWriter(t, "", 100)
 
 	tx, err := w.DB().BeginTx(ctx, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	if _, err := tx.ExecContext(ctx, `INSERT INTO tombstones (source_anchor, reason, created_at) VALUES (?, ?, ?)`,
 		"h8c://desk/webchat:gemini:gone", "forget", 100); err != nil {
 		t.Fatal(err)
@@ -789,9 +578,7 @@ VALUES
  ('n_cli_decided', 'workspace:general', 'work', 'human', 'decision', 'decided', 'CLI Decided', 'd', '["h8c://desk/webchat:gemini:live#id1","cli://desk@t100"]', 'cli://desk@t100', 100, '2026-12-24', 100, 0, 0),
  ('n_cli_obs', 'workspace:general', 'work', 'human', 'exploration', 'proposed_unconfirmed', 'CLI Obs', 'd', '["h8c://desk/webchat:gemini:live#id2","cli://desk@t200"]', '', 200, '2026-12-24', 200, 0, 0),
  ('n_sess', 'workspace:general', 'work', 'human', 'exploration', 'proposed_unconfirmed', 'Session Note', 'd', '["h8c://desk/webchat:gemini:live#id3"]', '', 300, '2026-12-24', 300, 0, 0);`)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustNoErr(t, err)
 	if err := store.RetractUnreferencedSessionNotes(ctx, tx, []string{prefix}, "rewrite"); err != nil {
 		t.Fatal(err)
 	}
@@ -812,4 +599,158 @@ VALUES
 	check("n_cli_decided", 0)
 	check("n_cli_obs", 0)
 	check("n_sess", 1)
+}
+
+func TestSlotRulePrevRedactionAndCoreSnapshotSanitization(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := spinetest.NewEnv(t, spinetest.WithNowMs(1_700_000_000_000))
+	cfg := env.Config
+	const (
+		anchorOld = "h8c://n1/claude-code:sess-old#id1"
+		anchorNew = "h8c://n1/claude-code:sess-new#id2"
+		slotKey   = "pref:editor"
+		noteID    = "n_20261201_abc123"
+		cleanCore = "Clean baseline rule."
+		dirtyCore = "Clean baseline rule.\nDerived claim [note://" + noteID + "]."
+	)
+	env.Seed(func(tx *sql.Tx) {
+		for _, in := range []store.SlotRuleInput{
+			{SlotKey: slotKey, Domain: "work", Category: "preference", Statement: "use vim", Premise: "old", AuthorityAnchor: anchorOld, DecidedAt: 1000},
+			{SlotKey: slotKey, Domain: "work", Category: "preference", Statement: "use neovim", Premise: "new", AuthorityAnchor: anchorNew, DecidedAt: 2000},
+		} {
+			if ok, err := store.UpsertSlotRule(ctx, tx, cfg, in); err != nil || !ok {
+				t.Fatalf("seed slot: ok=%v err=%v", ok, err)
+			}
+		}
+		if _, err := store.InsertEventNote(ctx, tx, cfg, store.EventNoteInput{
+			ID: noteID, OccurredAt: 1000, DayLocal: "2026-12-01", Scope: "workspace:general",
+			Domain: "work", Kind: "decision", StatusTag: "decided", ActorKind: "human",
+			NodeID: "n1", Title: "Secret note", Decision: "Keep local",
+			Anchors: []string{anchorOld}, AuthorityAnchor: anchorOld,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"self.md", "counterpart.md"} {
+			if _, err := store.UpsertCoreFile(ctx, tx, cfg, name, dirtyCore, []string{"cli://desk@t1500"}, "human", 1500); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	// 1. Redacting sess-old clears previous_statement, deletes historical core_diffs citing note://, AND taints both core_files.
+	env.WithWriter(func(w *store.Writer) {
+		tx, err := w.DB().BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		rep, err := store.RedactByAnchors(ctx, tx, []store.RedactionSource{{NodeID: "n1", SessionKey: "claude-code:sess-old", Reason: "forget"}}, 3000)
+		if err != nil || rep.RulesRedacted != 1 || rep.CoreDiffsDeleted != 2 || len(rep.CoreWarnings) != 2 {
+			t.Fatalf("unexpected redact report: %+v err=%v", rep, err)
+		}
+		if _, err := store.UpsertCoreFile(ctx, tx, cfg, "self.md", dirtyCore, []string{"cli://desk@t2"}, "human", 3100); err == nil {
+			t.Fatal("expected UpsertCoreFile to reject redacted note reference in content")
+		}
+		if _, err := store.UpsertCoreFile(ctx, tx, cfg, "self.md", cleanCore, []string{"cli://desk@t2", "note://" + noteID}, "human", 3101); err == nil {
+			t.Fatal("expected UpsertCoreFile to reject redacted note reference in evidenceAnchors")
+		}
+		if _, err := store.UpsertCoreFile(ctx, tx, cfg, "self.md", cleanCore, []string{"cli://desk@t2"}, "stage2-model", 3102); err == nil {
+			t.Fatal("expected UpsertCoreFile to block automated edit while core_taint is active")
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		var active int
+		var stmt string
+		var prevStmt sql.NullString
+		if err := w.DB().QueryRowContext(ctx, `SELECT active, statement, previous_statement FROM slot_rules WHERE slot_key = ?`, slotKey).Scan(&active, &stmt, &prevStmt); err != nil || active != 1 || stmt != "use neovim" || prevStmt.Valid {
+			t.Fatalf("unexpected rule after prev redact: active=%d stmt=%q prev=%v err=%v", active, stmt, prevStmt, err)
+		}
+		// 2. Full-redact sess-new and re-upsert; '[redacted]' sentinel must stay out of previous_statement, then update once more to exercise internal meta strip.
+		tx2, err := w.DB().BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx2.Rollback()
+		if _, err := store.RedactByAnchors(ctx, tx2, []store.RedactionSource{{NodeID: "n1", SessionKey: "claude-code:sess-new", Reason: "forget"}}, 4000); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.UpsertSlotRule(ctx, tx2, cfg, store.SlotRuleInput{SlotKey: slotKey, Domain: "work", Category: "preference", Statement: "use helix", AuthorityAnchor: "cli://desk@t1", DecidedAt: 5000}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx2.QueryRowContext(ctx, `SELECT active, statement, previous_statement FROM slot_rules WHERE slot_key = ?`, slotKey).Scan(&active, &stmt, &prevStmt); err != nil || active != 1 || stmt != "use helix" || prevStmt.Valid {
+			t.Fatalf("redacted sentinel leaked into previous_statement: active=%d stmt=%q prev=%v err=%v", active, stmt, prevStmt, err)
+		}
+		if _, err := store.UpsertSlotRule(ctx, tx2, cfg, store.SlotRuleInput{SlotKey: slotKey, Domain: "work", Category: "preference", Statement: "use emacs", AuthorityAnchor: "cli://desk@t2", DecidedAt: 6000}); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx2.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.ExportSnapshot(ctx); err != nil {
+			t.Fatalf("export snapshot: %v", err)
+		}
+	})
+
+	stats, err := store.ReadInternalStats(ctx, env.Paths.SpineDB())
+	if err != nil || len(stats.CoreWarnings) != 2 {
+		t.Fatalf("expected 2 CoreWarnings, got %+v err=%v", stats, err)
+	}
+	snapDB, err := sql.Open("sqlite", "file:"+env.Paths.SnapshotDB()+"?mode=ro")
+	mustNoErr(t, err)
+	defer snapDB.Close()
+	for _, name := range []string{"self.md", "counterpart.md"} {
+		var content string
+		if err := snapDB.QueryRowContext(ctx, `SELECT content FROM core_files WHERE name = ?`, name).Scan(&content); err != nil || content != cleanCore {
+			t.Fatalf("snapshot %s content = %q (want %q) err=%v", name, content, cleanCore, err)
+		}
+	}
+	var leaked int
+	if err := snapDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM meta WHERE k LIKE 'core_taint:%' OR k LIKE 'slot_prev_anchor:%' OR k LIKE 'slot_stmt_anchor:%'`).Scan(&leaked); err != nil || leaked != 0 {
+		t.Fatalf("snapshot leaked internal meta keys: count=%d err=%v", leaked, err)
+	}
+	// 3. Simulate pre-patch rule (no slot_stmt_anchor) -> CLI retract -> upsert replacement -> late session_bind(off) redaction;
+	//    also verify all core_diffs exclude forgotten text and taintless snapshot export still strips redacted core lines.
+	env.WithWriter(func(w *store.Writer) {
+		tx, err := w.DB().BeginTx(ctx, nil)
+		mustNoErr(t, err)
+		defer tx.Rollback()
+		const retSlot, retSess = "pref:retire-prov", "h8c://n1/claude-code:sess-retire#id1"
+		_, err = store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{SlotKey: retSlot, Domain: "work", Category: "preference", Statement: "secret retired pref", AuthorityAnchor: retSess, DecidedAt: 6100})
+		mustNoErr(t, err)
+		_, err = tx.ExecContext(ctx, `DELETE FROM meta WHERE k = ?`, "slot_stmt_anchor:"+retSlot)
+		mustNoErr(t, err)
+		_, err = store.RetractSlotRule(ctx, tx, retSlot, "cli://desk@t6200", 6200)
+		mustNoErr(t, err)
+		_, err = store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{SlotKey: retSlot, Domain: "work", Category: "preference", Statement: "public replacement pref", AuthorityAnchor: "cli://desk@t6300", DecidedAt: 6300})
+		mustNoErr(t, err)
+		bindRaw, _ := outbox.MarshalPayload(outbox.SessionBindPayload{NodeID: "n1", NodeName: "desk", SessionKey: "claude-code:sess-retire", Host: "claude", Scope: "workspace:general", Domain: "work", PersonaMode: "off", BoundAt: 6400})
+		_, err = store.ApplySessionBindWithLateCorrection(ctx, tx, cfg, outbox.Op{OpID: "op_off_retire", Kind: outbox.KindSessionBind, Payload: bindRaw, CreatedAt: 6400}, 6400)
+		mustNoErr(t, err)
+		var prev sql.NullString
+		if err := tx.QueryRowContext(ctx, `SELECT previous_statement FROM slot_rules WHERE slot_key = ?`, retSlot).Scan(&prev); err != nil || prev.Valid {
+			t.Fatalf("retired statement provenance lost on late-off redaction: prev=%v err=%v", prev, err)
+		}
+		_, err = store.UpsertCoreFile(ctx, tx, cfg, "self.md", "Updated clean rule.", []string{"cli://desk@t7000"}, "human", 7000)
+		mustNoErr(t, err)
+		var badDiffs int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM core_diffs WHERE unified_diff LIKE '%Derived claim%' OR unified_diff LIKE '%' || ? || '%'`, noteID).Scan(&badDiffs); err != nil || badDiffs != 0 {
+			t.Fatalf("core_diffs leaked forgotten line across %d rows err=%v", badDiffs, err)
+		}
+		mustNoErr(t, tx.Commit())
+	})
+	if stats2, err := store.ReadInternalStats(ctx, env.Paths.SpineDB()); err != nil || len(stats2.CoreWarnings) != 1 || !strings.Contains(stats2.CoreWarnings[0], "counterpart.md") {
+		t.Fatalf("expected only counterpart.md warning after cleaning self.md, got %+v err=%v", stats2, err)
+	}
+	env.WithWriter(func(w *store.Writer) {
+		_, err := w.DB().ExecContext(ctx, `DELETE FROM meta WHERE k = 'core_taint:counterpart.md'`)
+		mustNoErr(t, err)
+		_, err = w.ExportSnapshot(ctx)
+		mustNoErr(t, err)
+	})
+	var cpSnap string
+	if err := snapDB.QueryRowContext(ctx, `SELECT content FROM core_files WHERE name = 'counterpart.md'`).Scan(&cpSnap); err != nil || cpSnap != cleanCore {
+		t.Fatalf("taintless snapshot leaked redacted core line: %q err=%v", cpSnap, err)
+	}
 }

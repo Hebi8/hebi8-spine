@@ -134,18 +134,7 @@ ON CONFLICT(source_anchor) DO NOTHING;`, p, src.Reason, nowMs)
 				rows.Close()
 				return rep, err
 			}
-			matched := anchorMatchesSources(auth, prefixes)
-			if !matched {
-				var anchors []string
-				_ = json.Unmarshal([]byte(anchorsStr), &anchors)
-				for _, a := range anchors {
-					if anchorMatchesSources(a, prefixes) {
-						matched = true
-						break
-					}
-				}
-			}
-			if matched {
+			if anchorMatchesSources(auth, prefixes) || jsonAnchorsMatch(anchorsStr, prefixes) {
 				toRedact = append(toRedact, id)
 			}
 		}
@@ -197,15 +186,7 @@ WHERE level = ? AND redacted = 0;`, level)
 				rows.Close()
 				return rep, err
 			}
-			matched := false
-			var anchors []string
-			_ = json.Unmarshal([]byte(anchorsStr), &anchors)
-			for _, a := range anchors {
-				if anchorMatchesSources(a, allPrefixes) {
-					matched = true
-					break
-				}
-			}
+			matched := jsonAnchorsMatch(anchorsStr, allPrefixes)
 			if !matched {
 				var covered []string
 				_ = json.Unmarshal([]byte(coveredStr), &covered)
@@ -253,28 +234,35 @@ WHERE folded_into = ? AND redacted = 0;`, id)
 		}
 	}
 
-	// Level 3B: Cascade slot_rules.
+	// Level 3B: Cascade slot_rules (including retracted statement provenance and previous_statement).
 	{
-		rows, err := tx.QueryContext(ctx, `SELECT slot_key, authority_anchor FROM slot_rules`)
+		rows, err := tx.QueryContext(ctx, `
+SELECT slot_key, authority_anchor,
+       COALESCE((SELECT v FROM meta WHERE k = 'slot_stmt_anchor:' || slot_rules.slot_key), ''),
+       COALESCE(previous_statement, ''),
+       COALESCE((SELECT v FROM meta WHERE k = 'slot_prev_anchor:' || slot_rules.slot_key), '')
+FROM slot_rules`)
 		if err != nil {
 			return rep, err
 		}
-		var keys []string
+		var fullKeys, prevKeys []string
 		for rows.Next() {
-			var k, auth string
-			if err := rows.Scan(&k, &auth); err != nil {
+			var k, auth, stmtAuth, prevStmt, prevAuth string
+			if err := rows.Scan(&k, &auth, &stmtAuth, &prevStmt, &prevAuth); err != nil {
 				rows.Close()
 				return rep, err
 			}
-			if anchorMatchesSources(auth, allPrefixes) {
-				keys = append(keys, k)
+			if anchorMatchesSources(auth, allPrefixes) || anchorMatchesSources(stmtAuth, allPrefixes) {
+				fullKeys = append(fullKeys, k)
+			} else if prevStmt != "" && anchorMatchesSources(prevAuth, allPrefixes) {
+				prevKeys = append(prevKeys, k)
 			}
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return rep, err
 		}
-		for _, k := range keys {
+		for _, k := range fullKeys {
 			if _, err := tx.ExecContext(ctx, `
 UPDATE slot_rules
 SET active = 0,
@@ -285,7 +273,16 @@ SET active = 0,
 WHERE slot_key = ?;`, k); err != nil {
 				return rep, fmt.Errorf("redact slot_rule %q: %w", k, err)
 			}
-			if _, err := tx.ExecContext(ctx, "DELETE FROM meta WHERE k=?", "slot_history:"+k); err != nil {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM meta WHERE k IN (?, ?, ?)", "slot_history:"+k, "slot_prev_anchor:"+k, "slot_stmt_anchor:"+k); err != nil {
+				return rep, err
+			}
+			rep.RulesRedacted++
+		}
+		for _, k := range prevKeys {
+			if _, err := tx.ExecContext(ctx, `UPDATE slot_rules SET previous_statement = NULL WHERE slot_key = ?;`, k); err != nil {
+				return rep, fmt.Errorf("redact slot_rule previous_statement %q: %w", k, err)
+			}
+			if _, err := tx.ExecContext(ctx, "DELETE FROM meta WHERE k IN (?, ?)", "slot_history:"+k, "slot_prev_anchor:"+k); err != nil {
 				return rep, err
 			}
 			rep.RulesRedacted++
@@ -293,47 +290,26 @@ WHERE slot_key = ?;`, k); err != nil {
 	}
 
 	// Level 3C: Cascade proposals.
-	{
-		rows, err := tx.QueryContext(ctx, `SELECT id, anchors_json, COALESCE(resolution_anchor, '') FROM proposals`)
-		if err != nil {
-			return rep, err
-		}
+	if pRows, err := tx.QueryContext(ctx, `SELECT id, anchors_json, COALESCE(resolution_anchor, '') FROM proposals`); err != nil {
+		return rep, err
+	} else {
 		var ids []string
-		for rows.Next() {
+		for pRows.Next() {
 			var id, anchorsStr, resAuth string
-			if err := rows.Scan(&id, &anchorsStr, &resAuth); err != nil {
-				rows.Close()
+			if err := pRows.Scan(&id, &anchorsStr, &resAuth); err != nil {
+				pRows.Close()
 				return rep, err
 			}
-			matched := anchorMatchesSources(resAuth, allPrefixes)
-			if !matched {
-				var anchors []string
-				_ = json.Unmarshal([]byte(anchorsStr), &anchors)
-				for _, a := range anchors {
-					if anchorMatchesSources(a, allPrefixes) {
-						matched = true
-						break
-					}
-				}
-			}
-			if matched {
+			if anchorMatchesSources(resAuth, allPrefixes) || jsonAnchorsMatch(anchorsStr, allPrefixes) {
 				ids = append(ids, id)
 			}
 		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
+		pRows.Close()
+		if err := pRows.Err(); err != nil {
 			return rep, err
 		}
 		for _, id := range ids {
-			if _, err := tx.ExecContext(ctx, `
-UPDATE proposals
-SET status = 'expired',
-    summary = '[redacted]',
-    payload_json = '{}',
-    anchors_json = '[]',
-    resolution_note = '',
-    resolution_anchor = NULL
-WHERE id = ?;`, id); err != nil {
+			if _, err := tx.ExecContext(ctx, `UPDATE proposals SET status='expired', summary='[redacted]', payload_json='{}', anchors_json='[]', resolution_note='', resolution_anchor=NULL WHERE id=?;`, id); err != nil {
 				return rep, fmt.Errorf("redact proposal %q: %w", id, err)
 			}
 			rep.ProposalsRedacted++
@@ -341,147 +317,47 @@ WHERE id = ?;`, id); err != nil {
 	}
 
 	// Level 3D: Cascade open_works (delete if anchor matches).
-	{
-		rows, err := tx.QueryContext(ctx, `SELECT work_key, anchor FROM open_works`)
-		if err != nil {
+	owKeys, err := matchingOpenWorkKeys(ctx, tx, allPrefixes)
+	if err != nil {
+		return rep, err
+	}
+	for _, k := range owKeys {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM open_works WHERE work_key = ?;`, k); err != nil {
 			return rep, err
 		}
-		var keys []string
-		for rows.Next() {
-			var k, a string
-			if err := rows.Scan(&k, &a); err != nil {
-				rows.Close()
-				return rep, err
-			}
-			if anchorMatchesSources(a, allPrefixes) {
-				keys = append(keys, k)
-			}
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return rep, err
-		}
-		for _, k := range keys {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM open_works WHERE work_key = ?;`, k); err != nil {
-				return rep, err
-			}
-			rep.OpenWorksDeleted++
-		}
+		rep.OpenWorksDeleted++
 	}
 
-	// Level 3E: Cascade threads (prune matching anchors; delete row if empty).
-	{
-		rows, err := tx.QueryContext(ctx, `SELECT id, anchors_json FROM threads`)
-		if err != nil {
-			return rep, err
-		}
-		type item struct {
-			id      string
-			anchors []string
-		}
-		var items []item
-		for rows.Next() {
-			var id, anchorsStr string
-			if err := rows.Scan(&id, &anchorsStr); err != nil {
-				rows.Close()
-				return rep, err
-			}
-			var anchors []string
-			_ = json.Unmarshal([]byte(anchorsStr), &anchors)
-			items = append(items, item{id: id, anchors: anchors})
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return rep, err
-		}
-		for _, it := range items {
-			kept := filterAnchors(it.anchors, allPrefixes)
-			if len(kept) == len(it.anchors) {
-				continue
-			}
-			if len(kept) == 0 {
-				if _, err := tx.ExecContext(ctx, `DELETE FROM threads WHERE id = ?;`, it.id); err != nil {
-					return rep, err
-				}
-			} else {
-				b, _ := json.Marshal(kept)
-				if _, err := tx.ExecContext(ctx, `UPDATE threads SET anchors_json = ? WHERE id = ?;`, string(b), it.id); err != nil {
-					return rep, err
-				}
-			}
-			rep.ThreadsModified++
-		}
+	if rep.ThreadsModified, err = pruneTableAnchors(ctx, tx, "threads", "id", allPrefixes); err != nil {
+		return rep, err
+	}
+	if rep.MarksModified, err = pruneTableAnchors(ctx, tx, "marks", "trigger_key", allPrefixes); err != nil {
+		return rep, err
 	}
 
-	// Level 3F: Cascade marks (prune matching anchors; delete row if empty).
-	{
-		rows, err := tx.QueryContext(ctx, `SELECT trigger_key, anchors_json FROM marks`)
-		if err != nil {
-			return rep, err
-		}
-		type item struct {
-			key     string
-			anchors []string
-		}
-		var items []item
-		for rows.Next() {
-			var k, anchorsStr string
-			if err := rows.Scan(&k, &anchorsStr); err != nil {
-				rows.Close()
-				return rep, err
-			}
-			var anchors []string
-			_ = json.Unmarshal([]byte(anchorsStr), &anchors)
-			items = append(items, item{key: k, anchors: anchors})
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return rep, err
-		}
-		for _, it := range items {
-			kept := filterAnchors(it.anchors, allPrefixes)
-			if len(kept) == len(it.anchors) {
-				continue
-			}
-			if len(kept) == 0 {
-				if _, err := tx.ExecContext(ctx, `DELETE FROM marks WHERE trigger_key = ?;`, it.key); err != nil {
-					return rep, err
-				}
-			} else {
-				b, _ := json.Marshal(kept)
-				if _, err := tx.ExecContext(ctx, `UPDATE marks SET anchors_json = ? WHERE trigger_key = ?;`, string(b), it.key); err != nil {
-					return rep, err
-				}
-			}
-			rep.MarksModified++
-		}
+	allRedactedNotes, err := loadRedactedNoteIDs(ctx, tx)
+	if err != nil {
+		return rep, err
 	}
 
-	// Level 3G: Cascade compiler-internal core_diffs.
-	{
-		rows, err := tx.QueryContext(ctx, `SELECT id, evidence_anchors_json FROM core_diffs`)
-		if err != nil {
-			return rep, err
-		}
+	// Level 3G: Cascade compiler-internal core_diffs (both matching evidence anchors and diffs citing redacted note://).
+	if cdRows, err := tx.QueryContext(ctx, `SELECT id, evidence_anchors_json, unified_diff FROM core_diffs`); err != nil {
+		return rep, err
+	} else {
 		var ids []int64
-		for rows.Next() {
+		for cdRows.Next() {
 			var id int64
-			var anchorsStr string
-			if err := rows.Scan(&id, &anchorsStr); err != nil {
-				rows.Close()
+			var anchorsStr, udiff string
+			if err := cdRows.Scan(&id, &anchorsStr, &udiff); err != nil {
+				cdRows.Close()
 				return rep, err
 			}
-			var anchors []string
-			_ = json.Unmarshal([]byte(anchorsStr), &anchors)
-			for _, a := range anchors {
-				if anchorMatchesSources(a, allPrefixes) {
-					ids = append(ids, id)
-					break
-				}
+			if jsonAnchorsMatch(anchorsStr, allPrefixes) || len(findRedactedNoteRefs(udiff, allRedactedNotes)) > 0 {
+				ids = append(ids, id)
 			}
 		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
+		cdRows.Close()
+		if err := cdRows.Err(); err != nil {
 			return rep, err
 		}
 		for _, id := range ids {
@@ -492,28 +368,41 @@ WHERE id = ?;`, id); err != nil {
 		}
 	}
 
-	// Level 3H: Inspect core_files for references to redacted note://<id> and emit warnings.
-	if len(redactedNoteIDs) > 0 {
+	// Level 3H: Inspect core_files for references to any redacted note://<id> and persist core_taint warnings.
+	if len(allRedactedNotes) > 0 {
 		rows, err := tx.QueryContext(ctx, `SELECT name, content FROM core_files WHERE name IN ('self.md', 'counterpart.md')`)
 		if err != nil {
 			return rep, err
 		}
+		type coreRow struct{ name, content string }
+		var coreFiles []coreRow
 		for rows.Next() {
-			var name, content string
-			if err := rows.Scan(&name, &content); err != nil {
+			var cr coreRow
+			if err := rows.Scan(&cr.name, &cr.content); err != nil {
 				rows.Close()
 				return rep, err
 			}
-			for nid := range redactedNoteIDs {
-				ref := "note://" + nid
-				if strings.Contains(content, ref) {
-					rep.CoreWarnings = append(rep.CoreWarnings, fmt.Sprintf("%s references redacted %s; review and update via h8s core edit", name, ref))
-				}
-			}
+			coreFiles = append(coreFiles, cr)
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return rep, err
+		}
+		for _, cr := range coreFiles {
+			hits := findRedactedNoteRefs(cr.content, allRedactedNotes)
+			if len(hits) == 0 {
+				continue
+			}
+			slices.Sort(hits)
+			var refs []string
+			for _, nid := range hits {
+				refs = append(refs, "note://"+nid)
+			}
+			warnMsg := fmt.Sprintf("%s references redacted %s; review and update via h8s core edit", cr.name, strings.Join(refs, ", "))
+			rep.CoreWarnings = append(rep.CoreWarnings, warnMsg)
+			if err := SetMeta(ctx, tx, "core_taint:"+cr.name, warnMsg); err != nil {
+				return rep, err
+			}
 		}
 	}
 
@@ -528,4 +417,78 @@ func filterAnchors(anchors []string, prefixes []string) []string {
 		}
 	}
 	return kept
+}
+
+func pruneTableAnchors(ctx context.Context, tx *sql.Tx, table, pkCol string, prefixes []string) (int, error) {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`SELECT %s, anchors_json FROM %s`, pkCol, table))
+	if err != nil {
+		return 0, err
+	}
+	type item struct {
+		pk      string
+		anchors []string
+	}
+	var items []item
+	for rows.Next() {
+		var pk, anchorsStr string
+		if err := rows.Scan(&pk, &anchorsStr); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		var anchors []string
+		_ = json.Unmarshal([]byte(anchorsStr), &anchors)
+		items = append(items, item{pk: pk, anchors: anchors})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	modified := 0
+	for _, it := range items {
+		kept := filterAnchors(it.anchors, prefixes)
+		if len(kept) == len(it.anchors) {
+			continue
+		}
+		if len(kept) == 0 {
+			_, err = tx.ExecContext(ctx, fmt.Sprintf(`DELETE FROM %s WHERE %s = ?;`, table, pkCol), it.pk)
+		} else {
+			b, _ := json.Marshal(kept)
+			_, err = tx.ExecContext(ctx, fmt.Sprintf(`UPDATE %s SET anchors_json = ? WHERE %s = ?;`, table, pkCol), string(b), it.pk)
+		}
+		if err != nil {
+			return modified, err
+		}
+		modified++
+	}
+	return modified, nil
+}
+
+func jsonAnchorsMatch(anchorsJSON string, prefixes []string) bool {
+	var anchors []string
+	_ = json.Unmarshal([]byte(anchorsJSON), &anchors)
+	for _, a := range anchors {
+		if anchorMatchesSources(a, prefixes) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchingOpenWorkKeys(ctx context.Context, tx *sql.Tx, prefixes []string) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT work_key, anchor FROM open_works`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []string
+	for rows.Next() {
+		var k, a string
+		if err := rows.Scan(&k, &a); err != nil {
+			return nil, err
+		}
+		if anchorMatchesSources(a, prefixes) {
+			keys = append(keys, k)
+		}
+	}
+	return keys, rows.Err()
 }

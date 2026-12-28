@@ -2,26 +2,17 @@ package compile
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
-	"slices"
-	"strconv"
 	"strings"
-	"time"
-	"unicode/utf8"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
 	"github.com/Hebi8/hebi8-spine/internal/envelope"
-	"github.com/Hebi8/hebi8-spine/internal/guard"
 	"github.com/Hebi8/hebi8-spine/internal/llm"
 	"github.com/Hebi8/hebi8-spine/internal/source"
 	"github.com/Hebi8/hebi8-spine/internal/store"
-	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
 
 const (
@@ -106,8 +97,7 @@ func runStage1(
 		}()
 	}
 
-	// 1. Forgotten Tombstone In-Place Redaction via Reader.ScanForgotten.
-	var readers []source.Reader
+	// 1. Forgotten Tombstone In-Place Redaction + candidate extraction via primary reader.
 	if primary != nil {
 		redactedCount, err := processForgotten(ctx, w, paths, primary, watermarks, nowMs, opts.DryRun, res)
 		if err != nil {
@@ -117,15 +107,10 @@ func runStage1(
 			res.ForgottenRedacted += redactedCount
 			stateChanged = true
 		}
-		readers = append(readers, primary)
-	}
 
-	// 2. Keep independent episode/watermark keys and use only the primary
-	// reader for MCP authority back-binding during inter-unit Stage 0 yields.
-	for _, reader := range readers {
 		sinceMs := parseSinceMs(cfg.Source.Since)
-		candidates, err := reader.ScanCandidates(ctx, sinceMs)
-		drainReaderWarnings(reader, paths, nowMs, res)
+		candidates, err := primary.ScanCandidates(ctx, sinceMs)
+		drainReaderWarnings(primary, paths, nowMs, res)
 		if err != nil {
 			return stateChanged, fmt.Errorf("scan candidates: %w", err)
 		}
@@ -157,7 +142,7 @@ func runStage1(
 				continue
 			}
 
-			prev, hasPrev, err := loadLatestEpisode(ctx, w.DB(), reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey)
+			prev, hasPrev, err := loadLatestEpisode(ctx, w.DB(), primary.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey)
 			if err != nil {
 				return stateChanged, err
 			}
@@ -168,15 +153,15 @@ func runStage1(
 			if hasPrev && prev.Status != "retry_pending" {
 				// Only a settled list watermark covers the whole session. A committed prefix
 				// can share its last timestamp with a suffix deferred by rate limiting.
-				wm, hasWM := watermarks.Get(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey)
+				wm, hasWM := watermarks.Get(primary.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey)
 				if hasWM && cand.UpdatedAtMs <= wm.UpdatedAtMs && cand.MessageCount == wm.MessageCount &&
-					(reader.SourceID() != "jsonl" || cand.Web == nil || cand.Web.Revision == prev.ContentRev) {
+					(primary.SourceID() != "jsonl" || cand.Web == nil || cand.Web.Revision == prev.ContentRev) {
 					continue
 				}
 			}
 
-			changed, err := processCandidateSession(ctx, w, paths, cfg, reader, primary, gen, watermarks, cand, prev, hasPrev, sinceMs, opts.DryRun, nowMs, lastStage0FP, res)
-			drainReaderWarnings(reader, paths, nowMs, res)
+			changed, err := processCandidateSession(ctx, w, paths, cfg, primary, gen, watermarks, cand, prev, hasPrev, sinceMs, opts.DryRun, nowMs, lastStage0FP, res, 0)
+			drainReaderWarnings(primary, paths, nowMs, res)
 			stateChanged = stateChanged || changed
 			if err != nil {
 				return stateChanged, err
@@ -323,7 +308,7 @@ func processCandidateSession(
 	w *store.Writer,
 	paths config.Paths,
 	cfg *config.Config,
-	reader, primary source.Reader,
+	reader source.Reader,
 	gen llm.Generator,
 	watermarks *sourceWatermarkStore,
 	cand source.SessionCandidate,
@@ -334,6 +319,7 @@ func processCandidateSession(
 	nowMs int64,
 	lastStage0FP *stage0InputFingerprint,
 	res *Result,
+	reboundAttempt int,
 ) (bool, error) {
 	binding, hasBinding, err := loadSessionBinding(ctx, w.DB(), cand.Ref.NodeID, cand.Ref.SessionKey)
 	if err != nil {
@@ -727,6 +713,50 @@ func processCandidateSession(
 		}
 	}
 
+	yieldAndReconcile := func() (done bool, doneChanged bool, err error) {
+		yChanged, yerr := yieldStage0IfInputsChanged(ctx, w, paths, cfg, reader, nowMs, lastStage0FP, res)
+		if yerr != nil {
+			return true, anyChanged, yerr
+		}
+		if !yChanged {
+			return false, anyChanged, nil
+		}
+		anyChanged = true
+		if isSessionTombstoned(ctx, w.DB(), cand.Ref.NodeID, cand.Ref.NodeName, cand.Ref.SessionKey) {
+			watermarks.Delete(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey)
+			allSettled = false
+			return true, anyChanged, nil
+		}
+		newBinding, newHasBinding, berr := loadSessionBinding(ctx, w.DB(), cand.Ref.NodeID, cand.Ref.SessionKey)
+		if berr != nil {
+			return true, anyChanged, berr
+		}
+		if newHasBinding && newBinding.PersonaMode == "off" {
+			watermarks.Delete(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey)
+			allSettled = false
+			return true, anyChanged, nil
+		}
+		eps, lerr := loadSessionEpisodes(ctx, w.DB(), reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey)
+		if lerr != nil {
+			return true, anyChanged, lerr
+		}
+		if len(eps) == 0 {
+			watermarks.Delete(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey)
+			allSettled = false
+			if reboundAttempt < 2 {
+				rChanged, rerr := processCandidateSession(ctx, w, paths, cfg, reader, gen, watermarks, cand, prevEpisodeState{}, false, sinceMs, dryRun, nowMs, lastStage0FP, res, reboundAttempt+1)
+				return true, anyChanged || rChanged, rerr
+			}
+			return true, anyChanged, nil
+		}
+		hasDBBinding = newHasBinding
+		if newHasBinding {
+			binding = newBinding
+			hasBinding = true
+		}
+		return false, anyChanged, nil
+	}
+
 	for idx, ch := range chunks {
 		if ctx.Err() != nil {
 			return anyChanged, ctx.Err()
@@ -772,31 +802,7 @@ func processCandidateSession(
 			lastConcreteScope = scope
 		}
 
-		firstSeq := ch.Raw[0].Seq
-		lastSeq := ch.Raw[len(ch.Raw)-1].Seq
-		firstMsgID := ch.Raw[0].ID
-		lastMsgID := ch.Raw[len(ch.Raw)-1].ID
-		if firstMsgID < 1 {
-			firstMsgID = 1
-		}
-		if lastMsgID < firstMsgID {
-			lastMsgID = firstMsgID
-		}
-		chunkMaxTime := maxMessageTime(ch.Raw)
-		occurredAt := chunkMaxTime
-		if occurredAt <= 0 {
-			occurredAt = cand.UpdatedAtMs
-		}
-		if occurredAt <= 0 {
-			occurredAt = nowMs
-		}
-		epLastMsgTime := chunkMaxTime
-		if isLastChunk && cand.UpdatedAtMs > epLastMsgTime {
-			epLastMsgTime = cand.UpdatedAtMs
-		}
-		if epLastMsgTime <= 0 {
-			epLastMsgTime = occurredAt
-		}
+		firstSeq, lastSeq, firstMsgID, lastMsgID, occurredAt, epLastMsgTime := episodeSpanAndTimes(ch.Raw, cand.UpdatedAtMs, isLastChunk, nowMs)
 
 		priorCleaned := envelope.CleanMessages(curPriorRaw, cfg.EnvelopeRules, cfg.ScopeExtractRegexes)
 
@@ -812,10 +818,8 @@ func processCandidateSession(
 				if changed {
 					anyChanged = true
 				}
-				if yChanged, yerr := yieldStage0IfInputsChanged(ctx, w, paths, cfg, primary, nowMs, lastStage0FP, res); yerr != nil {
-					return anyChanged, yerr
-				} else if yChanged {
-					anyChanged = true
+				if done, outChanged, yerr := yieldAndReconcile(); done || yerr != nil {
+					return outChanged, yerr
 				}
 			}
 			curPriorRaw = tailMessages(ch.Raw, 2)
@@ -844,6 +848,24 @@ func processCandidateSession(
 		)
 
 		chunkHasPrev := hasPrev && idx == 0
+		handleFailure := func(cause error) (stopLoop bool, ferr error) {
+			status, fChanged, err := recordEpisodeFailure(ctx, w, paths, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, epLastMsgTime, contentRev, runningPrefixHash, scope, domain, mode, prev, chunkHasPrev, occurredAt, nowMs, chunkCleanup, cause, res)
+			if err != nil {
+				return true, err
+			}
+			if fChanged {
+				anyChanged = true
+			}
+			if status == "retry_pending" {
+				allSettled = false
+				return true, nil
+			}
+			if done, _, yerr := yieldAndReconcile(); done || yerr != nil {
+				return true, yerr
+			}
+			curPriorRaw = tailMessages(ch.Raw, 2)
+			return false, nil
+		}
 		resp, llmErr := gen.GenerateJSON(ctx, req)
 		if ctx.Err() != nil {
 			return anyChanged, ctx.Err()
@@ -863,19 +885,13 @@ func processCandidateSession(
 			}
 		}
 		if llmErr != nil {
-			status, fChanged, ferr := recordEpisodeFailure(ctx, w, paths, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, epLastMsgTime, contentRev, runningPrefixHash, scope, domain, mode, prev, chunkHasPrev, occurredAt, nowMs, chunkCleanup, llmErr, res)
+			stop, ferr := handleFailure(llmErr)
 			if ferr != nil {
 				return anyChanged, ferr
 			}
-			if fChanged {
-				anyChanged = true
-			}
-			if status == "retry_pending" {
-				allSettled = false
+			if stop {
 				break
 			}
-			// Quarantined: isolate ONLY this chunk and continue compiling subsequent chunks!
-			curPriorRaw = tailMessages(ch.Raw, 2)
 			continue
 		}
 
@@ -896,18 +912,13 @@ func processCandidateSession(
 		)
 		if applyErr != nil {
 			_ = tx.Rollback()
-			status, fChanged, ferr := recordEpisodeFailure(ctx, w, paths, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, epLastMsgTime, contentRev, runningPrefixHash, scope, domain, mode, prev, chunkHasPrev, occurredAt, nowMs, chunkCleanup, applyErr, res)
+			stop, ferr := handleFailure(applyErr)
 			if ferr != nil {
 				return anyChanged, ferr
 			}
-			if fChanged {
-				anyChanged = true
-			}
-			if status == "retry_pending" {
-				allSettled = false
+			if stop {
 				break
 			}
-			curPriorRaw = tailMessages(ch.Raw, 2)
 			continue
 		}
 
@@ -919,18 +930,13 @@ func processCandidateSession(
 			firstSeq, lastSeq, firstMsgID, lastMsgID, epLastMsgTime, contentRev, runningPrefixHash,
 			scope, domain, mode, "compiled", 0, gateRes.ToolCallCount, hasRedirInt, occurredAt, nowMs); err != nil {
 			_ = tx.Rollback()
-			status, fChanged, ferr := recordEpisodeFailure(ctx, w, paths, reader.SourceID(), cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, epLastMsgTime, contentRev, runningPrefixHash, scope, domain, mode, prev, chunkHasPrev, occurredAt, nowMs, chunkCleanup, err, res)
+			stop, ferr := handleFailure(err)
 			if ferr != nil {
 				return anyChanged, ferr
 			}
-			if fChanged {
-				anyChanged = true
-			}
-			if status == "retry_pending" {
-				allSettled = false
+			if stop {
 				break
 			}
-			curPriorRaw = tailMessages(ch.Raw, 2)
 			continue
 		}
 
@@ -952,10 +958,8 @@ func processCandidateSession(
 		curPriorRaw = tailMessages(ch.Raw, 2)
 
 		// Inter-unit Stage 0 yield: only runs when new inbox/ files or outbox.jsonl changes are detected.
-		if yChanged, yerr := yieldStage0IfInputsChanged(ctx, w, paths, cfg, primary, nowMs, lastStage0FP, res); yerr != nil {
-			return anyChanged, yerr
-		} else if yChanged {
-			anyChanged = true
+		if done, outChanged, yerr := yieldAndReconcile(); done || yerr != nil {
+			return outChanged, yerr
 		}
 	}
 
@@ -963,1295 +967,4 @@ func processCandidateSession(
 		watermarks.Set(reader.SourceID(), cand.Ref.NodeID, cand.Ref.SessionKey, cand.UpdatedAtMs, cand.MessageCount)
 	}
 	return anyChanged, nil
-}
-
-// applyExtractedEpisode enforces all Go single-writer constitutional guards on LLM output:
-// - Candidate anchor pool membership
-// - Deterministic domain clamping to visible domains
-// - Zero-human worker noise ban (marksOnly)
-// - Per-note human authority hard lock (<12 rune dual anchor + empty human_quote, NFKC quote tolerance)
-// - Unverified worker commit downgrade to implemented_unverified / proposed_unconfirmed
-// - Ban on background creation of new redline / intentional slot_rules
-// - Secret redaction to [REDACTED_SECRET] across all text columns
-func applyExtractedEpisode(
-	ctx context.Context,
-	tx *sql.Tx,
-	paths config.Paths,
-	cfg *config.Config,
-	cand source.SessionCandidate,
-	scope, sessionDomain, mode, authorModel string,
-	priorCleaned, unitCleaned []envelope.CleanedMessage,
-	gateRes GateResult,
-	out extractOutput,
-	nowMs int64,
-) (notesInserted, rulesUpdated, marksUpserted int, err error) {
-	if authorModel == "" {
-		authorModel = cfg.LLM.Model
-	}
-	if authorModel == "" {
-		authorModel = "compiler"
-	}
-
-	visibleDomains := cfg.VisibleDomains(scope)
-	clampDomain := func(dom string) string {
-		if cand.Web != nil && cand.Web.ExplicitDomain {
-			return resolveVisibleDomain(cfg, scope, sessionDomain)
-		}
-		dom = strings.TrimSpace(dom)
-		if dom != "" && cfg.HasDomain(dom) && slices.Contains(visibleDomains, dom) {
-			return dom
-		}
-		return sessionDomain
-	}
-
-	// Build candidate anchor pool and prev-assistant lookup across priorContext + unitCleaned.
-	candidateAnchors := make(map[string]envelope.CleanedMessage, len(priorCleaned)+len(unitCleaned))
-	humanAnchors := make(map[string]envelope.CleanedMessage, len(unitCleaned))
-	prevAssistantByAnchor := make(map[string]string, len(unitCleaned))
-
-	lastAssistantAnchor := ""
-	for _, cm := range priorCleaned {
-		if cm.Raw.Anchor != "" {
-			candidateAnchors[cm.Raw.Anchor] = cm
-		}
-		if cm.AuthorKind == envelope.AuthorAssistant && cm.Raw.Anchor != "" {
-			lastAssistantAnchor = cm.Raw.Anchor
-		}
-	}
-	var fallbackUnitAnchor string
-	var lastUnitTime int64
-	for _, cm := range unitCleaned {
-		if cm.Raw.Anchor != "" {
-			candidateAnchors[cm.Raw.Anchor] = cm
-			if fallbackUnitAnchor == "" {
-				fallbackUnitAnchor = cm.Raw.Anchor
-			}
-		}
-		if cm.Raw.Time > lastUnitTime {
-			lastUnitTime = cm.Raw.Time
-		}
-		if cm.AuthorKind == envelope.AuthorAssistant && cm.Raw.Anchor != "" {
-			lastAssistantAnchor = cm.Raw.Anchor
-		} else if cm.AuthorKind == envelope.AuthorHuman && cm.Raw.Anchor != "" && cm.CleanText != "" {
-			humanAnchors[cm.Raw.Anchor] = cm
-			if lastAssistantAnchor != "" {
-				prevAssistantByAnchor[cm.Raw.Anchor] = lastAssistantAnchor
-			}
-		}
-	}
-
-	redactAndCount := func(field, s string) string {
-		cleaned, n := guard.RedactSecrets(s)
-		if n > 0 {
-			appendCompileLog(paths, nowMs, "secret_redacted", map[string]any{
-				"stage": "extract_episode", "field": field, "count": n, "session_key": cand.Ref.SessionKey,
-			})
-		}
-		return cleaned
-	}
-
-	truncateAndAudit := func(field, s string, limit int) string {
-		if limit <= 0 {
-			return s
-		}
-		origRunes := utf8.RuneCountInString(s)
-		if origRunes <= limit {
-			return s
-		}
-		appendCompileLog(paths, nowMs, "extract_field_truncated", map[string]any{
-			"field":       field,
-			"orig_runes":  origRunes,
-			"limit":       limit,
-			"session_key": cand.Ref.SessionKey,
-		})
-		return truncateRunes(s, limit)
-	}
-
-	// 1. Notes (strictly forbidden when gateRes.MarksOnly == true / zero human turns!).
-	if !gateRes.MarksOnly {
-		for _, n := range out.Notes {
-			title := truncateAndAudit("note.title", strings.TrimSpace(redactAndCount("note.title", n.Title)), cfg.Quotas.NoteTitleMaxRunes)
-			decision := truncateAndAudit("note.decision", strings.TrimSpace(redactAndCount("note.decision", n.Decision)), cfg.Quotas.NoteDecisionMaxRunes)
-			if title == "" || decision == "" {
-				continue
-			}
-			techWhy := truncateAndAudit("note.tech_why", strings.TrimSpace(redactAndCount("note.tech_why", n.TechWhy)), cfg.Quotas.NoteTechWhyMaxRunes)
-			premise := truncateAndAudit("note.premise", strings.TrimSpace(redactAndCount("note.premise", n.Premise)), cfg.Quotas.NotePremiseMaxRunes)
-			painSummary := truncateAndAudit("note.pain_summary", strings.TrimSpace(redactAndCount("note.pain_summary", n.PainSummary)), cfg.Quotas.NotePainSummaryMaxRunes)
-			humanQuote := strings.TrimSpace(redactAndCount("note.human_quote", n.HumanQuote))
-
-			kind := strings.TrimSpace(n.Kind)
-			switch kind {
-			case "decision", "pitfall", "exploration", "milestone":
-			default:
-				kind = "decision"
-			}
-			statusTag := strings.TrimSpace(n.StatusTag)
-			switch statusTag {
-			case "decided", "implemented_unverified", "proposed_unconfirmed", "abandoned_dead_end", "paused_by_context":
-			default:
-				statusTag = "proposed_unconfirmed"
-			}
-
-			// Filter anchors strictly against candidate pool (plus valid git:// anchors).
-			var anchors []string
-			for _, a := range n.Anchors {
-				a = strings.TrimSpace(a)
-				if a == "" {
-					continue
-				}
-				if _, ok := candidateAnchors[a]; ok {
-					if !containsString(anchors, a) {
-						anchors = append(anchors, a)
-					}
-					continue
-				}
-				if ak, aerr := guard.ClassifyAnchor(a); aerr == nil && ak == guard.AnchorGit {
-					if !containsString(anchors, a) {
-						anchors = append(anchors, a)
-					}
-				}
-			}
-
-			// Per-note Human Authority Hard Lock (doc 02 §II Step 4).
-			authAnchor := strings.TrimSpace(n.AuthorityAnchor)
-			hMsg, hasHumanAuth := humanAnchors[authAnchor]
-			actorKind := "human"
-
-			if hasHumanAuth {
-				if !containsString(anchors, hMsg.Raw.Anchor) {
-					anchors = append(anchors, hMsg.Raw.Anchor)
-				}
-				cleanLen := utf8.RuneCountInString(strings.TrimSpace(hMsg.CleanText))
-				if cleanLen < 12 {
-					// Ultra-short confirmation: force empty human_quote + dual anchor [prev_assistant, human].
-					humanQuote = ""
-					if prevAsst := prevAssistantByAnchor[hMsg.Raw.Anchor]; prevAsst != "" {
-						// Place preceding assistant anchor before human anchor cleanly.
-						dual := []string{prevAsst, hMsg.Raw.Anchor}
-						for _, a := range anchors {
-							if !containsString(dual, a) {
-								dual = append(dual, a)
-							}
-						}
-						anchors = dual
-					}
-				} else if humanQuote != "" {
-					// Tolerant NFKC + whitespace/quote-stripped verification: mismatch clears quote & warns without downgrading decided.
-					normText := guard.NormalizeQuote(hMsg.CleanText)
-					normQuote := guard.NormalizeQuote(humanQuote)
-					if normQuote == "" || !strings.Contains(normText, normQuote) {
-						appendCompileLog(paths, nowMs, "human_quote_mismatch_cleared", map[string]any{
-							"session_key": cand.Ref.SessionKey, "authority_anchor": authAnchor,
-						})
-						humanQuote = ""
-					}
-				}
-			} else {
-				// No valid human authority anchor: strip bogus authority_anchor & quote, downgrade decided!
-				authAnchor = ""
-				humanQuote = ""
-				if mode == "worker" {
-					actorKind = "worker"
-				} else {
-					actorKind = "main_agent"
-				}
-				if statusTag == "decided" {
-					if gateRes.HasSubstantiveChange {
-						statusTag = "implemented_unverified"
-					} else {
-						statusTag = "proposed_unconfirmed"
-					}
-				}
-			}
-
-			humanQuote = truncateAndAudit("note.human_quote", humanQuote, cfg.Quotas.NoteHumanQuoteMaxRunes)
-			if len(anchors) == 0 && fallbackUnitAnchor != "" {
-				anchors = []string{fallbackUnitAnchor}
-			}
-			if len(anchors) == 0 {
-				continue
-			}
-
-			// Business timestamp from real transcript message (NEVER time.Now()).
-			occ := n.OccurredAt
-			if hasHumanAuth && hMsg.Raw.Time > 0 {
-				occ = hMsg.Raw.Time
-			} else if len(anchors) > 0 {
-				if cm, ok := candidateAnchors[anchors[0]]; ok && cm.Raw.Time > 0 {
-					occ = cm.Raw.Time
-				}
-			}
-			if occ <= 0 {
-				occ = lastUnitTime
-			}
-			if occ <= 0 {
-				occ = cand.UpdatedAtMs
-			}
-			if occ <= 0 {
-				occ = nowMs
-			}
-
-			// Validate supersedes_id existence before insert.
-			supersedesID := strings.TrimSpace(n.SupersedesID)
-			if supersedesID != "" {
-				var exists int
-				if qerr := tx.QueryRowContext(ctx, `SELECT 1 FROM event_notes WHERE id = ?`, supersedesID).Scan(&exists); qerr != nil {
-					supersedesID = ""
-				}
-			}
-
-			_, ierr := store.InsertEventNote(ctx, tx, cfg, store.EventNoteInput{
-				OccurredAt:      occ,
-				SealedAt:        nowMs,
-				Scope:           scope,
-				Domain:          clampDomain(n.Domain),
-				Kind:            kind,
-				StatusTag:       statusTag,
-				ActorKind:       actorKind,
-				NodeID:          cand.Ref.NodeID,
-				AuthorModel:     authorModel,
-				Title:           title,
-				Decision:        decision,
-				TechWhy:         techWhy,
-				HumanQuote:      humanQuote,
-				Premise:         premise,
-				PainSummary:     painSummary,
-				FrictionScore:   gateRes.FrictionScore,
-				Anchors:         anchors,
-				AuthorityAnchor: authAnchor,
-				SupersedesID:    supersedesID,
-			})
-			if ierr != nil {
-				return notesInserted, rulesUpdated, marksUpserted, ierr
-			}
-			notesInserted++
-		}
-
-		// 2. Rule updates (require valid human authority_anchor; FORBID creating new redline/intentional in background).
-		for _, ru := range out.RuleUpdates {
-			slotKey := strings.TrimSpace(ru.SlotKey)
-			if slotKey == "" {
-				continue
-			}
-			hMsg, hasHumanAuth := humanAnchors[strings.TrimSpace(ru.AuthorityAnchor)]
-			if !hasHumanAuth {
-				appendCompileLog(paths, nowMs, "rule_update_skipped_no_human_authority", map[string]any{
-					"slot_key": slotKey, "session_key": cand.Ref.SessionKey,
-				})
-				continue
-			}
-			cat := strings.TrimSpace(ru.Category)
-			if cat == "redline" || cat == "intentional" {
-				var exists int
-				if qerr := tx.QueryRowContext(ctx, `SELECT 1 FROM slot_rules WHERE slot_key = ?`, slotKey).Scan(&exists); qerr != nil {
-					appendCompileLog(paths, nowMs, "background_new_redline_forbidden", map[string]any{
-						"slot_key": slotKey, "category": cat, "session_key": cand.Ref.SessionKey,
-					})
-					continue
-				}
-			}
-
-			stmt := truncateAndAudit("rule_updates.statement", strings.TrimSpace(redactAndCount("rule.statement", ru.Statement)), cfg.Quotas.SlotStatementMaxRunes)
-			prem := truncateAndAudit("rule_updates.premise", strings.TrimSpace(redactAndCount("rule.premise", ru.Premise)), cfg.Quotas.SlotPremiseMaxRunes)
-			if stmt == "" {
-				continue
-			}
-			decidedAt := hMsg.Raw.Time
-			if decidedAt <= 0 {
-				decidedAt = ru.DecidedAt
-			}
-			if decidedAt <= 0 {
-				decidedAt = lastUnitTime
-			}
-			if decidedAt <= 0 {
-				decidedAt = nowMs
-			}
-
-			applied, uerr := store.UpsertSlotRule(ctx, tx, cfg, store.SlotRuleInput{
-				SlotKey:         slotKey,
-				Domain:          clampDomain(ru.Domain),
-				Category:        cat,
-				ScopeFilter:     strings.TrimSpace(ru.ScopeFilter),
-				Statement:       stmt,
-				Premise:         prem,
-				AuthorityAnchor: hMsg.Raw.Anchor,
-				DecidedAt:       decidedAt,
-			})
-			if uerr != nil {
-				appendCompileLog(paths, nowMs, "rule_update_rejected", map[string]any{
-					"slot_key": slotKey, "error": uerr.Error(),
-				})
-				continue
-			}
-			if applied {
-				rulesUpdated++
-			}
-		}
-	}
-
-	// 3. Marks (allowed for both human-participated and high-friction zero-human worker units).
-	if cfg.EnableMarks {
-		for _, mk := range out.Marks {
-			tkey := guard.NormalizeTriggerKey(mk.TriggerKey)
-			lesson := truncateAndAudit("marks.lesson", strings.TrimSpace(redactAndCount("mark.lesson", mk.Lesson)), cfg.Quotas.MarkLessonMaxRunes)
-			tokens := strings.TrimSpace(redactAndCount("mark.match_tokens", mk.MatchTokens))
-			if tkey == "" || lesson == "" {
-				continue
-			}
-			var anchors []string
-			for _, a := range mk.Anchors {
-				a = strings.TrimSpace(a)
-				if _, ok := candidateAnchors[a]; ok && !containsString(anchors, a) {
-					anchors = append(anchors, a)
-				}
-			}
-			if len(anchors) == 0 && fallbackUnitAnchor != "" {
-				anchors = []string{fallbackUnitAnchor}
-			}
-			if len(anchors) == 0 {
-				continue
-			}
-
-			val := mk.Valence
-			if val == 0 {
-				val = -math.Min(1.0, 0.3+0.15*float64(gateRes.UniqueErrors)+0.2*float64(gateRes.ErrorStreaks))
-			}
-			if val < -1.0 {
-				val = -1.0
-			} else if val > 1.0 {
-				val = 1.0
-			}
-			lastHit := lastUnitTime
-			if lastHit <= 0 {
-				lastHit = nowMs
-			}
-
-			if _, merr := store.UpsertMark(ctx, tx, cfg, store.MarkInput{
-				TriggerKey:     tkey,
-				MatchTokens:    tokens,
-				Valence:        val,
-				HitCount:       1,
-				HalfLifeDays:   45.0,
-				Lesson:         lesson,
-				IsSelfFriction: mk.IsSelfFriction,
-				LastHitAt:      lastHit,
-				Anchors:        anchors,
-			}); merr != nil {
-				appendCompileLog(paths, nowMs, "mark_upsert_skipped", map[string]any{
-					"trigger_key": tkey, "error": merr.Error(),
-				})
-				continue
-			}
-			marksUpserted++
-		}
-	}
-
-	return notesInserted, rulesUpdated, marksUpserted, nil
-}
-
-func recordEpisodeFailure(
-	ctx context.Context,
-	w *store.Writer,
-	paths config.Paths,
-	sourceID string,
-	ref source.SessionRef,
-	firstSeq, lastSeq, firstMsgID, lastMsgID, lastMsgTime, contentRev int64,
-	prefixHash, scope, domain, mode string,
-	prev prevEpisodeState,
-	hasPrev bool,
-	occurredAt, nowMs int64,
-	cleanup *rewriteCleanup,
-	cause error,
-	res *Result,
-) (string, bool, error) {
-	retryCount := 1
-	if hasPrev && prev.FirstSeq == firstSeq && prev.Status == "retry_pending" {
-		retryCount = prev.RetryCount + 1
-	}
-	status := "retry_pending"
-	if retryCount >= maxEpisodeRetries {
-		status = "quarantined"
-	}
-
-	tx, err := w.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return status, false, err
-	}
-	defer tx.Rollback()
-
-	if err := applyRewriteCleanup(ctx, tx, sourceID, ref, cleanup); err != nil {
-		return status, false, err
-	}
-
-	if err := upsertEpisodeRow(ctx, tx, sourceID, ref.NodeID, ref.SessionKey,
-		firstSeq, lastSeq, firstMsgID, lastMsgID, lastMsgTime, contentRev, prefixHash,
-		scope, domain, mode, status, retryCount, 0, 0, occurredAt, nowMs); err != nil {
-		return status, false, err
-	}
-	if cleanup != nil {
-		if _, err := store.BumpRev(ctx, tx); err != nil {
-			return status, false, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return status, false, err
-	}
-
-	sanitizedErr, _ := guard.RedactSecrets(cause.Error())
-	eventName := "episode_retry_pending"
-	if status == "quarantined" {
-		eventName = "episode_quarantined"
-		res.EpisodesQuarantine++
-	} else {
-		res.EpisodesRetry++
-	}
-	appendCompileLog(paths, nowMs, eventName, map[string]any{
-		"source_id":   sourceID,
-		"node_id":     ref.NodeID,
-		"session_key": ref.SessionKey,
-		"first_seq":   firstSeq,
-		"retry_count": retryCount,
-		"error":       sanitizedErr,
-	})
-	return status, cleanup != nil, nil
-}
-
-func upsertSkippedRange(
-	ctx context.Context,
-	w *store.Writer,
-	sourceID string,
-	cand source.SessionCandidate,
-	msgs []source.RawMessage,
-	basePrefixHash string,
-	contentRev int64,
-	scope, domain, mode string,
-	nowMs int64,
-	cleanup *rewriteCleanup,
-) (bool, error) {
-	firstSeq := msgs[0].Seq
-	lastSeq := msgs[len(msgs)-1].Seq
-	firstMsgID := msgs[0].ID
-	lastMsgID := msgs[len(msgs)-1].ID
-	if firstMsgID < 1 {
-		firstMsgID = 1
-	}
-	if lastMsgID < firstMsgID {
-		lastMsgID = firstMsgID
-	}
-	maxTime := maxMessageTime(msgs)
-	occurredAt := maxTime
-	if occurredAt <= 0 {
-		occurredAt = cand.UpdatedAtMs
-	}
-	if occurredAt <= 0 {
-		occurredAt = nowMs
-	}
-	epLastMsgTime := maxTime
-	if cand.UpdatedAtMs > epLastMsgTime {
-		epLastMsgTime = cand.UpdatedAtMs
-	}
-	if epLastMsgTime <= 0 {
-		epLastMsgTime = occurredAt
-	}
-	prefixHash := chainPrefixHash(basePrefixHash, msgs)
-	return upsertSkippedEpisode(ctx, w, sourceID, cand.Ref, firstSeq, lastSeq, firstMsgID, lastMsgID, epLastMsgTime, contentRev, prefixHash, scope, domain, mode, occurredAt, nowMs, cleanup)
-}
-
-func upsertSkippedEpisode(
-	ctx context.Context,
-	w *store.Writer,
-	sourceID string,
-	ref source.SessionRef,
-	firstSeq, lastSeq, firstMsgID, lastMsgID, lastMsgTime, contentRev int64,
-	prefixHash, scope, domain, mode string,
-	occurredAt, nowMs int64,
-	cleanup *rewriteCleanup,
-) (bool, error) {
-	tx, err := w.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-
-	if err := applyRewriteCleanup(ctx, tx, sourceID, ref, cleanup); err != nil {
-		return false, err
-	}
-	if err := upsertEpisodeRow(ctx, tx, sourceID, ref.NodeID, ref.SessionKey,
-		firstSeq, lastSeq, firstMsgID, lastMsgID, lastMsgTime, contentRev, prefixHash,
-		scope, domain, mode, "skipped_quiet", 0, 0, 0, occurredAt, nowMs); err != nil {
-		return false, err
-	}
-	if cleanup != nil {
-		if _, err := store.BumpRev(ctx, tx); err != nil {
-			return false, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	return cleanup != nil, nil
-}
-
-func advanceEpisodeMetadata(ctx context.Context, w *store.Writer, sourceID, nodeID, sessionKey string, firstSeq, newLastMsgTime, rev int64) error {
-	_, err := w.DB().ExecContext(ctx, `
-UPDATE episodes
-SET last_msg_time = max(last_msg_time, ?), content_rev = ?
-WHERE source_id = ? AND node_id = ? AND session_key = ? AND first_seq = ?;`,
-		newLastMsgTime, rev, sourceID, nodeID, sessionKey, firstSeq)
-	return err
-}
-
-func findSinceCutoff(msgs []source.RawMessage, sinceMs int64) (cutIdx int, hasAnyTimestamp bool) {
-	cutIdx = -1
-	for i, m := range msgs {
-		if m.Time > 0 {
-			hasAnyTimestamp = true
-			if m.Time >= sinceMs {
-				cutIdx = i
-				break
-			}
-		}
-	}
-	return cutIdx, hasAnyTimestamp
-}
-
-func splitEpisodeChunks(raw []source.RawMessage, cleaned []envelope.CleanedMessage, maxMsgs, maxRunes int) []episodeChunk {
-	if len(raw) == 0 {
-		return nil
-	}
-	if maxMsgs <= 0 {
-		maxMsgs = maxEpisodeChunkMessages
-	}
-	if maxRunes <= 0 {
-		maxRunes = maxEpisodeChunkRunes
-	}
-	var chunks []episodeChunk
-	start := 0
-	curRunes, curBytes := 0, 0
-	for i, msg := range cleaned {
-		msgRunes := utf8.RuneCountInString(msg.CleanText)
-		var rendered strings.Builder
-		writeCleanedMsg(&rendered, msg)
-		if i > start && (i-start >= maxMsgs || curRunes+msgRunes > maxRunes || curBytes+rendered.Len() > maxEpisodeChunkBytes) {
-			chunks = append(chunks, episodeChunk{
-				Raw:     raw[start:i],
-				Cleaned: cleaned[start:i],
-			})
-			start = i
-			curRunes, curBytes = 0, 0
-		}
-		curRunes += msgRunes
-		curBytes += rendered.Len()
-	}
-	if start < len(raw) {
-		chunks = append(chunks, episodeChunk{
-			Raw:     raw[start:],
-			Cleaned: cleaned[start:],
-		})
-	}
-	return chunks
-}
-
-func maxMessageTime(msgs []source.RawMessage) int64 {
-	var mx int64
-	for _, m := range msgs {
-		if m.Time > mx {
-			mx = m.Time
-		}
-	}
-	return mx
-}
-
-func firstExtractedScope(cleaned []envelope.CleanedMessage) string {
-	fallback := ""
-	for _, cm := range cleaned {
-		if cm.ExtractedScope == "" {
-			continue
-		}
-		if cm.ExtractedScope != "workspace:general" {
-			return cm.ExtractedScope
-		}
-		if fallback == "" {
-			fallback = cm.ExtractedScope
-		}
-	}
-	return fallback
-}
-
-func inheritedSkipAttribution(
-	cfg *config.Config,
-	cand source.SessionCandidate,
-	binding sessionBindingRow,
-	hasBinding bool,
-	firstEp firstEpisodeState,
-	hasFirst bool,
-) (scope, domain, mode string) {
-	if hasBinding {
-		scope = binding.Scope
-		domain = binding.Domain
-		if !cfg.HasDomain(domain) {
-			domain, _ = cfg.ResolveDomain(scope, "")
-		}
-		if binding.PersonaMode == "off" {
-			return scope, domain, "off"
-		}
-	} else if hasFirst {
-		scope = firstEp.Scope
-		domain = firstEp.Domain
-		if !cfg.HasDomain(domain) {
-			domain, _ = cfg.ResolveDomain(scope, "")
-		}
-	} else {
-		scopeInfo := spine.ResolveScope(cfg, cand.ProjectPath, "", "", "")
-		scope = scopeInfo.Scope
-		domain, _ = cfg.ResolveDomain(scope, "")
-	}
-	if hasFirst && (firstEp.Mode == "automated" || firstEp.Mode == "off") {
-		return scope, domain, firstEp.Mode
-	}
-	return scope, domain, "automated"
-}
-
-func upsertEpisodeRow(
-	ctx context.Context,
-	tx *sql.Tx,
-	sourceID, nodeID, sessionKey string,
-	firstSeq, lastSeq, firstMsgID, lastMsgID, lastMsgTime, contentRev int64,
-	prefixHash, scope, domain, mode, status string,
-	retryCount, toolCalls, hasHumanRedirect int,
-	occurredAt, updatedAt int64,
-) error {
-	_, err := tx.ExecContext(ctx, `
-INSERT INTO episodes (
-  source_id, node_id, session_key, first_seq, last_seq, first_msg_id, last_msg_id,
-  last_msg_time, content_rev, prefix_hash, scope, domain, mode, status, retry_count,
-  tool_calls, has_human_redirect, occurred_at, updated_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(source_id, node_id, session_key, first_seq) DO UPDATE SET
-  last_seq           = excluded.last_seq,
-  first_msg_id       = excluded.first_msg_id,
-  last_msg_id        = excluded.last_msg_id,
-  last_msg_time      = excluded.last_msg_time,
-  content_rev        = excluded.content_rev,
-  prefix_hash        = excluded.prefix_hash,
-  scope              = excluded.scope,
-  domain             = excluded.domain,
-  mode               = excluded.mode,
-  status             = excluded.status,
-  retry_count        = excluded.retry_count,
-  tool_calls         = excluded.tool_calls,
-  has_human_redirect = excluded.has_human_redirect,
-  occurred_at        = excluded.occurred_at,
-  updated_at         = excluded.updated_at;`,
-		sourceID, nodeID, sessionKey, firstSeq, lastSeq, firstMsgID, lastMsgID,
-		lastMsgTime, contentRev, prefixHash, scope, domain, mode, status, retryCount,
-		toolCalls, hasHumanRedirect, occurredAt, updatedAt,
-	)
-	return err
-}
-
-func yieldStage0IfInputsChanged(
-	ctx context.Context,
-	w *store.Writer,
-	paths config.Paths,
-	cfg *config.Config,
-	reader source.Reader,
-	nowMs int64,
-	lastFP *stage0InputFingerprint,
-	res *Result,
-) (bool, error) {
-	curFP := captureStage0InputFingerprint(paths)
-	if lastFP != nil && !curFP.hasNewInputSince(*lastFP) {
-		return false, nil
-	}
-	st, err := runStage0(ctx, w, paths, cfg, reader, nowMs, false)
-	if err != nil {
-		return false, err
-	}
-	res.Stage0Applied += st.Applied
-	res.Stage0Rejected += st.Rejected
-	res.Stage0Deferred += st.Deferred
-	res.Stage0Rebound += st.Rebound
-	res.Stage0Backbound += st.Backbound
-	if st.StateDirty {
-		if meta, err := w.ExportSnapshot(ctx); err == nil {
-			res.NewRev = meta.Rev
-			res.SnapshotExported = true
-			_ = pruneLocalOutboxFromInstalledSnapshot(ctx, paths)
-		}
-	}
-	if lastFP != nil {
-		*lastFP = captureStage0InputFingerprint(paths)
-	}
-	return st.StateDirty, nil
-}
-
-func fetchPriorContext(ctx context.Context, reader source.Reader, ref source.SessionRef, prevLastMsgID, prevLastSeq int64) []source.RawMessage {
-	// Fast bounded lookback before prevLastMsgID; fall back to after=0 only if wide ID gaps yielded < 2 messages.
-	startAfter := prevLastMsgID - 4
-	if startAfter < 0 {
-		startAfter = 0
-	}
-	if b, err := reader.LoadMessages(ctx, ref, startAfter, 0); err == nil {
-		var before []source.RawMessage
-		for _, m := range b.Messages {
-			if m.Seq <= prevLastSeq {
-				before = append(before, m)
-			}
-		}
-		if len(before) >= 2 || startAfter == 0 {
-			return tailMessages(before, 2)
-		}
-	}
-	if b, err := reader.LoadMessages(ctx, ref, 0, 0); err == nil {
-		var before []source.RawMessage
-		for _, m := range b.Messages {
-			if m.Seq <= prevLastSeq {
-				before = append(before, m)
-			}
-		}
-		return tailMessages(before, 2)
-	}
-	return nil
-}
-
-func tailMessages(msgs []source.RawMessage, n int) []source.RawMessage {
-	if len(msgs) <= n {
-		return append([]source.RawMessage(nil), msgs...)
-	}
-	return append([]source.RawMessage(nil), msgs[len(msgs)-n:]...)
-}
-
-// chainPrefixHash computes an incremental, rowid-independent SHA-256 chain over message contents.
-func chainPrefixHash(prevHash string, msgs []source.RawMessage) string {
-	cur := prevHash
-	for _, m := range msgs {
-		h := sha256.New()
-		h.Write([]byte(cur))
-		h.Write([]byte{0})
-		fmt.Fprintf(h, "%d\x00%s\x00%s\x00%s\x00%d\x00%s", m.Seq, m.Role, m.Kind, m.Sidechain, m.Time, m.Text)
-		cur = hex.EncodeToString(h.Sum(nil))
-	}
-	return cur
-}
-
-func resolveVisibleDomain(cfg *config.Config, scope, preferred string) string {
-	preferred = strings.TrimSpace(preferred)
-	if preferred != "" && cfg.HasDomain(preferred) && cfg.IsDomainVisible(scope, preferred) {
-		return preferred
-	}
-	d, _ := cfg.ResolveDomain(scope, "")
-	if d != "" && cfg.IsDomainVisible(scope, d) {
-		return d
-	}
-	for _, cand := range cfg.Domains {
-		if cfg.IsDomainVisible(scope, cand) {
-			return cand
-		}
-	}
-	return d
-}
-
-func resolveEpisodeAttribution(
-	cfg *config.Config,
-	cand source.SessionCandidate,
-	binding sessionBindingRow,
-	hasBinding bool,
-	envRes envelope.SessionResult,
-) (scope, domain, mode string) {
-	if hasBinding {
-		scope = binding.Scope
-		domain = resolveVisibleDomain(cfg, scope, binding.Domain)
-		mode = binding.PersonaMode
-		if envRes.SkipQuiet {
-			if envRes.SkipReason == "persona_mode_off" {
-				mode = "off"
-			} else {
-				mode = "automated"
-			}
-		} else if mode == "" && envRes.DetectedWorker {
-			mode = "worker"
-		}
-		return scope, domain, mode
-	}
-
-	rawHint := envRes.ExtractedScope
-	scopeInfo := spine.ResolveScope(cfg, cand.ProjectPath, "", "", "")
-	scope = scopeInfo.Scope
-	if scope == "workspace:general" && rawHint != "" {
-		scope = rawHint
-	}
-	domain = resolveVisibleDomain(cfg, scope, "")
-
-	// Step 1 session-level skips explicitly stamp mode = "off" or "automated" so subsequent
-	// incremental segments inherit skipped_quiet cleanly (B1).
-	if envRes.SkipQuiet {
-		if envRes.SkipReason == "persona_mode_off" {
-			return scope, domain, "off"
-		}
-		return scope, domain, "automated"
-	}
-
-	if cand.Spawned || envRes.DetectedWorker {
-		mode = "worker"
-	} else {
-		firstAuthor := ""
-		humanCount := 0
-		for _, cm := range envRes.Messages {
-			if cm.AuthorKind == envelope.AuthorHuman && strings.TrimSpace(cm.CleanText) != "" {
-				humanCount++
-			}
-			if firstAuthor == "" && strings.EqualFold(cm.Raw.Role, "user") && cm.AuthorKind != envelope.AuthorSystem {
-				firstAuthor = cm.AuthorKind
-			}
-		}
-		switch {
-		case firstAuthor == envelope.AuthorSchedule && humanCount == 0:
-			mode = "scheduled"
-		case firstAuthor == envelope.AuthorAgent && humanCount == 0:
-			// Agent-dispatched session that passed Step 1 uses "worker" so a later human takeover
-			// in Segment 2 is not blocked by Step 1 automated skip inheritance.
-			mode = "worker"
-		default:
-			mode = "interactive"
-		}
-	}
-	return scope, domain, mode
-}
-
-func episodeAnchorPrefixes(ref source.SessionRef) []string {
-	if ref.SourceID == "jsonl" {
-		return []string{source.JSONLAnchorPrefix(ref.Locator)}
-	}
-	return store.SessionAnchorPrefixes(ref.NodeID, ref.NodeName, ref.SessionKey)
-}
-
-func isSessionTombstoned(ctx context.Context, db *sql.DB, nodeID, nodeName, sessionKey string) bool {
-	prefixes := store.SessionAnchorPrefixes(nodeID, nodeName, sessionKey)
-	for _, p := range prefixes {
-		var one int
-		if err := db.QueryRowContext(ctx, `SELECT 1 FROM tombstones WHERE source_anchor = ?`, p).Scan(&one); err == nil {
-			return true
-		}
-	}
-	return false
-}
-
-func loadFirstEpisode(ctx context.Context, db *sql.DB, sourceID, nodeID, sessionKey string) (firstEpisodeState, bool, error) {
-	var st firstEpisodeState
-	err := db.QueryRowContext(ctx, `
-SELECT first_seq, mode, status, scope, domain
-FROM episodes
-WHERE source_id = ? AND node_id = ? AND session_key = ?
-ORDER BY first_seq ASC
-LIMIT 1;`, sourceID, nodeID, sessionKey).Scan(&st.FirstSeq, &st.Mode, &st.Status, &st.Scope, &st.Domain)
-	if errors.Is(err, sql.ErrNoRows) {
-		return firstEpisodeState{}, false, nil
-	}
-	if err != nil {
-		return firstEpisodeState{}, false, err
-	}
-	return st, true, nil
-}
-
-func loadLatestEpisode(ctx context.Context, db *sql.DB, sourceID, nodeID, sessionKey string) (prevEpisodeState, bool, error) {
-	var st prevEpisodeState
-	err := db.QueryRowContext(ctx, `
-SELECT first_seq, last_seq, first_msg_id, last_msg_id, last_msg_time, content_rev, prefix_hash, status, retry_count, scope
-FROM episodes
-WHERE source_id = ? AND node_id = ? AND session_key = ?
-ORDER BY last_seq DESC
-LIMIT 1;`, sourceID, nodeID, sessionKey).Scan(
-		&st.FirstSeq, &st.LastSeq, &st.FirstMsgID, &st.LastMsgID,
-		&st.LastMsgTime, &st.ContentRev, &st.PrefixHash, &st.Status, &st.RetryCount, &st.Scope,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return prevEpisodeState{}, false, nil
-	}
-	if err != nil {
-		return prevEpisodeState{}, false, err
-	}
-	return st, true, nil
-}
-
-type storedEpisodeSegment struct {
-	FirstSeq   int64
-	LastSeq    int64
-	FirstMsgID int64
-	LastMsgID  int64
-	PrefixHash string
-	Scope      string
-}
-
-type prefixForkResult struct {
-	HasIntactPrefix bool
-	IntactLastSeq   int64
-	IntactHash      string
-	IntactMsgs      []source.RawMessage
-	IntactEps       []storedEpisodeSegment
-	TailMsgs        []source.RawMessage
-	LastIntactScope string
-}
-
-type rewriteCleanup struct {
-	full           bool
-	sourceID       string
-	intactLastSeq  int64
-	intactAnchors  map[string]bool
-	intactMsgIDs   map[int64]bool
-	intactEpisodes []storedEpisodeSegment
-	intactCleaned  []envelope.CleanedMessage
-}
-
-func loadSessionEpisodes(ctx context.Context, db *sql.DB, sourceID, nodeID, sessionKey string) ([]storedEpisodeSegment, error) {
-	rows, err := db.QueryContext(ctx, `
-SELECT first_seq, last_seq, first_msg_id, last_msg_id, prefix_hash, scope
-FROM episodes
-WHERE source_id = ? AND node_id = ? AND session_key = ?
-ORDER BY first_seq ASC;`, sourceID, nodeID, sessionKey)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []storedEpisodeSegment
-	for rows.Next() {
-		var seg storedEpisodeSegment
-		if err := rows.Scan(&seg.FirstSeq, &seg.LastSeq, &seg.FirstMsgID, &seg.LastMsgID, &seg.PrefixHash, &seg.Scope); err != nil {
-			return nil, err
-		}
-		out = append(out, seg)
-	}
-	return out, rows.Err()
-}
-
-// locateEpisodePrefixFork walks stored episode segments in ascending first_seq order
-// against allMsgs, returning the longest contiguous intact Merkle prefix (0..k).
-func locateEpisodePrefixFork(eps []storedEpisodeSegment, allMsgs []source.RawMessage) prefixForkResult {
-	var out prefixForkResult
-	if len(eps) == 0 || len(allMsgs) == 0 {
-		return out
-	}
-	curHash := ""
-	msgIdx := 0
-	intactCount := 0
-	intactMsgEnd := 0
-	for i, ep := range eps {
-		if ep.PrefixHash == "" {
-			break
-		}
-		if i == 0 {
-			preStart := msgIdx
-			for msgIdx < len(allMsgs) && allMsgs[msgIdx].Seq < ep.FirstSeq {
-				msgIdx++
-			}
-			if msgIdx > preStart {
-				curHash = chainPrefixHash(curHash, allMsgs[preStart:msgIdx])
-			}
-		} else if msgIdx < len(allMsgs) && allMsgs[msgIdx].Seq < ep.FirstSeq {
-			break
-		}
-		segStart := msgIdx
-		for msgIdx < len(allMsgs) && allMsgs[msgIdx].Seq <= ep.LastSeq {
-			msgIdx++
-		}
-		segMsgs := allMsgs[segStart:msgIdx]
-		if len(segMsgs) == 0 || segMsgs[0].Seq != ep.FirstSeq || segMsgs[len(segMsgs)-1].Seq != ep.LastSeq {
-			break
-		}
-		curHash = chainPrefixHash(curHash, segMsgs)
-		if curHash != ep.PrefixHash {
-			break
-		}
-		intactCount = i + 1
-		intactMsgEnd = msgIdx
-		out.HasIntactPrefix = true
-		out.IntactLastSeq = ep.LastSeq
-		out.IntactHash = curHash
-		if ep.Scope != "" && ep.Scope != "workspace:general" {
-			out.LastIntactScope = ep.Scope
-		}
-	}
-	if out.HasIntactPrefix {
-		out.IntactEps = eps[:intactCount]
-		out.IntactMsgs = allMsgs[:intactMsgEnd]
-		out.TailMsgs = allMsgs[intactMsgEnd:]
-	}
-	return out
-}
-
-func newPartialRewriteCleanup(cfg *config.Config, sourceID, app, personaMode string, fork prefixForkResult) *rewriteCleanup {
-	intactAnchors := make(map[string]bool, len(fork.IntactMsgs))
-	intactMsgIDs := make(map[int64]bool, len(fork.IntactMsgs))
-	for _, m := range fork.IntactMsgs {
-		if m.Anchor != "" {
-			intactAnchors[m.Anchor] = true
-		}
-		if m.ID > 0 {
-			intactMsgIDs[m.ID] = true
-		}
-	}
-	var intactCleaned []envelope.CleanedMessage
-	if cfg != nil && len(fork.IntactMsgs) > 0 {
-		intactCleaned = envelope.ProcessSession(fork.IntactMsgs, cfg, envelope.SessionOptions{
-			SessionApp:     app,
-			PersonaMode:    personaMode,
-			IsContinuation: false,
-		}).Messages
-	}
-	return &rewriteCleanup{
-		sourceID:       sourceID,
-		intactLastSeq:  fork.IntactLastSeq,
-		intactAnchors:  intactAnchors,
-		intactMsgIDs:   intactMsgIDs,
-		intactEpisodes: fork.IntactEps,
-		intactCleaned:  intactCleaned,
-	}
-}
-
-// isIntactSessionAnchor reports whether a session-scoped anchor belongs to the
-// Merkle-verified intact prefix (0..IntactLastSeq).
-//   - JSONL transcripts carry immutable physical #L line anchors, so exact membership
-//     in intactAnchors is necessary and sufficient.
-//   - H8C transcripts can shift per-message #id<rowid> across rebuilds; check current
-//     intact IDs and intact episode ID ranges first, then verify occurred_at + human_quote
-//     against the SHA-256-verified intact prefix messages.
-func (c *rewriteCleanup) isIntactSessionAnchor(anchor string, isAuthority bool, occurredAt int64, humanQuote string) bool {
-	if c.intactAnchors[anchor] {
-		return true
-	}
-	if c.sourceID == "jsonl" || strings.HasPrefix(anchor, "jsonl://") {
-		return false
-	}
-	id, ok := parseH8CAnchorMsgID(anchor)
-	if !ok {
-		return true
-	}
-	if c.intactMsgIDs[id] {
-		return true
-	}
-	for _, ep := range c.intactEpisodes {
-		if id >= ep.FirstMsgID && id <= ep.LastMsgID && c.hasIntactTimestamp(isAuthority, occurredAt) {
-			return true
-		}
-	}
-	return c.matchesIntactMessage(isAuthority, occurredAt, humanQuote)
-}
-
-func (c *rewriteCleanup) hasIntactTimestamp(isAuthority bool, occurredAt int64) bool {
-	if occurredAt <= 0 {
-		return true
-	}
-	for _, cm := range c.intactCleaned {
-		if isAuthority && cm.AuthorKind != envelope.AuthorHuman {
-			continue
-		}
-		if cm.Raw.Time == occurredAt {
-			return true
-		}
-	}
-	return false
-}
-
-func (c *rewriteCleanup) matchesIntactMessage(isAuthority bool, occurredAt int64, humanQuote string) bool {
-	normQuote := guard.NormalizeQuote(humanQuote)
-	for _, cm := range c.intactCleaned {
-		if isAuthority && cm.AuthorKind != envelope.AuthorHuman {
-			continue
-		}
-		if occurredAt > 0 && cm.Raw.Time != occurredAt {
-			continue
-		}
-		if normQuote != "" {
-			if strings.Contains(guard.NormalizeQuote(cm.CleanText), normQuote) {
-				return true
-			}
-			continue
-		}
-		if isAuthority {
-			if occurredAt > 0 && utf8.RuneCountInString(strings.TrimSpace(cm.CleanText)) < 12 {
-				return true
-			}
-			continue
-		}
-		if occurredAt > 0 {
-			return true
-		}
-	}
-	return false
-}
-
-func applyRewriteCleanup(ctx context.Context, tx *sql.Tx, sourceID string, ref source.SessionRef, cleanup *rewriteCleanup) error {
-	if cleanup == nil {
-		return nil
-	}
-	prefixes := episodeAnchorPrefixes(ref)
-	if cleanup.full {
-		if err := store.RetractUnreferencedSessionNotes(ctx, tx, prefixes, "source_rewritten"); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `DELETE FROM episodes WHERE source_id = ? AND node_id = ? AND session_key = ?;`,
-			sourceID, ref.NodeID, ref.SessionKey)
-		return err
-	}
-	err := store.RetractUnreferencedNotesWhere(ctx, tx, "source_rewritten", func(n store.RetractableNote) bool {
-		if store.AnchorMatchesSources(n.AuthorityAnchor, prefixes) {
-			return !cleanup.isIntactSessionAnchor(n.AuthorityAnchor, true, n.OccurredAt, n.HumanQuote)
-		}
-		for _, a := range n.Anchors {
-			if store.AnchorMatchesSources(a, prefixes) && !cleanup.isIntactSessionAnchor(a, false, n.OccurredAt, n.HumanQuote) {
-				return true
-			}
-		}
-		return false
-	})
-	if err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM episodes WHERE source_id = ? AND node_id = ? AND session_key = ? AND first_seq > ?;`,
-		sourceID, ref.NodeID, ref.SessionKey, cleanup.intactLastSeq)
-	return err
-}
-
-func commitTruncatedTailRewrite(
-	ctx context.Context,
-	w *store.Writer,
-	sourceID string,
-	ref source.SessionRef,
-	cleanup *rewriteCleanup,
-	lastIntactFirstSeq int64,
-	newLastMsgTime int64,
-	rev int64,
-) (bool, error) {
-	tx, err := w.DB().BeginTx(ctx, nil)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
-
-	if err := applyRewriteCleanup(ctx, tx, sourceID, ref, cleanup); err != nil {
-		return false, err
-	}
-	if _, err := tx.ExecContext(ctx, `
-UPDATE episodes
-SET last_msg_time = max(last_msg_time, ?), content_rev = ?
-WHERE source_id = ? AND node_id = ? AND session_key = ? AND first_seq = ?;`,
-		newLastMsgTime, rev, sourceID, ref.NodeID, ref.SessionKey, lastIntactFirstSeq); err != nil {
-		return false, err
-	}
-	if _, err := store.BumpRev(ctx, tx); err != nil {
-		return false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return false, err
-	}
-	return true, nil
-}
-
-func parseH8CAnchorMsgID(anchor string) (int64, bool) {
-	if !strings.HasPrefix(anchor, "h8c://") {
-		return 0, false
-	}
-	if idx := strings.LastIndex(anchor, "#id"); idx >= 0 {
-		if id, err := strconv.ParseInt(anchor[idx+3:], 10, 64); err == nil && id > 0 {
-			return id, true
-		}
-	}
-	return 0, false
-}
-
-type rowQuerier interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}
-
-func loadSessionBinding(ctx context.Context, db rowQuerier, nodeID, sessionKey string) (sessionBindingRow, bool, error) {
-	var b sessionBindingRow
-	err := db.QueryRowContext(ctx, `
-SELECT node_id, node_name, scope, domain, persona_mode
-FROM session_bindings
-WHERE node_id = ? AND session_key = ?;`, nodeID, sessionKey).Scan(&b.NodeID, &b.NodeName, &b.Scope, &b.Domain, &b.PersonaMode)
-	if errors.Is(err, sql.ErrNoRows) {
-		return sessionBindingRow{}, false, nil
-	}
-	if err != nil {
-		return sessionBindingRow{}, false, err
-	}
-	return b, true, nil
-}
-
-func loadActiveRuleSummaries(ctx context.Context, db *sql.DB) ([]activeRuleSummary, error) {
-	rows, err := db.QueryContext(ctx, `
-SELECT slot_key, domain, category, scope_filter, statement
-FROM slot_rules WHERE active = 1 ORDER BY slot_key ASC LIMIT 80;`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []activeRuleSummary
-	for rows.Next() {
-		var r activeRuleSummary
-		if err := rows.Scan(&r.SlotKey, &r.Domain, &r.Category, &r.ScopeFilter, &r.Statement); err != nil {
-			return nil, err
-		}
-		out = append(out, r)
-	}
-	return out, rows.Err()
-}
-
-func loadActiveMarkSummaries(ctx context.Context, db *sql.DB) ([]activeMarkSummary, error) {
-	rows, err := db.QueryContext(ctx, `
-SELECT trigger_key, match_tokens, lesson
-FROM marks ORDER BY hit_count DESC, last_hit_at DESC LIMIT 80;`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []activeMarkSummary
-	for rows.Next() {
-		var m activeMarkSummary
-		if err := rows.Scan(&m.TriggerKey, &m.MatchTokens, &m.Lesson); err != nil {
-			return nil, err
-		}
-		out = append(out, m)
-	}
-	return out, rows.Err()
-}
-
-func loadRecentScopeNotes(ctx context.Context, db *sql.DB, scope string) ([]recentNoteSummary, error) {
-	rows, err := db.QueryContext(ctx, `
-SELECT id, day_local, status_tag, title, decision
-FROM event_notes
-WHERE scope = ? AND retracted = 0 AND redacted = 0
-ORDER BY occurred_at DESC
-LIMIT 12;`, scope)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []recentNoteSummary
-	for rows.Next() {
-		var n recentNoteSummary
-		if err := rows.Scan(&n.ID, &n.DayLocal, &n.StatusTag, &n.Title, &n.Decision); err != nil {
-			return nil, err
-		}
-		out = append(out, n)
-	}
-	return out, rows.Err()
-}
-
-func parseSinceMs(raw string) int64 {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0
-	}
-	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-		return t.UnixMilli()
-	}
-	if t, err := time.Parse(time.RFC3339, raw); err == nil {
-		return t.UnixMilli()
-	}
-	if t, err := time.Parse("2006-01-02", raw); err == nil {
-		return t.UnixMilli()
-	}
-	return 0
 }

@@ -1,6 +1,8 @@
 package compile_test
 
 import (
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/compile"
 	"github.com/Hebi8/hebi8-spine/internal/envelope"
 	"github.com/Hebi8/hebi8-spine/internal/llm"
+	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/source"
 	"github.com/Hebi8/hebi8-spine/internal/spinetest"
 	"github.com/Hebi8/hebi8-spine/internal/store"
@@ -69,26 +72,14 @@ func TestStage1PriorContextShortConfirmDowngradeSecretsAndQuarantine(t *testing.
 		case strings.Contains(req.Prompt, "codex:poison"):
 			return llm.Response{}, errors.New("upstream 500 boom")
 		case strings.Contains(req.Prompt, "codex:worker-only"):
-			return llm.Response{ModelID: "fake-llm", RawJSON: []byte(`{
-				"notes":[{"title":"噪音便签","decision":"不该落盘","tech_why":"","human_quote":"","premise":"","pain_summary":"","kind":"pitfall","status_tag":"decided","domain":"work","occurred_at":1796378402000,"anchors":["h8c://desk/codex:worker-only#id2"],"authority_anchor":"h8c://desk/codex:worker-only#id1","supersedes_id":""}],
-				"rule_updates":[],
-				"marks":[{"trigger_key":"mech:sqlite-lock","match_tokens":"go,sqlite,lock","valence":-0.7,"lesson":"并发读写必须分离只读快照连接","is_self_friction":false,"anchors":["h8c://desk/codex:worker-only#id2"]}]
-			}`)}, nil
+			return llm.Response{ModelID: "fake-llm", RawJSON: []byte(`{"notes":[{"title":"噪音便签","decision":"不该落盘","kind":"pitfall","status_tag":"decided","domain":"work","occurred_at":1796378402000,"anchors":["h8c://desk/codex:worker-only#id2"],"authority_anchor":"h8c://desk/codex:worker-only#id1"}],"rule_updates":[],"marks":[{"trigger_key":"mech:sqlite-lock","match_tokens":"go,sqlite,lock","valence":-0.7,"lesson":"并发读写必须分离只读快照连接","anchors":["h8c://desk/codex:worker-only#id2"]}]}`)}, nil
 		case strings.Contains(req.Prompt, "codex:unverified-commit"):
-			return llm.Response{ModelID: "fake-llm", RawJSON: []byte(`{
-				"notes":[{"title":"同步超时改动","decision":"把超时调到 20s，附带凭据 sk-` + `1234567890abcdefghijklmnop","tech_why":"日志含 sk-ant-1234567890abcdefghijklmnop","human_quote":"","premise":"","pain_summary":"","kind":"decision","status_tag":"decided","domain":"life","occurred_at":1796378403000,"anchors":["h8c://desk/codex:unverified-commit#id2"],"authority_anchor":"h8c://desk/codex:unverified-commit#id2","supersedes_id":""}],
-				"rule_updates":[{"slot_key":"rl:bg-forbidden","domain":"life","category":"redline","scope_filter":"*","statement":"后台试图新建红线","premise":"","authority_anchor":"h8c://desk/codex:unverified-commit#id1","decided_at":1796378402500}],
-				"marks":[]
-			}`)}, nil
+			return llm.Response{ModelID: "fake-llm", RawJSON: []byte(`{"notes":[{"title":"同步超时改动","decision":"把超时调到 20s，附带凭据 sk-` + `1234567890abcdefghijklmnop","tech_why":"日志含 sk-ant-1234567890abcdefghijklmnop","kind":"decision","status_tag":"decided","domain":"life","occurred_at":1796378403000,"anchors":["h8c://desk/codex:unverified-commit#id2"],"authority_anchor":"h8c://desk/codex:unverified-commit#id2"}],"rule_updates":[{"slot_key":"rl:bg-forbidden","domain":"life","category":"redline","scope_filter":"*","statement":"后台试图新建红线","authority_anchor":"h8c://desk/codex:unverified-commit#id1","decided_at":1796378402500}],"marks":[]}`)}, nil
 		case strings.Contains(req.Prompt, "按照b吧"):
 			if strings.Contains(req.Prompt, "PRIOR_CONTEXT") && strings.Contains(req.Prompt, "方案 B：严格单写者") {
 				sawPriorContext = true
 			}
-			return llm.Response{ModelID: "fake-llm", RawJSON: []byte(`{
-				"notes":[{"title":"定稿单写者快照路线","decision":"选方案 B：严格单写者 + 10 表只读快照","tech_why":"避免并发锁死","human_quote":"按照b吧","premise":"跨端只读快照","pain_summary":"","kind":"decision","status_tag":"decided","domain":"life","occurred_at":1796382000000,"anchors":["h8c://desk/claude-code:s-short#id12"],"authority_anchor":"h8c://desk/claude-code:s-short#id12","supersedes_id":""}],
-				"rule_updates":[],
-				"marks":[]
-			}`)}, nil
+			return llm.Response{ModelID: "fake-llm", RawJSON: []byte(`{"notes":[{"title":"定稿单写者快照路线","decision":"选方案 B：严格单写者 + 10 表只读快照","tech_why":"避免并发锁死","human_quote":"按照b吧","premise":"跨端只读快照","kind":"decision","status_tag":"decided","domain":"life","occurred_at":1796382000000,"anchors":["h8c://desk/claude-code:s-short#id12"],"authority_anchor":"h8c://desk/claude-code:s-short#id12"}],"rule_updates":[],"marks":[]}`)}, nil
 		default:
 			return llm.Response{ModelID: "fake-llm", RawJSON: []byte(`{"notes":[],"rule_updates":[],"marks":[]}`)}, nil
 		}
@@ -526,27 +517,15 @@ func TestStage1WorkerUnattendedDenoisingTakeoverAndHeadRetry(t *testing.T) {
 			t.Errorf("quiet session unexpectedly sent to LLM: %s", req.Prompt[:min(len(req.Prompt), 120)])
 			return llm.Response{ModelID: "fake", RawJSON: []byte(`{"notes":[],"rule_updates":[],"marks":[]}`)}, nil
 		case strings.Contains(req.Prompt, "antigravity:unattended-friction"):
-			return llm.Response{ModelID: "fake", RawJSON: []byte(fmt.Sprintf(`{
-				"notes":[{"title":"无人值守过程卡","decision":"不应写入","tech_why":"","human_quote":"","premise":"","pain_summary":"","kind":"exploration","status_tag":"proposed_unconfirmed","domain":"work","occurred_at":%d,"anchors":["h8c://desk/antigravity:unattended-friction#id2"],"authority_anchor":"","supersedes_id":""}],
-				"rule_updates":[],
-				"marks":[{"trigger_key":"mech:unattended-lock","match_tokens":"go,sqlite","valence":-0.7,"lesson":"无人值守校验必须使用只读连接","is_self_friction":false,"anchors":["h8c://desk/antigravity:unattended-friction#id2"]}]
-			}`, msgMs+2000))}, nil
+			return llm.Response{ModelID: "fake", RawJSON: []byte(fmt.Sprintf(`{"notes":[{"title":"无人值守过程卡","decision":"不应写入","kind":"exploration","status_tag":"proposed_unconfirmed","domain":"work","occurred_at":%d,"anchors":["h8c://desk/antigravity:unattended-friction#id2"]}],"rule_updates":[],"marks":[{"trigger_key":"mech:unattended-lock","match_tokens":"go,sqlite","valence":-0.7,"lesson":"无人值守校验必须使用只读连接","anchors":["h8c://desk/antigravity:unattended-friction#id2"]}]}`, msgMs+2000))}, nil
 		case strings.Contains(req.Prompt, "antigravity:worker-takeover"):
-			return llm.Response{ModelID: "fake", RawJSON: []byte(fmt.Sprintf(`{
-				"notes":[{"title":"真人接管拍板","decision":"保留单写者方案，不叠兼容层","tech_why":"","human_quote":"定下来保留单写者方案，不要叠兼容层","premise":"单用户工作台","pain_summary":"","kind":"decision","status_tag":"decided","domain":"work","occurred_at":%d,"anchors":["h8c://desk/antigravity:worker-takeover#id3"],"authority_anchor":"h8c://desk/antigravity:worker-takeover#id3","supersedes_id":""}],
-				"rule_updates":[],
-				"marks":[]
-			}`, msgMs+3500))}, nil
+			return llm.Response{ModelID: "fake", RawJSON: []byte(fmt.Sprintf(`{"notes":[{"title":"真人接管拍板","decision":"保留单写者方案，不叠兼容层","human_quote":"定下来保留单写者方案，不要叠兼容层","premise":"单用户工作台","kind":"decision","status_tag":"decided","domain":"work","occurred_at":%d,"anchors":["h8c://desk/antigravity:worker-takeover#id3"],"authority_anchor":"h8c://desk/antigravity:worker-takeover#id3"}],"rule_updates":[],"marks":[]}`, msgMs+3500))}, nil
 		case strings.Contains(req.Prompt, "codex:worker-retry"):
 			retryAttempts++
 			if retryAttempts == 1 {
 				return llm.Response{}, errors.New("temporary parse failure")
 			}
-			return llm.Response{ModelID: "fake", RawJSON: []byte(fmt.Sprintf(`{
-				"notes":[{"title":"重试阶段伪过程卡","decision":"MarksOnly 必须拦住","tech_why":"","human_quote":"","premise":"","pain_summary":"","kind":"exploration","status_tag":"implemented_unverified","domain":"work","occurred_at":%d,"anchors":["h8c://desk/codex:worker-retry#id2"],"authority_anchor":"","supersedes_id":""}],
-				"rule_updates":[],
-				"marks":[{"trigger_key":"mech:retry-build-tag","match_tokens":"go,build","valence":-0.6,"lesson":"跨平台构建前检查 CGO_ENABLED=0 标签","is_self_friction":false,"anchors":["h8c://desk/codex:worker-retry#id2"]}]
-			}`, msgMs+4500))}, nil
+			return llm.Response{ModelID: "fake", RawJSON: []byte(fmt.Sprintf(`{"notes":[{"title":"重试阶段伪过程卡","decision":"MarksOnly 必须拦住","kind":"exploration","status_tag":"implemented_unverified","domain":"work","occurred_at":%d,"anchors":["h8c://desk/codex:worker-retry#id2"]}],"rule_updates":[],"marks":[{"trigger_key":"mech:retry-build-tag","match_tokens":"go,build","valence":-0.6,"lesson":"跨平台构建前检查 CGO_ENABLED=0 标签","anchors":["h8c://desk/codex:worker-retry#id2"]}]}`, msgMs+4500))}, nil
 		default:
 			return llm.Response{ModelID: "fake", RawJSON: []byte(`{"notes":[],"rule_updates":[],"marks":[]}`)}, nil
 		}
@@ -575,4 +554,177 @@ func TestStage1WorkerUnattendedDenoisingTakeoverAndHeadRetry(t *testing.T) {
 		checkRow(t, db, `SELECT status_tag FROM event_notes WHERE title = '真人接管拍板'`, "decided")
 		checkRow(t, db, `SELECT COUNT(*) FROM marks WHERE trigger_key IN ('mech:unattended-lock','mech:retry-build-tag')`, "2")
 	})
+}
+
+func TestStage1BackgroundRuleEscalationAndResurrectionBlocked(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	env := spinetest.NewEnv(t, spinetest.WithRoot("immutable"))
+	env.Config.EnableSelfIteration = false
+	env.Config.EnableTrunk = false
+	env.Config.Source.QuietWindowMin = 0
+
+	msgMs := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC).UnixMilli()
+	nowMs := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC).UnixMilli()
+
+	env.Seed(func(tx *sql.Tx) {
+		for _, r := range []store.SlotRuleInput{
+			{SlotKey: "pref:style", Domain: "work", Category: "preference", Statement: "concise replies", AuthorityAnchor: "cli://desk@t1", DecidedAt: msgMs - 1000},
+			{SlotKey: "pref:retired", Domain: "work", Category: "preference", Statement: "old retired pref", AuthorityAnchor: "cli://desk@t2", DecidedAt: msgMs - 1000},
+		} {
+			if _, err := store.UpsertSlotRule(ctx, tx, env.Config, r); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := store.RetractSlotRule(ctx, tx, "pref:retired", "cli://desk@t3", msgMs-500); err != nil {
+			t.Fatal(err)
+		}
+	})
+	fs := spinetest.NewFakeSource()
+	addSessionCandidate(fs, source.SessionCandidate{Ref: source.SessionRef{NodeID: "nw1", SessionKey: "claude-code:esc-test"}, UpdatedAtMs: msgMs + 1000},
+		h8cMsg("claude-code:esc-test", 1, 0, msgMs, "user", "定下来把风格规则升级为红线，并重新启用已退役的旧偏好。"),
+		h8cMsg("claude-code:esc-test", 2, 1, msgMs+1000, "assistant", "好的。"))
+	gen := &spinetest.FakeGenerator{Fn: func(req llm.Request) (llm.Response, error) {
+		return llm.Response{ModelID: "fake", RawJSON: []byte(fmt.Sprintf(`{"notes":[],"rule_updates":[{"slot_key":"pref:style","domain":"work","category":"redline","scope_filter":"*","statement":"escalated","authority_anchor":"h8c://desk/claude-code:esc-test#id1","decided_at":%d},{"slot_key":"pref:retired","domain":"work","category":"preference","scope_filter":"*","statement":"revived","authority_anchor":"h8c://desk/claude-code:esc-test#id1","decided_at":%d}],"marks":[]}`, msgMs, msgMs))}, nil
+	}}
+	if res, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{NowMs: nowMs, Reader: fs, Generator: gen}); err != nil || res.RulesUpdated != 0 {
+		t.Fatalf("compile.Run res=%+v err=%v", res, err)
+	}
+
+	env.WithWriter(func(w *store.Writer) {
+		checkRow(t, w.DB(), `SELECT category, statement FROM slot_rules WHERE slot_key = 'pref:style'`, "preference", "concise replies")
+		checkRow(t, w.DB(), `SELECT active, statement FROM slot_rules WHERE slot_key = 'pref:retired'`, "0", "old retired pref")
+	})
+}
+
+func buildLongConfirmSession(key string, n int) []source.RawMessage {
+	msgs := make([]source.RawMessage, n)
+	for i := range n {
+		role := "user"
+		if i%2 == 1 {
+			role = "assistant"
+		}
+		msgs[i] = source.RawMessage{
+			ID: int64(i + 1), Seq: int64(i), Role: role,
+			Text: fmt.Sprintf("Human turn %d confirming architecture choice %d.", i, i),
+			Time: 1796380000000 + int64(i)*1000, Anchor: fmt.Sprintf("h8c://nw1/%s#id%d", key, i+1),
+		}
+	}
+	return msgs
+}
+
+func writeInboxBindOp(inboxDir, tag, key, scope, domain, mode string, at int64) {
+	payload, _ := json.Marshal(outbox.SessionBindPayload{
+		NodeID: "nw1", NodeName: "desk", SessionKey: key, Host: "claude", Scope: scope, Domain: domain, PersonaMode: mode, BoundAt: at,
+	})
+	_, _ = outbox.WriteInboxOp(inboxDir, outbox.Op{
+		V: 1, OpID: fixtureID(tag), Kind: outbox.KindSessionBind, Origin: outbox.OriginHook, NodeID: "nw1", SessionKey: key, CreatedAt: at, Payload: payload,
+	}, at)
+}
+
+func TestStage1InterleavedStage0OffAndRebind(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	// 1. Interleaved session_bind(persona_mode='off') mid-session aborts remaining chunks without leaking unredacted notes.
+	{
+		env := newCompileEnv(t)
+		env.Config.EnableTrunk = false
+		src := spinetest.NewFakeSource()
+		addSessionCandidate(src, source.SessionCandidate{
+			Ref: source.SessionRef{NodeID: "nw1", NodeName: "desk", SessionKey: "claude-code:mid-off"}, App: "claude-code", UpdatedAtMs: 1796380100000,
+		}, buildLongConfirmSession("claude-code:mid-off", 44)...)
+		extractCalls := 0
+		gen := &spinetest.FakeGenerator{Fn: func(req llm.Request) (llm.Response, error) {
+			extractCalls++
+			if extractCalls == 1 {
+				writeInboxBindOp(env.Paths.InboxDir(), "mid_off", "claude-code:mid-off", "repo:acme/app", "work", "off", 1796380050000)
+				return llm.Response{ModelID: "fake", RawJSON: []byte(`{"notes":[{"kind":"decision","status_tag":"decided","title":"Chunk0","decision":"Chunk0 secret","authority_anchor":"h8c://nw1/claude-code:mid-off#id1","anchors":["h8c://nw1/claude-code:mid-off#id1"]}],"rule_updates":[],"marks":[]}`)}, nil
+			}
+			return llm.Response{ModelID: "fake", RawJSON: []byte(`{"notes":[{"kind":"decision","status_tag":"decided","title":"Chunk1Leak","decision":"Chunk1 leak","authority_anchor":"h8c://nw1/claude-code:mid-off#id41","anchors":["h8c://nw1/claude-code:mid-off#id41"]}],"rule_updates":[],"marks":[]}`)}, nil
+		}}
+		if _, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Reader: src, Generator: gen, IgnoreQuietWindow: true, NowMs: 1796385000000}); err != nil {
+			t.Fatalf("compile mid-off: %v", err)
+		}
+		if extractCalls != 1 {
+			t.Fatalf("expected chunk 1 to abort after mid-session off bind, got %d extract calls", extractCalls)
+		}
+		env.WithWriter(func(w *store.Writer) { checkRow(t, w.DB(), `SELECT COUNT(*) FROM event_notes WHERE redacted = 0`, "0") })
+	}
+
+	// 2. Interleaved scope/domain rebind restarts session cleanly from seq 0 under authoritative scope/domain.
+	{
+		env := newCompileEnv(t)
+		env.Config.EnableTrunk = false
+		src := spinetest.NewFakeSource()
+		rebindMsgs := buildLongConfirmSession("claude-code:mid-rebind", 44)
+		rebindMsgs[1].Calls = []source.ToolCall{{Tool: "bash", Output: "err", Error: true}, {Tool: "bash", Output: "err", Error: true}}
+		addSessionCandidate(src, source.SessionCandidate{
+			Ref: source.SessionRef{NodeID: "nw1", NodeName: "desk", SessionKey: "claude-code:mid-rebind"}, App: "claude-code", UpdatedAtMs: 1796380100000,
+		}, rebindMsgs...)
+		extractCalls := 0
+		gen := &spinetest.FakeGenerator{Fn: func(req llm.Request) (llm.Response, error) {
+			extractCalls++
+			if extractCalls == 1 {
+				writeInboxBindOp(env.Paths.InboxDir(), "mid_rebind", "claude-code:mid-rebind", "repo:acme/rebound", "work", "interactive", 1796380050000)
+			}
+			anchor, marksJSON := "h8c://nw1/claude-code:mid-rebind#id1", `[{"trigger_key":"mech:rebind-idem","match_tokens":"go,rebind","valence":-0.6,"lesson":"idempotent replay","anchors":["h8c://nw1/claude-code:mid-rebind#id1"]}]`
+			if strings.Contains(req.Prompt, "#id41") {
+				anchor, marksJSON = "h8c://nw1/claude-code:mid-rebind#id41", `[]`
+			}
+			return llm.Response{ModelID: "fake", RawJSON: []byte(fmt.Sprintf(`{"notes":[{"kind":"decision","status_tag":"decided","title":"Call%d","decision":"Rebound decision","authority_anchor":%q,"anchors":[%q]}],"rule_updates":[],"marks":%s}`, extractCalls, anchor, anchor, marksJSON))}, nil
+		}}
+		if _, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Reader: src, Generator: gen, IgnoreQuietWindow: true, NowMs: 1796385000000}); err != nil {
+			t.Fatalf("compile mid-rebind: %v", err)
+		}
+		env.WithWriter(func(w *store.Writer) {
+			checkRow(t, w.DB(), `SELECT COUNT(*) FROM event_notes WHERE retracted = 0 AND scope = 'repo:acme/rebound' AND domain = 'work'`, "2")
+			checkRow(t, w.DB(), `SELECT COUNT(*) FROM event_notes WHERE retracted = 0 AND scope <> 'repo:acme/rebound'`, "0")
+			checkRow(t, w.DB(), `SELECT hit_count FROM marks WHERE trigger_key = 'mech:rebind-idem'`, "1")
+		})
+	}
+}
+
+func TestStage1MatchingLateBindAndYieldExportWindow(t *testing.T) {
+	ctx := t.Context()
+	env := newCompileEnv(t)
+	env.Config.EnableTrunk = false
+	src := spinetest.NewFakeSource()
+	addSessionCandidate(src, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "nw1", NodeName: "desk", SessionKey: "claude-code:mid-match"}, App: "claude-code", UpdatedAtMs: 1796380200000,
+	}, buildLongConfirmSession("claude-code:mid-match", 84)...)
+
+	injected := false
+	compile.TestStage0YieldAfterRunHook = func() {
+		if !injected {
+			injected = true
+			payload, _ := json.Marshal(outbox.SessionBindPayload{
+				NodeID: "nw1", NodeName: "desk", SessionKey: "claude-code:mid-match", Host: "claude", Scope: "workspace:general", Domain: "life", PersonaMode: "off", BoundAt: 1796380090000,
+			})
+			_ = outbox.Append(env.Paths.OutboxLock(), env.Paths.OutboxFile(), outbox.Op{
+				V: 1, OpID: fixtureID("mid_export_off"), Kind: outbox.KindSessionBind, Origin: outbox.OriginHook, NodeID: "nw1", SessionKey: "claude-code:mid-match", CreatedAt: 1796380090000, Payload: payload,
+			}, false)
+		}
+	}
+	defer func() { compile.TestStage0YieldAfterRunHook = nil }()
+
+	extractCalls, chunk0Calls := 0, 0
+	gen := &spinetest.FakeGenerator{Fn: func(req llm.Request) (llm.Response, error) {
+		extractCalls++
+		if strings.Contains(req.Prompt, "#id1") && !strings.Contains(req.Prompt, "#id41") {
+			chunk0Calls++
+		}
+		if extractCalls == 1 {
+			writeInboxBindOp(env.Paths.InboxDir(), "mid_match", "claude-code:mid-match", "workspace:general", "life", "interactive", 1796380050000)
+			return llm.Response{ModelID: "fake", RawJSON: []byte(`{"notes":[{"kind":"decision","status_tag":"decided","title":"Match0","decision":"Chunk0 decision","authority_anchor":"h8c://nw1/claude-code:mid-match#id1","anchors":["h8c://nw1/claude-code:mid-match#id1"]}],"rule_updates":[],"marks":[]}`)}, nil
+		}
+		return llm.Response{ModelID: "fake", RawJSON: []byte(`{"notes":[{"kind":"decision","status_tag":"decided","title":"Match1","decision":"Chunk1 decision","authority_anchor":"h8c://nw1/claude-code:mid-match#id41","anchors":["h8c://nw1/claude-code:mid-match#id41"]}],"rule_updates":[],"marks":[]}`)}, nil
+	}}
+	if _, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Reader: src, Generator: gen, IgnoreQuietWindow: true, NowMs: 1796385000000}); err != nil {
+		t.Fatalf("compile mid-match: %v", err)
+	}
+	if chunk0Calls != 1 || extractCalls != 2 {
+		t.Fatalf("unexpected chunk0Calls=%d (want 1) extractCalls=%d (want 2)", chunk0Calls, extractCalls)
+	}
+	env.WithWriter(func(w *store.Writer) { checkRow(t, w.DB(), `SELECT COUNT(*) FROM event_notes WHERE redacted = 0`, "0") })
 }

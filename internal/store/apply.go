@@ -511,20 +511,14 @@ func hasSessionContent(ctx context.Context, tx *sql.Tx, prefixes []string) bool 
 			if err := rows.Scan(&anchorsStr, &auth); err != nil {
 				break
 			}
-			if anchorMatchesSources(auth, prefixes) {
+			if anchorMatchesSources(auth, prefixes) || jsonAnchorsMatch(anchorsStr, prefixes) {
 				return true
-			}
-			var anchors []string
-			_ = json.Unmarshal([]byte(anchorsStr), &anchors)
-			for _, a := range anchors {
-				if anchorMatchesSources(a, prefixes) {
-					return true
-				}
 			}
 		}
 	}
 	owRows, err := tx.QueryContext(ctx, `SELECT anchor FROM open_works
 UNION ALL SELECT authority_anchor FROM slot_rules
+UNION ALL SELECT v FROM meta WHERE k GLOB 'slot_stmt_anchor:*' OR k GLOB 'slot_prev_anchor:*'
 UNION ALL SELECT resolution_anchor FROM proposals WHERE resolution_anchor IS NOT NULL`)
 	if err == nil {
 		defer owRows.Close()
@@ -542,23 +536,8 @@ UNION ALL SELECT resolution_anchor FROM proposals WHERE resolution_anchor IS NOT
 }
 
 func rebindSessionOpenWorks(ctx context.Context, tx *sql.Tx, prefixes []string, scope, domain string) error {
-	rows, err := tx.QueryContext(ctx, `SELECT work_key, anchor FROM open_works`)
+	keys, err := matchingOpenWorkKeys(ctx, tx, prefixes)
 	if err != nil {
-		return err
-	}
-	var keys []string
-	for rows.Next() {
-		var k, a string
-		if err := rows.Scan(&k, &a); err != nil {
-			rows.Close()
-			return err
-		}
-		if anchorMatchesSources(a, prefixes) {
-			keys = append(keys, k)
-		}
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
 		return err
 	}
 	for _, k := range keys {
@@ -752,9 +731,10 @@ func (w *Writer) ReadProcessedOps(ctx context.Context) (map[string]outbox.Proces
 
 // InternalStats reports compiler-internal diagnostics for h8s status when local spine.db exists.
 type InternalStats struct {
-	QuarantinedEpisodes int   `json:"quarantined_episodes"`
-	SessionBindings     int   `json:"session_bindings"`
-	LastIterationAt     int64 `json:"last_iteration_at"`
+	QuarantinedEpisodes int      `json:"quarantined_episodes"`
+	SessionBindings     int      `json:"session_bindings"`
+	LastIterationAt     int64    `json:"last_iteration_at"`
+	CoreWarnings        []string `json:"core_warnings,omitempty"`
 }
 
 // ReadInternalStats opens spine.db read-only (no compile.lock needed) for status diagnostics.
@@ -780,6 +760,16 @@ func ReadInternalStats(ctx context.Context, spineDBPath string) (*InternalStats,
 	var lastIter string
 	if err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT v FROM meta WHERE k = 'last_iteration_at'), '0')`).Scan(&lastIter); err == nil {
 		_, _ = fmt.Sscanf(lastIter, "%d", &st.LastIterationAt)
+	}
+	wRows, err := db.QueryContext(ctx, `SELECT v FROM meta WHERE k LIKE 'core_taint:%' ORDER BY k ASC`)
+	if err == nil {
+		for wRows.Next() {
+			var warn string
+			if scanErr := wRows.Scan(&warn); scanErr == nil && warn != "" {
+				st.CoreWarnings = append(st.CoreWarnings, warn)
+			}
+		}
+		wRows.Close()
 	}
 	return &st, nil
 }

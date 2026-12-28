@@ -119,7 +119,12 @@ func stripInternalTablesAndVacuum(ctx context.Context, rawPath string) error {
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 
+	if err := sanitizeTaintedCoreFilesInSnapshot(ctx, db); err != nil {
+		return err
+	}
+
 	stmts := []string{
+		"DELETE FROM meta WHERE k GLOB 'core_taint:*' OR k GLOB 'slot_prev_anchor:*' OR k GLOB 'slot_stmt_anchor:*';",
 		"PRAGMA foreign_keys = OFF;",
 		"PRAGMA secure_delete = ON;",
 	}
@@ -137,6 +142,41 @@ func stripInternalTablesAndVacuum(ctx context.Context, rawPath string) error {
 		}
 	}
 	return db.Close()
+}
+
+func sanitizeTaintedCoreFilesInSnapshot(ctx context.Context, db *sql.DB) error {
+	redactedIDs, err := loadRedactedNoteIDs(ctx, db)
+	if err != nil {
+		return fmt.Errorf("load redacted notes for snapshot: %w", err)
+	}
+	if len(redactedIDs) == 0 {
+		return nil
+	}
+
+	for _, name := range []string{"self.md", "counterpart.md"} {
+		var curContent string
+		if err := db.QueryRowContext(ctx, `SELECT content FROM core_files WHERE name = ?`, name).Scan(&curContent); err != nil {
+			if err == sql.ErrNoRows {
+				continue
+			}
+			return fmt.Errorf("load core file %s for snapshot strip: %w", name, err)
+		}
+		stripped := stripRedactedCoreLines(curContent, redactedIDs)
+		if stripped == curContent {
+			continue
+		}
+		if stripped == "" {
+			if _, err := db.ExecContext(ctx, `DELETE FROM core_files WHERE name = ?`, name); err != nil {
+				return fmt.Errorf("delete stripped core file %s in snapshot: %w", name, err)
+			}
+		} else {
+			if _, err := db.ExecContext(ctx, `UPDATE core_files SET content = ?, sha256 = ? WHERE name = ?`,
+				stripped, sha256Hex(stripped), name); err != nil {
+				return fmt.Errorf("update stripped core file %s in snapshot: %w", name, err)
+			}
+		}
+	}
+	return nil
 }
 
 // VerifySnapshotFile opens a snapshot .db read-only and verifies:

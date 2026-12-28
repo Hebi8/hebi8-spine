@@ -18,9 +18,7 @@ MAX_REAP_SLEEPS = 2
 PROD_EXTS = (".go", ".ts", ".tsx", ".mjs", ".js")
 WEB_EXTS = (".ts", ".tsx", ".mjs", ".js")
 LEGACY_PROD_FILE_CEILINGS = {
-    "internal/compile/stage1.go": 2320,
     "pkg/opening/opening.go": 1750,
-    "internal/store/store.go": 1600,
     "desktop/internal/stack/manager.go": 1520,
     "pkg/spine/reader.go": 1250,
 }
