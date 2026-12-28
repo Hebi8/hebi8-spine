@@ -31,7 +31,11 @@ def git_ok(*args: str) -> bool:
 
 def default_rev_range() -> str:
     if git_ok("rev-parse", "--verify", "--quiet", "origin/master"):
-        return "origin/master..HEAD"
+        ahead = subprocess.check_output(
+            ["git", "rev-list", "--count", "origin/master..HEAD"], text=True
+        ).strip()
+        if ahead != "0":
+            return "origin/master..HEAD"
     if git_ok("rev-parse", "--verify", "--quiet", "HEAD~1"):
         return "HEAD~1..HEAD"
     return ""

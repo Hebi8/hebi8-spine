@@ -2,6 +2,7 @@ package opening_test
 
 import (
 	"fmt"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -11,6 +12,19 @@ import (
 	"github.com/Hebi8/hebi8-spine/pkg/opening"
 	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
+
+func isRaceBuild() bool {
+	bi, ok := debug.ReadBuildInfo()
+	if !ok {
+		return false
+	}
+	for _, s := range bi.Settings {
+		if s.Key == "-race" && s.Value == "true" {
+			return true
+		}
+	}
+	return false
+}
 
 func TestCleanIntentTextStripsWrappersAndCapsRunes(t *testing.T) {
 	t.Parallel()
@@ -309,8 +323,13 @@ func TestDeterministicRankerUnder2msAtProductionScale(t *testing.T) {
 	if last[0].ID != "n_target" || !last[0].HighConfidenceHit {
 		t.Fatalf("expected n_target top with HighConfidenceHit, got %+v", last[0])
 	}
-	// Allow headroom under -race while asserting fast execution.
-	if median >= 20*time.Millisecond {
-		t.Fatalf("ranking latency too high: %v", median)
+	// Non-race builds assert tight pure-Go latency (<15ms across local & shared 2-vCPU CI VMs);
+	// -race adds 10x-35x ThreadSanitizer shadow-memory instrumentation under parallel package load.
+	ceiling := 15 * time.Millisecond
+	if isRaceBuild() {
+		ceiling = 250 * time.Millisecond
+	}
+	if median >= ceiling {
+		t.Fatalf("ranking latency too high (%v >= %v, race=%v)", median, ceiling, isRaceBuild())
 	}
 }

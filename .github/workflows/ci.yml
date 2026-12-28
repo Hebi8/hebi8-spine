@@ -19,6 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: desktop/go.mod
@@ -36,10 +38,12 @@ jobs:
           set -euo pipefail
           bash scripts/check-privacy.sh
           bash scripts/check-test-health.sh
+          python3 scripts/check-attribution.py
           test -z "$(gofmt -l .)"
           for s in desktop/scripts/*.sh; do bash -n "$s" || exit 1; done
           CGO_ENABLED=0 go vet ./...
           CGO_ENABLED=0 go build ./...
+          CGO_ENABLED=0 go test ./pkg/opening -run TestDeterministicRankerUnder2msAtProductionScale
           go test -race ./...
           npm --prefix desktop/web ci
           npm --prefix desktop/web test

@@ -38,7 +38,7 @@ Applies to `desktop/` (independent Go module `desktop/go.mod`, `CGO_ENABLED=0`) 
 | `desktop/internal/daemon` | `NewServer`, `VerifyLoopbackListen`, `checkRequestOrigin`, `nonceBook`, `sessionBook`, `wsHub`, `handlers_*.go` | Loopback HTTP/WS server, auth guards, and thin route handlers. |
 | `desktop/internal/spine` | `Bridge`, `view.go`, `prism.go`, `cli_hooks.go`, `settings.go`, `accounts.go`, `exec.go` | Read-only `pkg/spine.Reader` views, Opening Prism budget report, serialized CLI hooks + `h8c` skill sync, and `h8s` subprocess bridge. |
 | `desktop/internal/h8c` | `Client` (`client.go`) | Pure Unix `control.sock` proxy for status, sessions, messages, search, and forget. |
-| `desktop/internal/stack` | `Manager`, `codesign.go`, `services.go`, `semver.go` | 4-component release check/install, macOS signature verification, launchd/service management, and safe app relaunch. |
+| `desktop/internal/stack` | `Manager` (`manager.go`, `install.go`, `releases.go`), `codesign.go`, `services.go`, `semver.go` | 4-component release check/install, macOS signature verification, launchd/service management, and safe app relaunch. |
 | `desktop/web/src/` | `api.ts`, `apiExt.ts`, `apiHelpers.ts`, `preview.ts`, `types.ts`, `typesExt.ts` | Typed loopback client, URL bootstrap/token helpers, live WS subscriber, and zero-daemon `?preview=1` fixture engine. |
 | `desktop/web/src/components/` | `FlightStage/` (`flightModel.ts`, `FlightWorkspace.tsx`, `SpineFlightCanvas.tsx`, `zones/`), `SubjectView/`, `AccessView/`, `ArchivesView/`, `TopologyView/` | Five-Bone FlightStage UI, Opening Prism & Core editor, Stack/Hook/Strategy modals, H8C archive reader, and mesh topology view. |
 

@@ -190,8 +190,10 @@ export interface RecallResult {
   expanded_terms?: string[][];
   rules: import("./types").SlotRule[];
   open_works: import("./types").OpenWork[];
+  trunk?: import("./types").TrunkNode[];
   marks: import("./types").Mark[];
   notes: import("./types").EventNote[];
+  proposals?: import("./types").Proposal[];
   snapshot_rev?: number;
 }
 
