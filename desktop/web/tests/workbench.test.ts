@@ -1,13 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  api,
+  connectLiveSocket,
+  consumeUrlBootstrapIfPresent,
   extractBootstrapNonce,
   flattenSessionTree,
+  loginWithPairingToken,
+  logoutSession,
   parsePastedTokenInput,
   resolveInheritedAccount,
+  setStoredToken,
   splitSpineOpening,
   visibleDomainsForScope,
 } from "../src/api.ts";
+import { resetPreviewStore, setPreviewModeForTest } from "../src/preview.ts";
 import {
   accountRowKey,
   buildAccountPatch,
@@ -253,4 +260,92 @@ test("buildAccountPatch and buildAccountSavePayload preserve discovered inherita
   });
   assert.equal(archiveOnlyOff.compile_policy, "archive_only");
   assert.equal(archiveOnlyOff.inject_mode, "off");
+});
+
+test("preview mode serves all 5 bone zones, prism, h8c archives, stack status, and stateful mutations with zero network or storage", async () => {
+  const origFetch = globalThis.fetch;
+  const origWS = globalThis.WebSocket;
+  const origStorage = (globalThis as Record<string, unknown>).localStorage;
+
+  let fetchCalls = 0;
+  let wsCalls = 0;
+  let storageWrites = 0;
+
+  globalThis.fetch = (async () => {
+    fetchCalls += 1;
+    throw new Error("unexpected network fetch in preview mode");
+  }) as unknown as typeof fetch;
+  globalThis.WebSocket = (function () {
+    wsCalls += 1;
+    throw new Error("unexpected WebSocket in preview mode");
+  }) as unknown as typeof WebSocket;
+  (globalThis as Record<string, unknown>).localStorage = {
+    getItem: () => null,
+    setItem: () => { storageWrites += 1; },
+    removeItem: () => { storageWrites += 1; },
+  };
+
+  setPreviewModeForTest(true);
+  resetPreviewStore();
+  try {
+    assert.equal(await consumeUrlBootstrapIfPresent(), true);
+    const disconnect = connectLiveSocket(() => {});
+    disconnect();
+    await logoutSession();
+    await loginWithPairingToken("tok_preview_relogin");
+    await loginWithPairingToken('{"endpoint":"http://127.0.0.1:17880","token":"tok_preview_json"}');
+    setStoredToken("");
+
+    const view = await api.getSpineView();
+    assert.ok(view.proposals.length >= 1, "zone 0 proposals");
+    assert.ok(view.open_works.length >= 1, "zone 0 open_works");
+    assert.ok(view.threads.length >= 1, "zone 0 threads");
+    assert.ok(view.core["root.md"]?.content && view.core["self.md"]?.content && view.core["counterpart.md"]?.content, "zone 1 core");
+    assert.ok(view.slot_rules.length >= 2 && view.marks.length >= 1, "zone 2 rules and marks");
+    assert.ok(view.trunk_nodes.length >= 2 && view.event_notes.length >= 2, "zone 3 trunk and notes");
+
+    const prism = await api.getSpinePrism({ scope: "repo:acme/sync-bus", mode: "interactive" });
+    assert.deepEqual(prism.visible_domains, ["work"]);
+    assert.ok(prism.xml.includes("<spine_context"));
+    assert.ok(prism.items.some((i) => i.status === "domain_isolated"));
+
+    const h8cStatus = await api.getH8CStatus();
+    assert.equal(h8cStatus.online, true);
+    const h8cSess = await api.listH8CSessions();
+    assert.ok((h8cSess.sessions?.length || 0) >= 2, "zone 4 h8c sessions");
+    const h8cMsgs = await api.getH8CMessages({ key: h8cSess.sessions![0].key });
+    assert.ok((h8cMsgs.messages?.length || 0) >= 2);
+    const h8cSearch = await api.searchH8C({ q: "feed_epoch" });
+    assert.ok((h8cSearch.hits?.length || 0) >= 1);
+
+    const stack = await api.getStackStatus({ check: true });
+    assert.ok(stack.components.app?.installed && stack.components.h8s?.installed && stack.components.h8c?.installed);
+    const plugin = await api.getWebChatPluginStatus();
+    assert.equal(plugin.daemon_online, true);
+
+    // Stateful mutations: core edit, proposal approval, account upsert, compile.
+    const startRev = view.snapshot_rev;
+    await api.editCore("self.md", "Updated preview self core.", view.core["self.md"].updated_at);
+    await api.recordSpine("proposal", { target_id: view.proposals[0].id, verdict: "approve" });
+    await api.saveAccount({ provider: "chatgpt", account_key: "chatgpt:alice-dev", scope: "repo:acme/sync-bus", domain: "work", inject_mode: "manual", compile_policy: "compile" });
+    const compileRes = await api.compileSpine({ ignore_quiet_window: true });
+    assert.ok(compileRes.output.includes("preview compile ok"));
+
+    const after = await api.getSpineView();
+    assert.equal(after.core["self.md"].content, "Updated preview self core.");
+    assert.equal(after.proposals.length, view.proposals.length - 1);
+    assert.ok(after.snapshot_rev > startRev);
+    const accts = await api.listAccounts();
+    assert.ok(accts.some((a) => a.account_key === "chatgpt:alice-dev"));
+
+    assert.equal(fetchCalls, 0);
+    assert.equal(wsCalls, 0);
+    assert.equal(storageWrites, 0);
+  } finally {
+    setPreviewModeForTest(null);
+    resetPreviewStore();
+    globalThis.fetch = origFetch;
+    globalThis.WebSocket = origWS;
+    (globalThis as Record<string, unknown>).localStorage = origStorage;
+  }
 });

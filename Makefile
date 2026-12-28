@@ -1,14 +1,17 @@
 GO_RACE_FLAGS ?= -parallel=4
 
-.PHONY: check check-privacy check-test-health fmt-check vet build test test-fast desktop-check
+.PHONY: check check-privacy check-test-health check-attribution fmt-check vet build test test-fast desktop-check
 
-check: check-privacy check-test-health fmt-check vet build test desktop-check
+check: check-privacy check-test-health check-attribution fmt-check vet build test desktop-check
 
 check-privacy:
 	bash scripts/check-privacy.sh
 
 check-test-health:
 	bash scripts/check-test-health.sh
+
+check-attribution:
+	python3 scripts/check-attribution.py
 
 fmt-check:
 	test -z "$$(gofmt -l .)"

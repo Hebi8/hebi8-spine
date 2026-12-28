@@ -3,12 +3,13 @@ import {
   resolveInheritedAccount, splitSpineOpening, visibleDomainsForScope,
 } from "./apiHelpers.ts";
 import { createApiExt } from "./apiExt.ts";
+import { handlePreviewRequest, isPreviewMode } from "./preview.ts";
 import type {
   Account, CompileResult, PairingInfo, RecallResult, SpineView,
 } from "./types.ts";
 
 export {
-  extractBootstrapNonce, flattenSessionTree, parsePastedTokenInput,
+  extractBootstrapNonce, flattenSessionTree, isPreviewMode, parsePastedTokenInput,
   resolveInheritedAccount, splitSpineOpening, visibleDomainsForScope,
 };
 
@@ -37,6 +38,7 @@ export function getStoredToken(): string {
 }
 
 export function setStoredToken(token: string) {
+  if (isPreviewMode()) return;
   try {
     if (token) localStorage.setItem(SESSION_TOKEN_KEY, token);
     else localStorage.removeItem(SESSION_TOKEN_KEY);
@@ -50,6 +52,7 @@ export async function requestJSON<T>(
   init: RequestInit = {},
   auth = true,
 ): Promise<T> {
+  if (isPreviewMode()) return handlePreviewRequest<T>(path, init);
   const headers = new Headers(init.headers || {});
   if (auth) {
     const tok = getStoredToken();
@@ -75,6 +78,7 @@ export async function requestJSON<T>(
 }
 
 export async function consumeUrlBootstrapIfPresent(): Promise<boolean> {
+  if (isPreviewMode()) return true;
   const nonce = extractBootstrapNonce(window.location.hash);
   if (!nonce) return Boolean(getStoredToken());
   window.history.replaceState(null, "", window.location.pathname + window.location.search);
@@ -90,6 +94,7 @@ export async function consumeUrlBootstrapIfPresent(): Promise<boolean> {
 export async function loginWithPairingToken(rawInput: string): Promise<void> {
   const token = parsePastedTokenInput(rawInput);
   if (!token) throw new Error("请输入配对令牌");
+  if (isPreviewMode()) return;
   const res = await requestJSON<{ session_token: string }>(
     "auth/exchange",
     { method: "POST", body: JSON.stringify({ token }) },
@@ -99,6 +104,7 @@ export async function loginWithPairingToken(rawInput: string): Promise<void> {
 }
 
 export async function logoutSession(): Promise<void> {
+  if (isPreviewMode()) return;
   await requestJSON("auth/logout", { method: "POST" });
   setStoredToken("");
 }
@@ -146,6 +152,7 @@ export function connectLiveSocket(
   onInvalidate: (topic: string) => void,
   onUnauthorized?: () => void,
 ): () => void {
+  if (isPreviewMode()) return () => {};
   let closed = false;
   let ws: WebSocket | null = null;
   let hbTimer: number | null = null;

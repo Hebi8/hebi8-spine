@@ -95,7 +95,79 @@ func TestCheckTestHealthGate(t *testing.T) {
 			body: "package demo_test\n" + strings.Repeat("// line\n", 855),
 			want: "exceeds 850-line test file ceiling",
 		},
+		{
+			name: "oversized prod go file",
+			rel:  "pkg/demo/huge_prod.go",
+			body: "package demo\n" + strings.Repeat("// line\n", 1205),
+			want: "exceeds 1200-line production file ceiling",
+		},
+		{
+			name: "oversized prod ts file",
+			rel:  "desktop/web/src/huge.ts",
+			body: strings.Repeat("export const x = 1;\n", 1205),
+			want: "exceeds 1200-line production file ceiling",
+		},
+		{
+			name: "legacy monolith ceiling breach",
+			rel:  "pkg/spine/reader.go",
+			body: "package spine\n" + strings.Repeat("// line\n", 1255),
+			want: "exceeds legacy ratchet ceiling 1250",
+		},
+		{
+			name: "oversized web test file",
+			rel:  "desktop/web/tests/huge.test.ts",
+			body: "import test from \"node:test\";\n" + strings.Repeat("// line\n", 855),
+			want: "exceeds 850-line test file ceiling",
+		},
+		{
+			name: "web anti-cement readFileSync src scan",
+			rel:  "desktop/web/tests/cement.test.ts",
+			body: "import { readFileSync } from \"node:fs\";\nconst src = readFileSync(\"../src/App.tsx\", \"utf8\");\nvoid src;\n",
+			want: "anti-cement",
+		},
+		{
+			name: "web anti-cement ./src relative scan",
+			rel:  "desktop/web/tests/cement_dot_src.test.ts",
+			body: "import { readFileSync } from \"node:fs\";\nconst src = readFileSync(\"./src/App.tsx\", \"utf8\");\nvoid src;\n",
+			want: "anti-cement",
+		},
+		{
+			name: "web anti-cement path join src scan",
+			rel:  "desktop/web/tests/cement_join.test.ts",
+			body: "import { readFileSync } from \"node:fs\";\nimport { join } from \"node:path\";\nconst src = readFileSync(join(process.cwd(), \"src\", \"App.tsx\"), \"utf8\");\nvoid src;\n",
+			want: "anti-cement",
+		},
+		{
+			name: "web anti-cement helper file src scan",
+			rel:  "desktop/web/tests/helper.ts",
+			body: "import { readFileSync } from \"node:fs\";\nexport const dump = () => readFileSync(\"../src/App.tsx\", \"utf8\");\n",
+			want: "anti-cement",
+		},
 	}
+
+	// Legacy monolith within ceiling and web test importing ../src while reading a local fixture must pass.
+	writeFile("pkg/spine/reader.go", "package spine\n"+strings.Repeat("// line\n", 1210))
+	writeFile("desktop/web/tests/clean.test.ts", "import { readFileSync } from \"node:fs\";\nimport { api } from \"../src/api.ts\";\nvoid readFileSync(\"./fixture.json\", \"utf8\");\nvoid api;\n")
+	if out, err := runCheck(); err != nil {
+		t.Fatalf("expected legacy ceiling and fixture read to pass, got: %s (%v)", out, err)
+	}
+	runGit("rm", "-f", "-q", "pkg/spine/reader.go", "desktop/web/tests/clean.test.ts")
+
+	// Partial staging: staged oversized prod file must still fail even if worktree copy is shrunk.
+	t.Run("partial staging prod ceiling", func(t *testing.T) {
+		rel := "desktop/web/src/staged_huge.ts"
+		writeFile(rel, strings.Repeat("export const x = 1;\n", 1205))
+		t.Cleanup(func() {
+			runGit("rm", "-f", "-q", rel)
+		})
+		if err := os.WriteFile(filepath.Join(repo, rel), []byte("export const x = 1;\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := runCheck()
+		if err == nil || !strings.Contains(out, "(index)") || !strings.Contains(out, "exceeds 1200-line production file ceiling") {
+			t.Fatalf("expected staged index ceiling breach, got out=%q err=%v", out, err)
+		}
+	})
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
