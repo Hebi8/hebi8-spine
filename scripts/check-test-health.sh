@@ -17,9 +17,7 @@ MAX_REAP_SLEEPS = 2
 
 PROD_EXTS = (".go", ".ts", ".tsx", ".mjs", ".js")
 WEB_EXTS = (".ts", ".tsx", ".mjs", ".js")
-LEGACY_PROD_FILE_CEILINGS = {
-    "desktop/internal/stack/manager.go": 1520,
-}
+LEGACY_PROD_FILE_CEILINGS = {}
 
 TICKET_FUNC_RE = re.compile(r"^Test(?:B\d+|Issue\d+|Bug\d+|PR\d+)(?:[A-Z_]|$)")
 OPEN_WRITER_RE = re.compile(r"\bstore\.OpenWriter\s*\(")

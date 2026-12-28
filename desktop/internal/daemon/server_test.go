@@ -82,6 +82,33 @@ func newTestPaths(t *testing.T, extra map[string]string) config.Paths {
 	return config.ResolveWith(func(k string) string { return env[k] }, home)
 }
 
+func startTestDaemon(t *testing.T, paths config.Paths, mutate func(*Config, *spine.Bridge)) (string, string, *http.Client) {
+	t.Helper()
+	tok, err := config.EnsureToken(paths.TokenFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge := spine.NewBridge(paths)
+	t.Cleanup(func() { bridge.Close() })
+	cfg := Config{ListenAddr: "127.0.0.1:0", Paths: paths, Bridge: bridge, PairingToken: tok, DisableAutoBootstrap: true}
+	if mutate != nil {
+		mutate(&cfg, bridge)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	srv, err := NewServer(cfg)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	base, errCh, err := srv.Start(ctx)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); <-errCh })
+	return base, tok, &http.Client{Timeout: 5 * time.Second}
+}
+
 func TestLoopbackSecurityAuthAccountsAndRetiredRoutes(t *testing.T) {
 	t.Parallel()
 	for _, bad := range []string{"0.0.0.0:17880", "[::]:17880", "[::1]:17880", "192.168.1.2:17880", "127.0.0.1:", "127.0.0.1:abc", "127.0.0.1:65536"} {
@@ -93,35 +120,9 @@ func TestLoopbackSecurityAuthAccountsAndRetiredRoutes(t *testing.T) {
 		t.Fatalf("default listen = %q err=%v", got, err)
 	}
 
+	ctx := t.Context()
 	paths := newTestPaths(t, nil)
-	tok, err := config.EnsureToken(paths.TokenFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bridge := spine.NewBridge(paths)
-	defer bridge.Close()
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	srv, err := NewServer(Config{
-		ListenAddr:           "127.0.0.1:0",
-		Paths:                paths,
-		Bridge:               bridge,
-		PairingToken:         tok,
-		DisableAutoBootstrap: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, errCh, err := srv.Start(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		cancel()
-		<-errCh
-	}()
-	client := &http.Client{Timeout: 5 * time.Second}
+	base, tok, client := startTestDaemon(t, paths, nil)
 
 	// Security checks: evil origin & DNS rebinding blocked; health reports spine-desktop.
 	resHealth, bodyHealth := doJSON(t, client, "GET", base+"/api/v1/health", "", "", "", nil)
@@ -282,49 +283,25 @@ func TestH8CProxyAndWebChatPluginEndpoints(t *testing.T) {
 		"H8C_WEBCHAT_BIN": wcBin,
 		"H8C_WEBCHAT_URL": wcHealth.URL,
 	})
-	tok, _ := config.EnsureToken(paths.TokenFile)
-	bridge := spine.NewBridge(paths)
-	defer bridge.Close()
-
 	var pluginCalls [][]string
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	srv, err := NewServer(Config{
-		ListenAddr:           "127.0.0.1:0",
-		Paths:                paths,
-		Bridge:               bridge,
-		HTTPClient:           wcHealth.Client(),
-		PairingToken:         tok,
-		DisableAutoBootstrap: true,
-		PluginRunner: func(_ context.Context, name string, args ...string) ([]byte, error) {
+	base, tok, client := startTestDaemon(t, paths, func(c *Config, _ *spine.Bridge) {
+		c.HTTPClient = wcHealth.Client()
+		c.PluginRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
 			mu.Lock()
 			pluginCalls = append(pluginCalls, append([]string{name}, args...))
 			mu.Unlock()
-			if len(args) > 0 && args[0] == "status" {
+			switch {
+			case len(args) > 0 && args[0] == "status":
 				return []byte(`{"daemon_online":true,"extension_ws_clients":2,"managed_extension_dir":"/tmp/nonexistent-ext"}`), nil
-			}
-			if len(args) > 0 && args[0] == "pair" {
+			case len(args) > 0 && args[0] == "pair":
 				return []byte(`{"ok":true,"pair_url":"http://127.0.0.1:17890/ext/pair"}`), nil
-			}
-			if len(args) > 0 && args[0] == "pull" {
+			case len(args) > 0 && args[0] == "pull":
 				return []byte(`{"ok":true,"delivered":2}`), nil
+			default:
+				return nil, fmt.Errorf("unexpected args: %v", args)
 			}
-			return nil, fmt.Errorf("unexpected args: %v", args)
-		},
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, errCh, err := srv.Start(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		cancel()
-		<-errCh
-	}()
-
-	client := &http.Client{Timeout: 5 * time.Second}
 
 	// H8C proxy check + anchor validation on spine/record.
 	if res, _ := doJSON(t, client, "GET", base+"/api/v1/h8c/messages?key=claude:s1&around=5", tok, base, "", nil); res.StatusCode != http.StatusOK {
@@ -370,24 +347,12 @@ func TestStartupAutoBootstrapInstallsMissingH8S(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()
 	binDir := filepath.Join(home, ".local", "bin")
-	paths := config.ResolveWithOS(func(k string) string {
-		switch k {
-		case "SPINE_DESKTOP_CONFIG_DIR":
-			return filepath.Join(home, "cfg")
-		case "SPINE_DESKTOP_DATA_DIR":
-			return filepath.Join(home, "data")
-		case "H8S_CONFIG_DIR":
-			return filepath.Join(home, "h8s-cfg")
-		case "H8S_DATA_DIR":
-			return filepath.Join(home, "h8s-data")
-		case "H8S_CACHE_DIR":
-			return filepath.Join(home, "h8s-cache")
-		case "H8S_BIN":
-			return filepath.Join(binDir, "h8s")
-		default:
-			return ""
-		}
-	}, home, "linux")
+	env := map[string]string{
+		"SPINE_DESKTOP_CONFIG_DIR": filepath.Join(home, "cfg"), "SPINE_DESKTOP_DATA_DIR": filepath.Join(home, "data"),
+		"H8S_CONFIG_DIR": filepath.Join(home, "h8s-cfg"), "H8S_DATA_DIR": filepath.Join(home, "h8s-data"),
+		"H8S_CACHE_DIR": filepath.Join(home, "h8s-cache"), "H8S_BIN": filepath.Join(binDir, "h8s"),
+	}
+	paths := config.ResolveWithOS(func(k string) string { return env[k] }, home, "linux")
 
 	var buf bytes.Buffer
 	gz := gzip.NewWriter(&buf)
@@ -522,29 +487,7 @@ echo '{"changed":true,"dry_run":false,"clients":[{"name":"claude","changed":true
 		t.Fatal(err)
 	}
 
-	paths := newTestPaths(t, map[string]string{"H8S_BIN": h8sBin, "H8C_BIN": h8cBin})
-	tok, _ := config.EnsureToken(paths.TokenFile)
-	bridge := spine.NewBridge(paths)
-	defer bridge.Close()
-
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	srv, err := NewServer(Config{
-		ListenAddr: "127.0.0.1:0", Paths: paths, Bridge: bridge, PairingToken: tok, DisableAutoBootstrap: true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	base, errCh, err := srv.Start(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		cancel()
-		<-errCh
-	}()
-
-	client := &http.Client{Timeout: 5 * time.Second}
+	base, tok, client := startTestDaemon(t, newTestPaths(t, map[string]string{"H8S_BIN": h8sBin, "H8C_BIN": h8cBin}), nil)
 	resGet, bodyGet := doJSON(t, client, "GET", base+"/api/v1/spine/hooks", tok, base, "", nil)
 	if resGet.StatusCode != http.StatusOK || !bytes.Contains(bodyGet, []byte(`"h8c_skill":true`)) {
 		t.Fatalf("GET /api/v1/spine/hooks = %d %s", resGet.StatusCode, bodyGet)
@@ -554,5 +497,60 @@ echo '{"changed":true,"dry_run":false,"clients":[{"name":"claude","changed":true
 	})
 	if resPost.StatusCode != http.StatusOK || !bytes.Contains(bodyPost, []byte(`"h8c":`)) {
 		t.Fatalf("POST /api/v1/spine/hooks = %d %s", resPost.StatusCode, bodyPost)
+	}
+}
+
+func TestForcedShutdownWaitsForActiveHandler(t *testing.T) {
+	t.Parallel()
+	wcBin := filepath.Join(t.TempDir(), "h8c-webchat")
+	if err := os.WriteFile(wcBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	paths := newTestPaths(t, map[string]string{"H8C_WEBCHAT_BIN": wcBin, "H8C_WEBCHAT_URL": "http://127.0.0.1"})
+	tok, _ := config.EnsureToken(paths.TokenFile)
+	bridge := spine.NewBridge(paths)
+	defer bridge.Close()
+
+	handlerEntered, releaseHandler, reqDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	var pluginArgs []string
+	srv, err := NewServer(Config{
+		ListenAddr: "127.0.0.1:0", Paths: paths, Bridge: bridge, PairingToken: tok,
+		DisableAutoBootstrap: true, ShutdownTimeout: 10 * time.Millisecond,
+		PluginRunner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
+			pluginArgs = append([]string(nil), args...)
+			close(handlerEntered)
+			<-releaseHandler
+			return []byte(`{"daemon_online":false}`), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	base, errCh, err := srv.Start(ctx)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	go func() {
+		defer close(reqDone)
+		req, _ := http.NewRequest("GET", base+"/api/v1/webchat-plugin/status", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		if res, err := (&http.Client{Timeout: 5 * time.Second}).Do(req); err == nil {
+			_ = res.Body.Close()
+		}
+	}()
+	<-handlerEntered
+	cancel()
+	<-reqDone
+	select {
+	case <-errCh:
+		t.Fatal("server completed shutdown before active handler returned")
+	default:
+	}
+	close(releaseHandler)
+	<-errCh
+	if strings.Join(pluginArgs, " ") != "status --listen 127.0.0.1:17890 --json" {
+		t.Fatalf("unexpected portless webchat listen args: %v", pluginArgs)
 	}
 }

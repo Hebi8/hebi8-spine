@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/xml"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -14,7 +17,44 @@ const (
 	h8cLaunchAgentLabel     = "io.github.hebi8.h8c"
 	webchatLaunchAgentLabel = "io.github.hebi8.h8c-webchat"
 	defaultWebChatListen    = "127.0.0.1:17890"
+	defaultWebChatURL       = "http://127.0.0.1:17890"
 )
+
+// ResolveWebChatEndpoint validates a loopback WebChat URL and returns a consistent
+// (endpointURL, hostPortListenAddr) pair for LaunchAgent plists, health probes, and CLI calls.
+func ResolveWebChatEndpoint(rawURL string) (string, string) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
+		return defaultWebChatURL, defaultWebChatListen
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return defaultWebChatURL, defaultWebChatListen
+	}
+	host := u.Hostname()
+	isLoopback := host == "localhost"
+	if !isLoopback {
+		if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+			isLoopback = true
+		}
+	}
+	if !isLoopback {
+		return defaultWebChatURL, defaultWebChatListen
+	}
+	port := u.Port()
+	if port == "" {
+		port = "17890"
+	} else if p, perr := strconv.Atoi(port); perr != nil || p < 1 || p > 65535 {
+		return defaultWebChatURL, defaultWebChatListen
+	}
+	listen := net.JoinHostPort(host, port)
+	return u.Scheme + "://" + listen, listen
+}
+
+func webChatListenAddr(rawURL string) string {
+	_, listen := ResolveWebChatEndpoint(rawURL)
+	return listen
+}
 
 func xmlEscape(s string) string {
 	var b bytes.Buffer
@@ -33,7 +73,7 @@ func RenderH8CLaunchAgentPlist(h8cBin, wakeCLIBin, logPath, binDir string) strin
 }
 
 // RenderWebChatLaunchAgentPlist renders ~/Library/LaunchAgents/io.github.hebi8.h8c-webchat.plist
-// running `h8c-webchat daemon --listen 127.0.0.1:17890`.
+// running `h8c-webchat daemon --listen <addr>` (falling back to 127.0.0.1:17890 when empty).
 func RenderWebChatLaunchAgentPlist(webchatBin, listenAddr, logPath, binDir string) string {
 	if strings.TrimSpace(listenAddr) == "" {
 		listenAddr = defaultWebChatListen
@@ -93,7 +133,7 @@ func (m *Manager) ensureWebChatLaunchAgent(ctx context.Context, webchatBin strin
 		return nil
 	}
 	logPath := filepath.Join(m.logsDir, "h8c-webchat.log")
-	plist := RenderWebChatLaunchAgentPlist(webchatBin, defaultWebChatListen, logPath, m.binDir)
+	plist := RenderWebChatLaunchAgentPlist(webchatBin, webChatListenAddr(m.getPaths().WebChatURL), logPath, m.binDir)
 	return m.installAndLoadLaunchAgent(ctx, webchatLaunchAgentLabel, m.webchatPlistPath(), plist)
 }
 

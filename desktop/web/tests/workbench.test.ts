@@ -24,6 +24,7 @@ import {
   describeSessionProjection,
   filterVisibleMessages,
   formatAccountLabel,
+  formatEndpointPortBadge,
   resolveRootSessionKey,
 } from "../src/components/workbenchHelpers.ts";
 import type { Account, Message, SessionTreeNode } from "../src/types.ts";
@@ -166,16 +167,21 @@ test("session and message view-model helpers handle spawned roots, projection st
   );
   assert.equal(
     describeSessionProjection({ is_spawned: true, compile_policy: "compile", projected_rev: 2, rev: 2 }),
-    "子会话 (不直接投影 webchats)",
+    "子会话 (不单独投影主会话列表)",
   );
   assert.equal(
     describeSessionProjection({ is_spawned: false, compile_policy: "compile", projected_rev: 2, rev: 2 }),
-    "已投影至 h8s webchats",
+    "已归档至 h8c (webchat:*)",
   );
   assert.equal(
     describeSessionProjection({ is_spawned: false, compile_policy: "archive_only", projected_rev: 0, rev: 1 }),
     "archive_only (仅归档免编译)",
   );
+  assert.equal(formatEndpointPortBadge("http://127.0.0.1:18999"), ":18999");
+  assert.equal(formatEndpointPortBadge("http://localhost:19001/api"), ":19001");
+  assert.equal(formatEndpointPortBadge(""), ":17890");
+  assert.equal(formatEndpointPortBadge(undefined, ":19999"), ":19999");
+  assert.equal(formatEndpointPortBadge("http://127.0.0.1"), ":17890"); assert.equal(formatEndpointPortBadge("http://127.0.0.1:80"), ":80"); assert.equal(formatEndpointPortBadge("https://127.0.0.1:443/api"), ":443");
 
   const labels = new Map<string, string>([["gemini:acct1", "Work Gemini"]]);
   assert.equal(formatAccountLabel(labels, "gemini", "acct1"), "Work Gemini");

@@ -1,5 +1,6 @@
 import { X } from "lucide-react";
 import type { H8CNodeSummary, H8CStatus, SpineView, WebChatPluginStatus } from "../../types";
+import { formatEndpointPortBadge } from "../workbenchHelpers";
 
 export type NavTab = "hub" | "subject" | "archives" | "access";
 
@@ -28,11 +29,12 @@ export function TopologyModal({
 
   const peerCount =
     h8cNodes.length || h8cStatus?.peers?.length || h8cStatus?.nodes?.length || (h8cOnline ? 1 : 0);
+  const pluginPort = formatEndpointPortBadge(webchatPlugin?.endpoint);
   const pluginLabel = !webchatPlugin?.installed
     ? "optional plugin"
     : webchatPlugin.daemon_online
-      ? "online · :17890"
-      : "stopped · :17890";
+      ? `online · ${pluginPort}`
+      : `stopped · ${pluginPort}`;
   const rev = view?.snapshot_rev ?? 0;
   const ruleCount = (view?.slot_rules || []).filter((r) => r.active).length;
 

@@ -34,6 +34,7 @@ type Config struct {
 	OpenCommand          func(ctx context.Context, name string, args ...string) error
 	PairingToken         string
 	DisableAutoBootstrap bool
+	ShutdownTimeout      time.Duration
 	RelaunchApp          func(appPath string)
 }
 
@@ -49,6 +50,7 @@ type Server struct {
 	openCmd              func(ctx context.Context, name string, args ...string) error
 	pairingToken         string
 	disableAutoBootstrap bool
+	shutdownTimeout      time.Duration
 	relaunchApp          func(appPath string)
 	serveMu              sync.Mutex
 	serveCancel          context.CancelFunc
@@ -122,6 +124,7 @@ func NewServer(cfg Config) (*Server, error) {
 		openCmd:              openCmd,
 		pairingToken:         strings.TrimSpace(cfg.PairingToken),
 		disableAutoBootstrap: cfg.DisableAutoBootstrap,
+		shutdownTimeout:      cfg.ShutdownTimeout,
 		relaunchApp:          cfg.RelaunchApp,
 		lastSnapSig:          initSnapSig,
 		lastOutSig:           initOutSig,
@@ -368,6 +371,10 @@ func (s *Server) Start(ctx context.Context) (string, <-chan error, error) {
 		defer inFlight.Done()
 		s.mux.ServeHTTP(w, r)
 	})
+	shutTimeout := s.shutdownTimeout
+	if shutTimeout <= 0 {
+		shutTimeout = 3 * time.Second
+	}
 	httpSrv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
@@ -378,7 +385,7 @@ func (s *Server) Start(ctx context.Context) (string, <-chan error, error) {
 		<-srvCtx.Done()
 		s.Close()
 		s.ws.closeAll()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), shutTimeout)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutCtx); err != nil {
 			_ = httpSrv.Close()

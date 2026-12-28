@@ -26,6 +26,11 @@ export function AuthGate({ onAuthenticated }: Props) {
     }
   }
 
+  const listenHost =
+    typeof window !== "undefined" && window.location.host
+      ? window.location.host
+      : "127.0.0.1:17880";
+
   return (
     <div className="min-h-screen flex flex-col bg-[#0e1214]">
       <div className="swc-topbar shrink-0 select-none" />
@@ -37,7 +42,7 @@ export function AuthGate({ onAuthenticated }: Props) {
             </div>
             <div>
               <h1 className="text-lg font-semibold tracking-tight text-[#eef4f1]">Spine 工作台</h1>
-              <p className="text-xs text-[#8fa19e]">仅绑定本机 127.0.0.1:17880 · 会话鉴权</p>
+              <p className="text-xs text-[#8fa19e]">仅绑定本机 {listenHost} · 会话鉴权</p>
             </div>
           </div>
 

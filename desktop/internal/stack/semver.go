@@ -1,6 +1,7 @@
 package stack
 
 import (
+	"cmp"
 	"strconv"
 	"strings"
 )
@@ -52,13 +53,13 @@ func CompareSemVer(a, b string) int {
 		return strings.Compare(strings.TrimPrefix(strings.TrimSpace(a), "v"), strings.TrimPrefix(strings.TrimSpace(b), "v"))
 	}
 	if sa.major != sb.major {
-		return cmpInt(sa.major, sb.major)
+		return cmp.Compare(sa.major, sb.major)
 	}
 	if sa.minor != sb.minor {
-		return cmpInt(sa.minor, sb.minor)
+		return cmp.Compare(sa.minor, sb.minor)
 	}
 	if sa.patch != sb.patch {
-		return cmpInt(sa.patch, sb.patch)
+		return cmp.Compare(sa.patch, sb.patch)
 	}
 	if len(sa.pre) == 0 && len(sb.pre) == 0 {
 		return 0
@@ -78,7 +79,7 @@ func CompareSemVer(a, b string) int {
 		bi, bErr := strconv.Atoi(sb.pre[i])
 		switch {
 		case aErr == nil && bErr == nil:
-			return cmpInt(ai, bi)
+			return cmp.Compare(ai, bi)
 		case aErr == nil:
 			return -1
 		case bErr == nil:
@@ -87,17 +88,7 @@ func CompareSemVer(a, b string) int {
 			return strings.Compare(sa.pre[i], sb.pre[i])
 		}
 	}
-	return cmpInt(len(sa.pre), len(sb.pre))
-}
-
-func cmpInt(a, b int) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
+	return cmp.Compare(len(sa.pre), len(sb.pre))
 }
 
 // UpdateAvailable returns true when latest is newer than current, or when current is a dev build.

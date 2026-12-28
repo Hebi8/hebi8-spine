@@ -43,13 +43,31 @@ export function resolveRootSessionKey(
   return s.is_spawned && s.parent_key ? s.parent_key : s.session_key;
 }
 
+export function formatEndpointPortBadge(
+  endpoint?: string | null,
+  fallback = ":17890",
+): string {
+  const raw = endpoint?.trim();
+  if (!raw) return fallback;
+  try {
+    const u = new URL(raw);
+    if (u.port) return `:${u.port}`;
+    const explicit = raw.match(/^[a-z]+:\/\/[^/?#]+:(\d{1,5})(?:[/?#]|$)/i);
+    if (explicit) return `:${explicit[1]}`;
+  } catch {
+    const m = raw.match(/:(\d{1,5})(?:\/|$)/);
+    if (m) return `:${m[1]}`;
+  }
+  return fallback;
+}
+
 export function describeSessionProjection(
   s: Pick<Session, "is_spawned" | "compile_policy" | "projected_rev" | "rev">,
 ): string {
-  if (s.is_spawned) return "子会话 (不直接投影 webchats)";
+  if (s.is_spawned) return "子会话 (不单独投影主会话列表)";
   if (s.compile_policy === "compile") {
     return s.projected_rev >= s.rev && s.projected_rev > 0
-      ? "已投影至 h8s webchats"
+      ? "已归档至 h8c (webchat:*)"
       : "待投影编译";
   }
   return "archive_only (仅归档免编译)";

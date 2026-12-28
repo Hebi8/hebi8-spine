@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { FolderOpen, Globe, Link2, RefreshCw } from "lucide-react";
 import { api } from "../../api";
 import type { WebChatPluginStatus } from "../../types";
+import { formatEndpointPortBadge } from "../workbenchHelpers";
 import { formatManagedExtensionPath } from "./stackBrowserHelpers";
 
 interface Props {
@@ -75,7 +76,7 @@ export function WebChatPluginCard({ refreshTick, onChanged }: Props) {
           H8C WebChat 浏览器插件
           <span className="inline-flex items-center gap-1 orbit-mono text-[10px] text-[var(--muted)]">
             <span className={`orbit-dot ${plugin?.daemon_online ? "" : "off"}`} />
-            {plugin?.daemon_online ? "运行中 :17890" : "未运行"}
+            {plugin?.daemon_online ? `运行中 ${formatEndpointPortBadge(plugin?.endpoint)}` : "未运行"}
             {wsClients !== null && ` · WS ${wsClients}`}
           </span>
         </span>

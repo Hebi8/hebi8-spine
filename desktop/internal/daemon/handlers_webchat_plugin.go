@@ -3,15 +3,13 @@ package daemon
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"runtime"
 	"strings"
 	"time"
 
-	"github.com/Hebi8/hebi8-spine/desktop/internal/config"
+	"github.com/Hebi8/hebi8-spine/desktop/internal/stack"
 )
 
 type webChatPluginStatus struct {
@@ -22,44 +20,6 @@ type webChatPluginStatus struct {
 	ManagedExtensionDir string          `json:"managed_extension_dir,omitempty"`
 	Status              json.RawMessage `json:"status,omitempty"`
 	Error               string          `json:"error,omitempty"`
-}
-
-func (s *Server) probeWebChatHealth(ctx context.Context, baseURL string) bool {
-	probeCtx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
-	defer cancel()
-	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, baseURL+"/api/v1/health", nil)
-	if err != nil {
-		return false
-	}
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return false
-	}
-	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	var health struct {
-		OK bool `json:"ok"`
-	}
-	return json.Unmarshal(raw, &health) == nil && health.OK
-}
-
-func (s *Server) webchatEndpoint() string {
-	ep := strings.TrimRight(strings.TrimSpace(s.paths.WebChatURL), "/")
-	if ep == "" {
-		ep = config.DefaultWebChatURL
-	}
-	return ep
-}
-
-func webchatListenArgs(ep string) []string {
-	u, err := url.Parse(ep)
-	if err != nil || strings.TrimSpace(u.Host) == "" {
-		return nil
-	}
-	return []string{"--listen", u.Host}
 }
 
 func extractManagedExtDir(raw json.RawMessage) string {
@@ -76,7 +36,7 @@ func extractManagedExtDir(raw json.RawMessage) string {
 }
 
 func (s *Server) handleWebChatPluginStatus(w http.ResponseWriter, r *http.Request) {
-	ep := s.webchatEndpoint()
+	ep, listenAddr := stack.ResolveWebChatEndpoint(s.paths.WebChatURL)
 	binPath, installed := s.stack.ResolveWebChatBin()
 	res := webChatPluginStatus{
 		Installed: installed,
@@ -88,12 +48,11 @@ func (s *Server) handleWebChatPluginStatus(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	res.DaemonOnline = s.probeWebChatHealth(r.Context(), ep)
+	res.DaemonOnline = stack.ProbeWebChatHealth(r.Context(), s.httpClient, ep)
 
 	cmdCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	stArgs := append([]string{"status"}, webchatListenArgs(ep)...)
-	stArgs = append(stArgs, "--json")
+	stArgs := []string{"status", "--listen", listenAddr, "--json"}
 	out, err := s.pluginCmd(cmdCtx, binPath, stArgs...)
 	if err != nil {
 		res.Error = strings.TrimSpace(string(out))
@@ -147,7 +106,8 @@ func (s *Server) handleWebChatPluginAction(w http.ResponseWriter, r *http.Reques
 	cmdCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
-	listenFlags := webchatListenArgs(s.webchatEndpoint())
+	_, listenAddr := stack.ResolveWebChatEndpoint(s.paths.WebChatURL)
+	listenFlags := []string{"--listen", listenAddr}
 	var args []string
 	switch action {
 	case "pair":

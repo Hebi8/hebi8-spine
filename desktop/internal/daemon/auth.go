@@ -121,28 +121,33 @@ func newNonceBook() *nonceBook {
 	return &nonceBook{entries: map[string]time.Time{}}
 }
 
+func pruneAndEvict(entries map[string]time.Time, now time.Time, maxEntries int) {
+	for k, exp := range entries {
+		if !exp.After(now) {
+			delete(entries, k)
+		}
+	}
+	if len(entries) < maxEntries {
+		return
+	}
+	var oldestKey string
+	var oldestExp time.Time
+	for k, exp := range entries {
+		if oldestKey == "" || exp.Before(oldestExp) {
+			oldestKey, oldestExp = k, exp
+		}
+	}
+	if oldestKey != "" {
+		delete(entries, oldestKey)
+	}
+}
+
 func (nb *nonceBook) Issue() string {
 	nb.mu.Lock()
 	defer nb.mu.Unlock()
 
 	now := time.Now()
-	for k, exp := range nb.entries {
-		if !exp.After(now) {
-			delete(nb.entries, k)
-		}
-	}
-	if len(nb.entries) >= maxNonceEntries {
-		var oldestKey string
-		var oldestExp time.Time
-		for k, exp := range nb.entries {
-			if oldestKey == "" || exp.Before(oldestExp) {
-				oldestKey, oldestExp = k, exp
-			}
-		}
-		if oldestKey != "" {
-			delete(nb.entries, oldestKey)
-		}
-	}
+	pruneAndEvict(nb.entries, now, maxNonceEntries)
 	n := "spn_" + rand.Text() + rand.Text()
 	nb.entries[n] = now.Add(nonceTTL)
 	return n
@@ -175,23 +180,7 @@ func (sb *sessionBook) Create(ttl time.Duration) string {
 	defer sb.mu.Unlock()
 
 	now := time.Now()
-	for k, exp := range sb.entries {
-		if !exp.After(now) {
-			delete(sb.entries, k)
-		}
-	}
-	if len(sb.entries) >= maxSessions {
-		var oldestKey string
-		var oldestExp time.Time
-		for k, exp := range sb.entries {
-			if oldestKey == "" || exp.Before(oldestExp) {
-				oldestKey, oldestExp = k, exp
-			}
-		}
-		if oldestKey != "" {
-			delete(sb.entries, oldestKey)
-		}
-	}
+	pruneAndEvict(sb.entries, now, maxSessions)
 	tok := "sps_" + rand.Text() + rand.Text()
 	sb.entries[tok] = now.Add(ttl)
 	return tok
