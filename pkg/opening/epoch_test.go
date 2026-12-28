@@ -484,3 +484,77 @@ func TestOpeningL1CapsRecentInFlightAndProtectsDecided(t *testing.T) {
 		}
 	}
 }
+
+func TestRenderTurnRecallLargeCorpusNoiseAndCrossTopicHits(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	nowMs := now.UnixMilli()
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	const scope = "repo:acme/app"
+
+	st := &spine.State{
+		Rev: 400,
+		SlotRules: []spine.SlotRule{
+			{SlotKey: "lex:h8c", Active: true, Domain: "work", Category: "lexicon", Statement: "h8c=hebi8xc|原片归档"},
+		},
+		EventNotes: []spine.EventNote{
+			{ID: "n_oauth", Scope: "repo:acme/auth", Domain: "work", DayLocal: "2026-12-26", StatusTag: "decided", OccurredAt: nowMs - 2*86400000, Title: "OAuth 令牌续期", Decision: "oauth 令牌续期采用旋转刷新并撤销重放授权", AuthorityAnchor: "h8c://desk/c:o#id1"},
+			{ID: "n_sqlite", Scope: "repo:acme/db", Domain: "work", DayLocal: "2026-12-25", StatusTag: "decided", OccurredAt: nowMs - 3*86400000, Title: "SQLite 触发器死锁", Decision: "sqlite 触发器死锁排查与 pkg/spine/reader.go busy_timeout 约束", AuthorityAnchor: "h8c://desk/c:s#id1"},
+			{ID: "n_archive", Scope: "repo:acme/archive", Domain: "work", DayLocal: "2026-12-24", StatusTag: "decided", OccurredAt: nowMs - 4*86400000, Title: "hebi8xc 墓碑清理", Decision: "原片归档 tombstone 清理与单调水位线", AuthorityAnchor: "h8c://desk/c:a#id1"},
+			{ID: "n_scatter", Scope: "repo:acme/misc", Domain: "work", DayLocal: "2026-12-23", StatusTag: "decided", OccurredAt: nowMs - 5*86400000, Title: "通用周报摘要", Decision: "今天顺手提到了量子纠缠与星际航行还有面板对齐和按钮渲染", AuthorityAnchor: "h8c://desk/c:m#id1"},
+		},
+		Marks: []spine.Mark{
+			{TriggerKey: "mech:sqlite-lock", MatchTokens: "go,sqlite", EffectiveW: 0.9, LastHitAt: nowMs - 500, Lesson: "并发读取禁止复用写连接", Anchors: []string{"h8c://desk/c:lk#id1"}},
+			{TriggerKey: "tool:ui-generic", MatchTokens: "canvas,webpack,sidebar", EffectiveW: 0.8, LastHitAt: nowMs - 500, Lesson: "常规前端构建日志提示", Anchors: []string{"h8c://desk/c:ui#id1"}},
+		},
+	}
+	for i := range 410 {
+		dec := "常规工程迭代与构建脚本维护 follow-up check"
+		if i < 30 {
+			dec += " 面板对齐 按钮渲染 样式调整"
+		}
+		st.EventNotes = append(st.EventNotes, spine.EventNote{
+			ID:              fmt.Sprintf("n_bg_%03d", i),
+			Scope:           scope,
+			Domain:          "work",
+			DayLocal:        "2026-12-20",
+			StatusTag:       "decided",
+			OccurredAt:      nowMs - int64(i+10)*3600000,
+			Title:           fmt.Sprintf("常规日志 %03d", i),
+			Decision:        dec,
+			AuthorityAnchor: fmt.Sprintf("h8c://desk/c:bg%03d#id1", i),
+		})
+	}
+
+	for _, noise := range []string{
+		"先把刚才聊的那个页面布局改顺一点然后顺便帮我看看按钮渲染和面板对齐有没有歪掉",
+		"can you double check the sidebar alignment and make sure follow-up notes read cleanly after refreshing",
+		"ちょっと画面のレイアウトとボタンの表示を確認してもらえますか",
+		"关于量子纠缠和星际航行这两个词只是顺手举例聊聊看今天要不要继续做前端",
+		"帮我顺手看看 canvas 相关的显示问题是不是又出什么小毛病了",
+	} {
+		if got := opening.RenderTurnRecall(cfg, st, opening.TurnRecallOptions{Scope: scope, Query: noise, Now: now}); got.XML != "" {
+			t.Errorf("noise query %q unexpectedly rendered TurnRecall:\n%s", noise, got.XML)
+		}
+	}
+
+	for _, tc := range []struct {
+		query  string
+		wantID string
+	}{
+		{"OAuth 令牌续期", "id=n_oauth"},
+		{"SQLite 触发器死锁", "id=n_sqlite"},
+		{"pkg/spine/reader.go", "id=n_sqlite"},
+		{"busy_timeout", "id=n_sqlite"},
+		{"mech:sqlite-lock", "id=mark:mech:sqlite-lock"},
+		{"h8c tombstone 清理", "id=n_archive"},
+	} {
+		got := opening.RenderTurnRecall(cfg, st, opening.TurnRecallOptions{Scope: scope, Query: tc.query, Now: now})
+		if got.XML == "" || !strings.Contains(got.XML, tc.wantID) {
+			t.Errorf("query %q: expected %s in TurnRecall, got:\n%s", tc.query, tc.wantID, got.XML)
+		}
+		if got.EstimatedTokens > 350 || got.EstimatedTokens != guard.EstimateTokens(got.XML) {
+			t.Errorf("query %q: token budget violated (%d, xml=%d)", tc.query, got.EstimatedTokens, guard.EstimateTokens(got.XML))
+		}
+	}
+}

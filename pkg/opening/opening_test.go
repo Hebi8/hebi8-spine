@@ -164,3 +164,105 @@ func TestCraftProfileProjectionSkipsCoreAndThreads(t *testing.T) {
 		t.Fatalf("craft profile should reuse subjectless trunk:\n%s", res.XML)
 	}
 }
+
+func buildRecallBenchFixture(n int, nowMs int64) (*config.Config, *spine.State, []opening.RankCandidate, []spine.SlotRule) {
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	lex := []spine.SlotRule{
+		{SlotKey: "lex:h8c", Domain: "work", Category: "lexicon", ScopeFilter: "*", Statement: "h8c=hebi8xc|原片归档", Active: true},
+	}
+	notes := make([]spine.EventNote, n)
+	cands := make([]opening.RankCandidate, n)
+	for i := range n {
+		id := fmt.Sprintf("n_%04d", i)
+		scope := "repo:acme/sync-bus"
+		title := fmt.Sprintf("决策记录 %04d", i)
+		body := "常规模块构建与接口校验决策，保持纯 Go 零 CGO 与本地离线确定性。"
+		switch i {
+		case n / 3:
+			scope = "repo:acme/auth-svc"
+			title = "OAuth PKCE 轮换"
+			body = "internal/remotemcp/oauth.go 强制 S256 校验并在重放时撤销授权"
+		case n / 2:
+			scope = "repo:acme/hebi8xc"
+			title = "hebi8xc tombstone 清理"
+			body = "原片归档删除后同步清理 tombstone 记录，避免重复回填"
+		case (2 * n) / 3:
+			scope = "repo:acme/sync-bus"
+			title = "SQLite 读写隔离"
+			body = "pkg/spine/reader.go 使用 mode=ro&immutable=1 与 busy_timeout"
+		}
+		ts := nowMs - int64(i+1)*600000
+		notes[i] = spine.EventNote{
+			ID: id, Domain: "work", Scope: scope, DayLocal: "2026-12-20",
+			StatusTag: "decided", OccurredAt: ts, Title: title, Decision: body,
+			AuthorityAnchor: "h8c://desk/codex:b#id1", Anchors: []string{"h8c://desk/codex:b#id1"},
+		}
+		cands[i] = opening.RankCandidate{ID: id, Kind: "note", Title: title, Body: body, Timestamp: ts, Scope: scope}
+	}
+	st := &spine.State{
+		Rev:        42,
+		SlotRules:  lex,
+		EventNotes: notes,
+		Marks: []spine.Mark{
+			{
+				TriggerKey: "mech:sqlite-busy-timeout", MatchTokens: "sqlite,busy_timeout,immutable",
+				EffectiveW: 0.85, LastHitAt: nowMs - 86400000,
+				Lesson: "SQLite 只读连接必须设置 busy_timeout", Anchors: []string{"h8c://desk/codex:m#id1"},
+			},
+		},
+	}
+	return cfg, st, cands, lex
+}
+
+func BenchmarkDeterministicRankerMatrix(b *testing.B) {
+	nowMs := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC).UnixMilli()
+	ranker := opening.DeterministicRanker{}
+	queries := []struct {
+		name  string
+		query string
+	}{
+		{"short_symbol", "busy_timeout"},
+		{"code_path", "internal/remotemcp/oauth.go"},
+		{"lexicon_plus_cjk", "h8c tombstone 清理"},
+		{"long_conversational_40tok", "please take a careful look at the current conversation and let me know if there is anything else we should verify or adjust before wrapping up this task and moving forward to the next step in our plan today thanks"},
+	}
+	for _, n := range []int{30, 781, 5000} {
+		_, _, cands, lex := buildRecallBenchFixture(n, nowMs)
+		for _, q := range queries {
+			req := opening.RankRequest{Query: q.query, Scope: "repo:acme/sync-bus", Lexicon: lex, NowMs: nowMs}
+			b.Run(fmt.Sprintf("N=%d/%s", n, q.name), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					_ = ranker.Rank(req, cands)
+				}
+			})
+		}
+	}
+}
+
+func BenchmarkRenderTurnRecallMatrix(b *testing.B) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name  string
+		query string
+	}{
+		{"silent_conversational", "Please run the tests and check the current status before proceeding with anything else"},
+		{"anchor_hit", "inspect internal/remotemcp/oauth.go"},
+	}
+	for _, n := range []int{30, 781, 5000} {
+		cfg, st, _, _ := buildRecallBenchFixture(n, now.UnixMilli())
+		exclude := []string{"n_0000", "n_0001", "n_0002", "n_0003"}
+		for _, tc := range cases {
+			opts := opening.TurnRecallOptions{
+				Mode: "interactive", Scope: "repo:acme/sync-bus",
+				Query: tc.query, ExcludeIDs: exclude, Now: now,
+			}
+			b.Run(fmt.Sprintf("N=%d/%s", n, tc.name), func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					_ = opening.RenderTurnRecall(cfg, st, opts)
+				}
+			})
+		}
+	}
+}

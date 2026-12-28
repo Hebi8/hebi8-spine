@@ -441,3 +441,164 @@ func TestCodexNativeRolloutWorkerRegexAndCompactedRerank(t *testing.T) {
 		t.Fatalf("expected Codex compacted.payload.message to rank n_sqlite_deep into L1 ShownIDs, got %+v", found)
 	}
 }
+
+func seedMultiTurnReplayFixture(t *testing.T) (*spinetest.Env, string, time.Time) {
+	t.Helper()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	nowMs := now.UnixMilli()
+	env := spinetest.NewEnv(t, spinetest.WithRoot("保持直接判断。"), spinetest.WithNode("abcdef0123456789", "desk"), spinetest.WithNowMs(nowMs))
+	repoDir := env.MakeGitRepo("sync-bus", "acme/sync-bus")
+	env.SeedAndExport(func(tx *sql.Tx) {
+		ctx := t.Context()
+		if _, err := store.UpsertSlotRule(ctx, tx, env.Config, store.SlotRuleInput{
+			SlotKey: "lex:h8c", Domain: "work", Category: "lexicon", ScopeFilter: "*",
+			Statement: "h8c=hebi8xc|原片归档", AuthorityAnchor: "h8c://desk/codex:lex#id1", DecidedAt: nowMs - 86400000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		notes := []store.EventNoteInput{
+			{ID: "n_oauth_cross", OccurredAt: nowMs - 15*86400000, SealedAt: nowMs, Domain: "work", Scope: "repo:acme/auth-svc", ActorKind: "human", StatusTag: "decided", Kind: "decision", Title: "OAuth PKCE 轮换", Decision: "internal/remotemcp/oauth.go 强制刷新令牌轮换并在重放时撤销授权", AuthorityAnchor: "h8c://desk/codex:r3#id4", Anchors: []string{"h8c://desk/codex:r3#id4"}},
+			{ID: "n_pkce_s256", OccurredAt: nowMs - 16*86400000, SealedAt: nowMs, Domain: "work", Scope: "repo:acme/auth-svc", ActorKind: "human", StatusTag: "decided", Kind: "decision", Title: "PKCE 校验算法 S256", Decision: "授权码交换必须使用 S256 校验码并拒绝明文 plain", AuthorityAnchor: "h8c://desk/codex:r4#id2", Anchors: []string{"h8c://desk/codex:r4#id2"}},
+			{ID: "n_h8c_tombstone", OccurredAt: nowMs - 18*86400000, SealedAt: nowMs, Domain: "work", Scope: "repo:acme/hebi8xc", ActorKind: "human", StatusTag: "decided", Kind: "decision", Title: "hebi8xc tombstone 清理", Decision: "原片归档执行删除后同步清理 tombstone 记录，避免重复回填", AuthorityAnchor: "h8c://desk/codex:r5#id7", Anchors: []string{"h8c://desk/codex:r5#id7"}},
+			{ID: "n_life_private", OccurredAt: nowMs - 2*86400000, SealedAt: nowMs, Domain: "life", Scope: "life:personal", ActorKind: "human", StatusTag: "decided", Kind: "decision", Title: "私人备份计划 oauth.go", Decision: "LIFE_DOMAIN_SECRET_OAUTH internal/remotemcp/oauth.go", AuthorityAnchor: "h8c://desk/codex:life#id1", Anchors: []string{"h8c://desk/codex:life#id1"}},
+		}
+		for _, n := range notes {
+			if _, err := store.InsertEventNote(ctx, tx, env.Config, n); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range 28 {
+			if _, err := store.InsertEventNote(ctx, tx, env.Config, store.EventNoteInput{
+				OccurredAt: nowMs - int64(i+1)*3600000, SealedAt: nowMs, Domain: "work", Scope: "repo:acme/sync-bus",
+				ActorKind: "human", StatusTag: "decided", Kind: "decision", Title: "日常里程碑", Decision: "阶段性构建与验证推进记录",
+				AuthorityAnchor: "h8c://desk/codex:pad#id1", Anchors: []string{"h8c://desk/codex:pad#id1"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := store.UpsertMark(ctx, tx, env.Config, store.MarkInput{
+			TriggerKey: "mech:sqlite-busy-timeout", MatchTokens: "sqlite,busy_timeout,immutable",
+			Valence: -0.9, HitCount: 4, LastHitAt: nowMs - 86400000,
+			Lesson: "SQLite 只读连接必须设置 busy_timeout 与 immutable 参数", Anchors: []string{"h8c://desk/codex:m1#id3"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+	return env, repoDir, now
+}
+
+func runReplayTurn(t *testing.T, env *spinetest.Env, host, sessionID, repoDir, txPath, prompt string, at time.Time) string {
+	t.Helper()
+	payload := map[string]any{"hook_event_name": "UserPromptSubmit", "session_id": sessionID, "cwd": repoDir, "prompt": prompt}
+	if host == hook.HostAntigravity {
+		payload = map[string]any{"hookEventName": "PreInvocation", "conversationId": sessionID, "workspacePaths": []string{repoDir}, "transcriptPath": txPath, "lastUserInput": prompt, "invocationNum": 0}
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if _, err := hook.Run(t.Context(), env.Paths, env.Config, env.Reader(), hook.Options{
+		Host: host, Stdin: bytes.NewReader(raw), Stdout: &out, Getenv: emptyEnv, Now: at, DisableSpawnSync: true,
+	}); err != nil {
+		t.Fatalf("%s turn %q failed: %v", host, prompt, err)
+	}
+	return out.String()
+}
+
+func extractReplayRecall(t *testing.T, host, out string) string {
+	t.Helper()
+	var top map[string]any
+	if err := json.Unmarshal([]byte(out), &top); err != nil {
+		t.Fatalf("%s invalid json: %v (%q)", host, err, out)
+	}
+	if host == hook.HostAntigravity {
+		steps, _ := top["injectSteps"].([]any)
+		if len(steps) != 1 {
+			t.Fatalf("%s expected 1 injectStep, got %s", host, out)
+		}
+		m, _ := steps[0].(map[string]any)
+		s, _ := m["ephemeralMessage"].(string)
+		return s
+	}
+	if host == hook.HostCodex && (len(top) != 3 || top["continue"] != true || top["suppressOutput"] != true) {
+		t.Fatalf("codex UserPromptSubmit schema violation: %+v", top)
+	}
+	hso, _ := top["hookSpecificOutput"].(map[string]any)
+	s, _ := hso["additionalContext"].(string)
+	return s
+}
+
+func TestDualBeatMultiTurnReplaySuppressesNoiseAndDedupesAnchors(t *testing.T) {
+	t.Parallel()
+	env, repoDir, now := seedMultiTurnReplayFixture(t)
+	txPath := filepath.Join(t.TempDir(), "replay-tx.jsonl")
+	if err := os.WriteFile(txPath, []byte(`{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"start"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readShown := func(sessionKey string) []string {
+		recent, err := outbox.ReadRecentSessions(env.Paths.RecentSessionsFile())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range recent {
+			if r.SessionKey == sessionKey {
+				return slices.Clone(r.EpochShownIDs)
+			}
+		}
+		t.Fatalf("missing recent session %s", sessionKey)
+		return nil
+	}
+
+	noisePrompts := []string{
+		"好的",
+		"Please run tests and check status",
+		"なるほど、ありがとうございます",
+		"[界面交互操作] 提交选项\n- 选项 A: 批准",
+		"查一下 h8c",
+	}
+	anchorTurns := []struct{ name, prompt, wantID string }{
+		{"path", "inspect internal/remotemcp/oauth.go", "n_oauth_cross"},
+		{"symbol", "verify S256 validation", "n_pkce_s256"},
+		{"mark", "check mech:sqlite-busy-timeout", "mark:mech:sqlite-busy-timeout"},
+		{"lexicon_domain", "h8c tombstone 清理", "n_h8c_tombstone"},
+	}
+	hosts := []struct{ host, sessionID, sessionKey, startJSON, emptyWant string }{
+		{hook.HostClaude, "rep-cl", "claude-code:rep-cl", `{"hook_event_name":"SessionStart","session_id":"rep-cl","cwd":"` + repoDir + `"}`, "{}\n"},
+		{hook.HostCodex, "rep-cx", "codex:rep-cx", `{"hook_event_name":"SessionStart","session_id":"rep-cx","cwd":"` + repoDir + `"}`, `{"continue":true,"suppressOutput":true}` + "\n"},
+		{hook.HostAntigravity, "rep-ag", "antigravity:rep-ag", `{"hookEventName":"SessionStart","conversationId":"rep-ag","workspacePaths":["` + repoDir + `"]}`, "{}\n"},
+	}
+	for _, tc := range hosts {
+		var startOut bytes.Buffer
+		if _, err := hook.Run(t.Context(), env.Paths, env.Config, env.Reader(), hook.Options{
+			Host: tc.host, Stdin: strings.NewReader(tc.startJSON), Stdout: &startOut, Getenv: emptyEnv, Now: now, DisableSpawnSync: true,
+		}); err != nil {
+			t.Fatalf("%s SessionStart: %v", tc.host, err)
+		}
+		before := readShown(tc.sessionKey)
+		step := 1
+		for _, p := range noisePrompts {
+			got := runReplayTurn(t, env, tc.host, tc.sessionID, repoDir, txPath, p, now.Add(time.Duration(step)*time.Minute))
+			step++
+			if got != tc.emptyWant || !slices.Equal(readShown(tc.sessionKey), before) {
+				t.Fatalf("%s noise prompt %q = %q (want %q) or mutated EpochShownIDs", tc.host, p, got, tc.emptyWant)
+			}
+		}
+		for _, at := range anchorTurns {
+			got := runReplayTurn(t, env, tc.host, tc.sessionID, repoDir, txPath, at.prompt, now.Add(time.Duration(step)*time.Minute))
+			step++
+			xml := extractReplayRecall(t, tc.host, got)
+			if !strings.Contains(xml, "<spine_turn_recall>") || !strings.Contains(xml, "id="+at.wantID) {
+				t.Fatalf("%s %s anchor missing id=%s in %q", tc.host, at.name, at.wantID, xml)
+			}
+			if strings.Contains(xml, "LIFE_DOMAIN_SECRET_OAUTH") || strings.Count(xml, "\n- [") > 3 || !slices.Contains(readShown(tc.sessionKey), at.wantID) {
+				t.Fatalf("%s %s anchor violated isolation/cap/persist: %q", tc.host, at.name, xml)
+			}
+			dup := runReplayTurn(t, env, tc.host, tc.sessionID, repoDir, txPath, at.prompt, now.Add(time.Duration(step)*time.Minute))
+			step++
+			if dup != tc.emptyWant {
+				t.Fatalf("%s %s repeat = %q, want %q", tc.host, at.name, dup, tc.emptyWant)
+			}
+		}
+	}
+}

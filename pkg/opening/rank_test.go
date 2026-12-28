@@ -329,7 +329,264 @@ func TestDeterministicRankerUnder2msAtProductionScale(t *testing.T) {
 	if isRaceBuild() {
 		ceiling = 250 * time.Millisecond
 	}
+	allocs := testing.AllocsPerRun(5, func() {
+		_ = ranker.Rank(req, cands)
+	})
+	t.Logf("1670 candidates allocs/run: %.0f", allocs)
 	if median >= ceiling {
 		t.Fatalf("ranking latency too high (%v >= %v, race=%v)", median, ceiling, isRaceBuild())
 	}
+}
+
+func TestDeterministicRankerLargeCorpusLiteralAnchorGate(t *testing.T) {
+	t.Parallel()
+	nowMs := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC).UnixMilli()
+	lex := []spine.SlotRule{
+		{SlotKey: "lex:h8c", Active: true, Domain: "work", Category: "lexicon", Statement: "h8c=hebi8xc|原片归档"},
+	}
+
+	candidates := []opening.RankCandidate{
+		{ID: "n_oauth", Kind: "note", Title: "OAuth 令牌续期", Body: "oauth 令牌续期采用旋转刷新并撤销重放授权", Timestamp: nowMs - 86400000*2},
+		{ID: "n_sqlite", Kind: "note", Title: "SQLite 触发器死锁", Body: "sqlite 触发器死锁排查与 pkg/spine/reader.go busy_timeout 约束", Timestamp: nowMs - 86400000*3},
+		{ID: "n_vpn", Kind: "note", Title: "Tailscale 断连恢复", Body: "tailscale 断连后重连与出站超时退避策略", Timestamp: nowMs - 86400000*4},
+		{ID: "n_sandbox", Kind: "note", Title: "权限沙箱配置", Body: "容器网络隔离与只读挂载权限边界检查", Timestamp: nowMs - 86400000*5},
+		{ID: "n_archive", Kind: "note", Title: "hebi8xc 墓碑清理", Body: "原片归档 tombstone 清理与单调水位线", Timestamp: nowMs - 86400000*6},
+		{ID: "n_body_scatter", Kind: "note", Title: "无关的通用周报标题", Body: "今天顺手提到了量子纠缠与星际航行还有面板对齐和按钮渲染", Timestamp: nowMs - 86400000*7},
+		{ID: "mark:mech:sqlite-lock", Kind: "mark", TriggerKey: "mech:sqlite-lock", Title: "go,sqlite", Body: "并发读取禁止复用写连接", Timestamp: nowMs - 86400000*1},
+		{ID: "mark:tool:ui-tags", Kind: "mark", TriggerKey: "tool:ui-generic", Title: "canvas,webpack,sidebar", Body: "常规前端构建日志提示", Timestamp: nowMs - 86400000*1},
+	}
+	for i := range 412 {
+		body := "常规工程迭代与构建脚本维护 follow-up check"
+		if i < 120 {
+			body += " single-user local-first"
+		}
+		if i < 30 {
+			body += " 面板对齐 按钮渲染 样式调整"
+		}
+		candidates = append(candidates, opening.RankCandidate{
+			ID:        fmt.Sprintf("n_bg_%03d", i),
+			Kind:      "note",
+			Title:     fmt.Sprintf("常规日志 %03d", i),
+			Body:      body,
+			Timestamp: nowMs - int64(i+1)*3600000,
+		})
+	}
+
+	ranker := opening.DeterministicRanker{}
+
+	negatives := []struct {
+		name  string
+		query string
+	}{
+		{"multi_clause_cn_workflow", "先把刚才聊的那个页面布局改顺一点然后顺便帮我看看按钮渲染和面板对齐有没有歪掉"},
+		{"multi_clause_en_workflow", "can you double check the sidebar alignment and make sure follow-up notes read cleanly after refreshing"},
+		{"japanese_chat", "ちょっと画面のレイアウトとボタンの表示を確認してもらえますか"},
+		{"body_only_rare_scatter", "关于量子纠缠和星际航行这两个词只是顺手举例聊聊看今天要不要继续做前端"},
+		{"mark_single_tag_noise", "帮我顺手看看 canvas 相关的显示问题是不是又出什么小毛病了"},
+		{"ubiquitous_hyphen_symbol", "keep single-user design simple and clean"},
+	}
+	for _, tc := range negatives {
+		t.Run("neg_"+tc.name, func(t *testing.T) {
+			ranked := ranker.Rank(opening.RankRequest{Query: tc.query, Lexicon: lex, NowMs: nowMs}, candidates)
+			for _, item := range ranked {
+				if item.HighConfidenceHit {
+					t.Errorf("negative query %q unexpectedly set HighConfidenceHit on %s (score=%.2f)", tc.query, item.ID, item.Score)
+				}
+			}
+		})
+	}
+
+	positives := []struct {
+		query  string
+		wantID string
+	}{
+		{"OAuth 令牌续期", "n_oauth"},
+		{"SQLite 触发器死锁", "n_sqlite"},
+		{"Tailscale 断连", "n_vpn"},
+		{"帮我看一下那个容器网络权限沙箱", "n_sandbox"},
+		{"pkg/spine/reader.go", "n_sqlite"},
+		{"busy_timeout", "n_sqlite"},
+		{"mech:sqlite-lock", "mark:mech:sqlite-lock"},
+		{"h8c tombstone 清理", "n_archive"},
+		{"帮我回想一下之前讨论过的那个 OAuth 令牌续期 方案后来是怎么落地的能不能再讲一遍", "n_oauth"},
+	}
+	for _, tc := range positives {
+		t.Run("pos_"+tc.wantID+"_"+tc.query, func(t *testing.T) {
+			ranked := ranker.Rank(opening.RankRequest{Query: tc.query, Lexicon: lex, NowMs: nowMs}, candidates)
+			if len(ranked) == 0 || ranked[0].ID != tc.wantID || !ranked[0].HighConfidenceHit {
+				t.Errorf("positive query %q: got top=%+v, want ID=%s HighConfidenceHit=true", tc.query, ranked[0], tc.wantID)
+			}
+		})
+	}
+}
+
+func TestDeterministicRankerParityAndEdgeCases(t *testing.T) {
+	t.Parallel()
+	ranker := opening.DeterministicRanker{}
+
+	t.Run("key_only_df_parity_without_scoring", func(t *testing.T) {
+		cands := []opening.RankCandidate{
+			{ID: "a", Kind: "note", Title: "Note A", Body: "sqlite wal"},
+			{ID: "b", Kind: "mark", TriggerKey: "mech:sqlite-lock", Title: "go", Body: "other"},
+			{ID: "c", Kind: "note", Title: "Note C", Body: "plain"},
+		}
+		ranked := ranker.Rank(opening.RankRequest{Query: "sqlite"}, cands)
+		// "sqlite" appears in body of a and TriggerKey of b -> df=2 (not df=1), and b must score 0.
+		if ranked[0].ID != "a" || ranked[1].Score != 0 {
+			t.Fatalf("expected a scored and b unscored (key-only DF), got %+v", ranked)
+		}
+		// ln(1 + 4/3) = 0.84729786; score = 2.0 * ln(1 + 4/3) = 1.69459572
+		if diff := ranked[0].Score - 1.69459572; diff < -1e-5 || diff > 1e-5 {
+			t.Fatalf("expected df=2 score ~1.6946, got %.6f", ranked[0].Score)
+		}
+	})
+
+	t.Run("common_symbol_no_extra_trigger_key_bonus", func(t *testing.T) {
+		cands := []opening.RankCandidate{
+			{ID: "m", Kind: "mark", TriggerKey: "mech:follow-up", Title: "go", Body: "follow-up note"},
+			{ID: "n1", Kind: "note", Title: "A", Body: "follow-up"},
+			{ID: "n2", Kind: "note", Title: "B", Body: "follow-up"},
+			{ID: "n3", Kind: "note", Title: "C", Body: "other"},
+		}
+		ranked := ranker.Rank(opening.RankRequest{Query: "follow-up"}, cands)
+		var mItem opening.RankedItem
+		for _, it := range ranked {
+			if it.ID == "m" {
+				mItem = it
+			}
+		}
+		// scoreExactHit is already true from qTokSymbol -> no extra +7.5 bonus (~10.4 vs ~17.9); highIDF is false (df=3/4) -> no inject.
+		if mItem.Score >= 12.0 || mItem.HighConfidenceHit {
+			t.Fatalf("expected no +7.5 bonus and HighConfidenceHit=false on common symbol+key, got %+v", mItem)
+		}
+	})
+
+	t.Run("one_rune_non_ascii_lexicon_alias", func(t *testing.T) {
+		lex := []spine.SlotRule{
+			{SlotKey: "lex:db", Active: true, Domain: "work", Category: "lexicon", Statement: "db=库"},
+		}
+		cands := []opening.RankCandidate{
+			{ID: "n_hit", Kind: "note", Title: "主库备份", Body: "快照同步与主库恢复"},
+			{ID: "n_miss", Kind: "note", Title: "前端样式", Body: "常规页面调整"},
+		}
+		ranked := ranker.Rank(opening.RankRequest{Query: "db 备份", Lexicon: lex}, cands)
+		if ranked[0].ID != "n_hit" || ranked[0].Score <= 0 || !ranked[0].HighConfidenceHit {
+			t.Fatalf("expected 1-rune alias db=库 to match n_hit, got %+v", ranked[0])
+		}
+	})
+
+	t.Run("mark_two_match_tokens_never_bypass_trigger_key", func(t *testing.T) {
+		cands := []opening.RankCandidate{
+			{ID: "mark:tool:ui", Kind: "mark", TriggerKey: "tool:ui-generic", Title: "canvas,sidebar", Body: "layout glitch"},
+		}
+		for i := range 30 {
+			cands = append(cands, opening.RankCandidate{ID: fmt.Sprintf("pad_%02d", i), Kind: "note", Title: "Log", Body: "routine"})
+		}
+		ranked := ranker.Rank(opening.RankRequest{Query: "canvas sidebar"}, cands)
+		for _, it := range ranked {
+			if it.ID == "mark:tool:ui" && it.HighConfidenceHit {
+				t.Fatalf("mark matched only on MatchTokens must not trigger HighConfidenceHit: %+v", it)
+			}
+		}
+	})
+
+	t.Run("cross_field_multiword_alias_df_and_independent_trigger_key", func(t *testing.T) {
+		lex := []spine.SlotRule{{SlotKey: "lex:ci", Active: true, Domain: "work", Category: "lexicon", Statement: "ci=cache invalidation"}}
+		cands := []opening.RankCandidate{
+			{ID: "a", Kind: "note", Title: "cache invalidation", Body: "ttl"},
+			{ID: "b", Kind: "mark", TriggerKey: "mech:cache", Title: "", Body: "invalidation"},
+		}
+		ranked := ranker.Rank(opening.RankRequest{Query: "ci", Lexicon: lex}, cands)
+		// Baseline full concat matches "cache invalidation" across TriggerKey+" "+Body on b -> df=2 -> score = 1.8 * 1.25 * ln(2) = 1.559581.
+		if diff := ranked[0].Score - 1.559581156; diff < -1e-5 || diff > 1e-5 {
+			t.Fatalf("expected cross-field multiword alias df=2 score ~1.559581, got %.6f", ranked[0].Score)
+		}
+
+		mCands := []opening.RankCandidate{
+			{ID: "m_rot", Kind: "mark", TriggerKey: "mech:rotation", Title: "go", Body: "follow-up check"},
+			{ID: "n1", Kind: "note", Title: "A", Body: "follow-up"},
+			{ID: "n2", Kind: "note", Title: "B", Body: "follow-up"},
+			{ID: "n3", Kind: "note", Title: "C", Body: "other"},
+		}
+		rRot := ranker.Rank(opening.RankRequest{Query: "rotation follow-up"}, mCands)
+		if rRot[0].ID != "m_rot" || !rRot[0].HighConfidenceHit {
+			t.Fatalf("independent TriggerKey mech:rotation must not be masked by common symbol follow-up: %+v", rRot[0])
+		}
+	})
+
+	t.Run("cross_scope_entropy_separates_bursty_topic_from_diffuse_habit", func(t *testing.T) {
+		// N = 400 across 10 distinct repo scopes:
+		// - Bursty topic term "切片编排" appears 16 times, all inside 1 scope (H=0 => effDF=16 <= sqrt(400)=20 -> rare!).
+		// - Diffuse habit term "结论核对" appears 12 times across 6 scopes (df^2*2^H = 144*6 = 864 > 400 -> NOT rare!).
+		// - Cross-cutting bug "跨域预检拒绝" appears 6 times across 6 scopes (df^2*2^H = 36*6 = 216 <= 400 -> stays rare!).
+		var cands []opening.RankCandidate
+		for i := range 16 {
+			cands = append(cands, opening.RankCandidate{
+				ID: fmt.Sprintf("n_burst_%02d", i), Kind: "note", Scope: "repo:acme/orbit",
+				Title: "切片编排收敛", Body: "单写者有向图调度与状态收敛", Timestamp: int64(1000 - i),
+			})
+		}
+		for i := range 12 {
+			cands = append(cands, opening.RankCandidate{
+				ID: fmt.Sprintf("n_diff_%02d", i), Kind: "note", Scope: fmt.Sprintf("repo:acme/svc-%d", i%6),
+				Title: "阶段结论核对", Body: "日常推进记录与构建输出检查", Timestamp: int64(900 - i),
+			})
+		}
+		for i := range 6 {
+			cands = append(cands, opening.RankCandidate{
+				ID: fmt.Sprintf("n_xcut_%02d", i), Kind: "note", Scope: fmt.Sprintf("repo:acme/svc-%d", i),
+				Title: "跨域预检拒绝", Body: "通配源凭据校验拦截", Timestamp: int64(800 - i),
+			})
+		}
+		for i := len(cands); i < 400; i++ {
+			cands = append(cands, opening.RankCandidate{
+				ID: fmt.Sprintf("n_pad_%03d", i), Kind: "note", Scope: fmt.Sprintf("repo:acme/svc-%d", i%10),
+				Title: fmt.Sprintf("日常提交 %03d", i), Body: "常规维护日志",
+			})
+		}
+
+		rBurst := ranker.Rank(opening.RankRequest{Query: "切片编排 单写者"}, cands)
+		if rBurst[0].ID != "n_burst_00" || !rBurst[0].HighConfidenceHit {
+			t.Fatalf("expected concentrated bursty topic (df=16, 1 scope) to retain HighConfidenceHit, got %+v", rBurst[0])
+		}
+		rXcut := ranker.Rank(opening.RankRequest{Query: "跨域预检拒绝 凭据校验"}, cands)
+		if rXcut[0].ID != "n_xcut_00" || !rXcut[0].HighConfidenceHit {
+			t.Fatalf("expected rare cross-repo bug (df=6 across 6 scopes in N=400) to retain HighConfidenceHit, got %+v", rXcut[0])
+		}
+		rDiff := ranker.Rank(opening.RankRequest{Query: "结论核对 日常推进"}, cands)
+		for _, it := range rDiff {
+			if it.HighConfidenceHit {
+				t.Fatalf("expected diffuse cross-scope habit words (df=12 across 6 scopes) to suppress HighConfidenceHit, got %+v", it)
+			}
+		}
+
+		// Exact dyadic boundary N=1728, df=24 across scopes [16,4,1,1,1,1] => H=log2(3), effDF^2 = 24^2 * 3 = 1728:
+		// must remain rare and permutation-invariant regardless of candidate scope ordering.
+		dist := []int{16, 4, 1, 1, 1, 1}
+		buildBoundary := func(order []int) []opening.RankCandidate {
+			out := make([]opening.RankCandidate, 0, 1728)
+			idx := 0
+			for _, si := range order {
+				for k := 0; k < dist[si]; k++ {
+					out = append(out, opening.RankCandidate{
+						ID: fmt.Sprintf("n_bnd_%02d", idx), Kind: "note", Scope: fmt.Sprintf("repo:acme/s-%d", si),
+						Title: "临界熵锚点", Body: "唯一伴随锚词",
+					})
+					idx++
+				}
+			}
+			for len(out) < 1728 {
+				out = append(out, opening.RankCandidate{
+					ID: fmt.Sprintf("n_bpad_%04d", len(out)), Kind: "note", Scope: "repo:acme/pad",
+					Title: "常规填充", Body: "日常记录",
+				})
+			}
+			return out
+		}
+		rAsc := ranker.Rank(opening.RankRequest{Query: "临界熵 唯一伴随"}, buildBoundary([]int{5, 4, 3, 2, 1, 0}))
+		rDesc := ranker.Rank(opening.RankRequest{Query: "临界熵 唯一伴随"}, buildBoundary([]int{0, 1, 2, 3, 4, 5}))
+		if !rAsc[0].HighConfidenceHit || !rDesc[0].HighConfidenceHit {
+			t.Fatalf("expected exact boundary effDF^2==N to stay rare under both scope orders: asc=%+v desc=%+v", rAsc[0], rDesc[0])
+		}
+	})
 }
