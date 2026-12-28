@@ -472,240 +472,56 @@ func querySnapshotTables(ctx context.Context, db *sql.DB, st *State, nowMs int64
 		}
 	}
 
-	// 2. slot_rules
-	{
-		rows, err := db.QueryContext(ctx, `
-SELECT slot_key, domain, category, scope_filter, statement, premise,
-       COALESCE(previous_statement, ''), authority_anchor, decided_at, active
-FROM slot_rules
-ORDER BY slot_key ASC`)
-		if err != nil {
-			return fmt.Errorf("query slot_rules: %w", err)
-		}
-		for rows.Next() {
-			var sr SlotRule
-			var activeInt int
-			if err := rows.Scan(
-				&sr.SlotKey, &sr.Domain, &sr.Category, &sr.ScopeFilter, &sr.Statement,
-				&sr.Premise, &sr.PreviousStatement, &sr.AuthorityAnchor, &sr.DecidedAt, &activeInt,
-			); err != nil {
-				rows.Close()
-				return err
-			}
-			sr.Active = activeInt == 1
-			st.SlotRules = append(st.SlotRules, sr)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
+	var err error
+	if st.SlotRules, err = scanSlotRules(ctx, db, false); err != nil {
+		return err
 	}
-
-	// 3. open_works
-	{
-		rows, err := db.QueryContext(ctx, `
-SELECT work_key, scope, domain, node_id, actor, summary, next_step, anchor, updated_at, status
-FROM open_works
-ORDER BY updated_at DESC, work_key ASC`)
-		if err != nil {
-			return fmt.Errorf("query open_works: %w", err)
-		}
-		for rows.Next() {
-			var ow OpenWork
-			if err := rows.Scan(
-				&ow.WorkKey, &ow.Scope, &ow.Domain, &ow.NodeID, &ow.Actor,
-				&ow.Summary, &ow.NextStep, &ow.Anchor, &ow.UpdatedAt, &ow.Status,
-			); err != nil {
-				rows.Close()
-				return err
-			}
-			st.OpenWorks = append(st.OpenWorks, ow)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
+	if st.OpenWorks, err = scanOpenWorks(ctx, db); err != nil {
+		return err
 	}
-
-	// 4. trunk_nodes
-	{
-		query := `
-SELECT id, level, kind, domain, day_local, occurred_at, covers_from, covers_to,
-       summary_text, anchors_json, covered_ids_json, pinned,
-       COALESCE(folded_into, ''), COALESCE(superseded_by, ''), redacted, author_model, created_at
-FROM trunk_nodes`
-		var args []any
-		if openingScope != "" {
-			query += `
-WHERE redacted = 0 AND COALESCE(superseded_by, '') = ''
-  AND (pinned = 1 OR (COALESCE(folded_into, '') = '' AND (level > 0 OR occurred_at >= ?)))`
-			args = append(args, nowMs-OpeningTrunkWindowMs)
-		} else {
-			query += " ORDER BY occurred_at ASC, id ASC"
-		}
-		rows, err := db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return fmt.Errorf("query trunk_nodes: %w", err)
-		}
-		for rows.Next() {
-			var tn TrunkNode
-			var anchorsStr, coveredStr string
-			var pinnedInt, redactedInt int
-			if err := rows.Scan(
-				&tn.ID, &tn.Level, &tn.Kind, &tn.Domain, &tn.DayLocal, &tn.OccurredAt,
-				&tn.CoversFrom, &tn.CoversTo, &tn.SummaryText, &anchorsStr, &coveredStr,
-				&pinnedInt, &tn.FoldedInto, &tn.SupersededBy, &redactedInt, &tn.AuthorModel, &tn.CreatedAt,
-			); err != nil {
-				rows.Close()
-				return err
-			}
-			tn.Pinned = pinnedInt == 1
-			tn.Redacted = redactedInt == 1
-			tn.Anchors = parseStringArrayJSON(anchorsStr)
-			tn.CoveredIDs = parseStringArrayJSON(coveredStr)
-			st.TrunkNodes = append(st.TrunkNodes, tn)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
+	trunkTail := " ORDER BY occurred_at ASC, id ASC"
+	var trunkArgs []any
+	if openingScope != "" {
+		trunkTail = ` WHERE redacted = 0 AND COALESCE(superseded_by, '') = '' AND (pinned = 1 OR (COALESCE(folded_into, '') = '' AND (level > 0 OR occurred_at >= ?)))`
+		trunkArgs = []any{nowMs - OpeningTrunkWindowMs}
 	}
-
-	// 5. event_notes
-	{
-		query := `
-SELECT id, occurred_at, day_local, sealed_at, scope, domain, kind, status_tag,
-       actor_kind, node_id, author_model, title, decision, tech_why, human_quote,
-       premise, pain_summary, friction_score, anchors_json,
-       COALESCE(authority_anchor, ''), COALESCE(supersedes_id, ''),
-       retracted, retracted_reason, redacted
-FROM event_notes`
-		var args []any
-		if openingScope != "" {
-			// Each branch matches a partial index. Render sorts the merged candidates.
-			query += `
-WHERE (scope = ? AND retracted = 0 AND redacted = 0)
-   OR (supersedes_id IS NOT NULL AND status_tag = 'decided' AND retracted = 0 AND redacted = 0)`
-			args = append(args, openingScope)
-		} else {
-			query += " ORDER BY occurred_at DESC, id ASC"
-		}
-		rows, err := db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return fmt.Errorf("query event_notes: %w", err)
-		}
-		for rows.Next() {
-			var n EventNote
-			var anchorsStr string
-			var retInt, redInt int
-			if err := rows.Scan(
-				&n.ID, &n.OccurredAt, &n.DayLocal, &n.SealedAt, &n.Scope, &n.Domain, &n.Kind, &n.StatusTag,
-				&n.ActorKind, &n.NodeID, &n.AuthorModel, &n.Title, &n.Decision, &n.TechWhy, &n.HumanQuote,
-				&n.Premise, &n.PainSummary, &n.FrictionScore, &anchorsStr,
-				&n.AuthorityAnchor, &n.SupersedesID, &retInt, &n.RetractedReason, &redInt,
-			); err != nil {
-				rows.Close()
-				return err
-			}
-			n.Retracted = retInt == 1
-			n.Redacted = redInt == 1
-			n.Anchors = parseStringArrayJSON(anchorsStr)
-			st.EventNotes = append(st.EventNotes, n)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
+	if st.TrunkNodes, err = scanTrunkNodes(ctx, db, trunkTail, trunkArgs...); err != nil {
+		return err
 	}
-
-	// 6. marks
-	{
-		rows, err := db.QueryContext(ctx, `
-SELECT trigger_key, match_tokens, valence, hit_count, half_life_days, lesson,
-       is_self_friction, last_hit_at, anchors_json
-FROM marks
-ORDER BY last_hit_at DESC, trigger_key ASC`)
-		if err != nil {
-			return fmt.Errorf("query marks: %w", err)
-		}
-		for rows.Next() {
-			var m Mark
-			var selfInt int
-			var anchorsStr string
-			if err := rows.Scan(
-				&m.TriggerKey, &m.MatchTokens, &m.Valence, &m.HitCount, &m.HalfLifeDays,
-				&m.Lesson, &selfInt, &m.LastHitAt, &anchorsStr,
-			); err != nil {
-				rows.Close()
-				return err
-			}
-			m.IsSelfFriction = selfInt == 1
-			m.Anchors = parseStringArrayJSON(anchorsStr)
-			m.EffectiveW = ComputeEffectiveWeight(m.Valence, m.LastHitAt, m.HalfLifeDays, nowMs)
-			st.Marks = append(st.Marks, m)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
+	notesTail := " ORDER BY occurred_at DESC, id ASC"
+	var notesArgs []any
+	if openingScope != "" {
+		notesTail = ` WHERE (scope = ? AND retracted = 0 AND redacted = 0) OR (supersedes_id IS NOT NULL AND status_tag = 'decided' AND retracted = 0 AND redacted = 0)`
+		notesArgs = []any{openingScope}
 	}
-
-	// 7. threads
+	if st.EventNotes, err = scanEventNotes(ctx, db, notesTail, notesArgs...); err != nil {
+		return err
+	}
+	if st.Marks, err = scanMarks(ctx, db, nowMs); err != nil {
+		return err
+	}
 	{
-		rows, err := db.QueryContext(ctx, `
-SELECT id, domain, status, curiosity, expectation, falsify_if, heat,
-       opened_at, updated_at, COALESCE(resolved_at, 0), resolution_note, anchors_json
-FROM threads
-ORDER BY heat DESC, updated_at DESC, id ASC`)
-		if err != nil {
-			return fmt.Errorf("query threads: %w", err)
+		rows, qerr := db.QueryContext(ctx, `SELECT id, domain, status, curiosity, expectation, falsify_if, heat, opened_at, updated_at, COALESCE(resolved_at, 0), resolution_note, anchors_json FROM threads ORDER BY heat DESC, updated_at DESC, id ASC`)
+		if qerr != nil {
+			return fmt.Errorf("query threads: %w", qerr)
 		}
 		for rows.Next() {
 			var th Thread
 			var anchorsStr string
-			if err := rows.Scan(
-				&th.ID, &th.Domain, &th.Status, &th.Curiosity, &th.Expectation, &th.FalsifyIf,
-				&th.Heat, &th.OpenedAt, &th.UpdatedAt, &th.ResolvedAt, &th.ResolutionNote, &anchorsStr,
-			); err != nil {
+			if serr := rows.Scan(&th.ID, &th.Domain, &th.Status, &th.Curiosity, &th.Expectation, &th.FalsifyIf, &th.Heat, &th.OpenedAt, &th.UpdatedAt, &th.ResolvedAt, &th.ResolutionNote, &anchorsStr); serr != nil {
 				rows.Close()
-				return err
+				return serr
 			}
 			th.Anchors = parseStringArrayJSON(anchorsStr)
 			st.Threads = append(st.Threads, th)
 		}
 		rows.Close()
-		if err := rows.Err(); err != nil {
+		if err = rows.Err(); err != nil {
 			return err
 		}
 	}
-
-	// 8. proposals
-	{
-		rows, err := db.QueryContext(ctx, `
-SELECT id, domain, kind, reason, target_key, summary, payload_json, anchors_json,
-       status, created_at, COALESCE(resolved_at, 0), resolution_note, COALESCE(resolution_anchor, '')
-FROM proposals
-ORDER BY created_at DESC, id ASC`)
-		if err != nil {
-			return fmt.Errorf("query proposals: %w", err)
-		}
-		for rows.Next() {
-			var p Proposal
-			var anchorsStr string
-			if err := rows.Scan(
-				&p.ID, &p.Domain, &p.Kind, &p.Reason, &p.TargetKey, &p.Summary, &p.PayloadJSON,
-				&anchorsStr, &p.Status, &p.CreatedAt, &p.ResolvedAt, &p.ResolutionNote, &p.ResolutionAnchor,
-			); err != nil {
-				rows.Close()
-				return err
-			}
-			p.Anchors = parseStringArrayJSON(anchorsStr)
-			st.Proposals = append(st.Proposals, p)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
+	if st.Proposals, err = scanProposals(ctx, db, " ORDER BY created_at DESC, id ASC"); err != nil {
+		return err
 	}
 
 	// 9. processed_ops
@@ -731,20 +547,7 @@ ORDER BY created_at DESC, id ASC`)
 			query += " WHERE op_id IN (SELECT value FROM json_each(?))"
 			args = append(args, string(raw))
 		}
-		rows, err := db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return fmt.Errorf("query processed_ops: %w", err)
-		}
-		for rows.Next() {
-			var e outbox.ProcessedEntry
-			if err := rows.Scan(&e.OpID, &e.Kind, &e.Status, &e.Reason, &e.ProcessedAt); err != nil {
-				rows.Close()
-				return err
-			}
-			st.ProcessedOps[e.OpID] = e
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
+		if err := scanProcessedOps(ctx, db, st.ProcessedOps, query, args...); err != nil {
 			return err
 		}
 	}
@@ -762,293 +565,6 @@ func ComputeEffectiveWeight(valence float64, lastHitAt int64, halfLifeDays float
 		ageMs = 0
 	}
 	return math.Abs(valence) * math.Pow(0.5, ageMs/(86400000.0*halfLifeDays))
-}
-
-func applyOutboxOverlay(st *State, ops []outbox.Op, cfg *config.Config) {
-	if len(ops) == 0 {
-		return
-	}
-	ruleIdx := make(map[string]int, len(st.SlotRules))
-	for i, sr := range st.SlotRules {
-		ruleIdx[sr.SlotKey] = i
-	}
-	workIdx := make(map[string]int, len(st.OpenWorks))
-	for i, ow := range st.OpenWorks {
-		workIdx[ow.WorkKey] = i
-	}
-	noteIdx := make(map[string]int, len(st.EventNotes))
-	for i, n := range st.EventNotes {
-		noteIdx[n.ID] = i
-	}
-	propIdx := make(map[string]int, len(st.Proposals))
-	for i, p := range st.Proposals {
-		propIdx[p.ID] = i
-	}
-
-	loc := time.UTC
-	if cfg != nil {
-		loc = cfg.Location()
-	}
-
-	// An off Hook can arrive after a pending write, and can itself be
-	// reconciled before compile has finished verifying the write.
-	binds := make(map[string]bool)
-	for _, op := range ops {
-		if op.Origin == outbox.OriginHook && op.Kind == outbox.KindSessionBind {
-			binds[op.OpID] = true
-		}
-	}
-
-	for _, op := range ops {
-		if _, reconciled := st.ProcessedOps[op.OpID]; reconciled {
-			continue
-		}
-		st.PendingOutboxCount++
-		pendingVerify := op.Origin == outbox.OriginMCP
-		// Unknown callers have no safe projection. A handoff is a replacement
-		// (including status=done), so also wait for its source receipt.
-		if pendingVerify {
-			if !op.BoundCaller() || op.Caller.PersonaMode != "interactive" || op.Kind == outbox.KindHandoff {
-				continue
-			}
-			off := op.ClosingID()
-			if binds[off] || st.ProcessedOps[off].Status == "applied" {
-				continue
-			}
-		}
-
-		mayProject := func(domain string) bool { return !pendingVerify || slices.Contains(op.Caller.VisibleDomains, domain) }
-		switch op.Kind {
-		case outbox.KindRule:
-			var p outbox.RulePayload
-			if err := json.Unmarshal(op.Payload, &p); err != nil || p.SlotKey == "" || !mayProject(p.Domain) {
-				continue
-			}
-			if p.ScopeFilter == "" {
-				p.ScopeFilter = "*"
-			}
-			if p.DecidedAt <= 0 {
-				p.DecidedAt = op.CreatedAt
-			}
-			if idx, ok := ruleIdx[p.SlotKey]; ok {
-				existing := st.SlotRules[idx]
-				if !mayProject(existing.Domain) {
-					continue
-				}
-				if pendingVerify && !existing.PendingVerify && existing.Active {
-					// Never overwrite an authoritative active rule with an unverified MCP proposal;
-					// preserve original authoritative text and attach pending edit hint.
-					if p.Domain == existing.Domain && p.DecidedAt >= existing.DecidedAt {
-						st.SlotRules[idx].PendingStatement = p.Statement
-					}
-				} else if p.DecidedAt > existing.DecidedAt || (p.DecidedAt == existing.DecidedAt && existing.Active) {
-					prev := existing.PreviousStatement
-					if p.Domain != existing.Domain {
-						prev = ""
-					} else if p.Statement != existing.Statement {
-						prev = existing.Statement
-					}
-					st.SlotRules[idx] = SlotRule{
-						SlotKey:           p.SlotKey,
-						Domain:            p.Domain,
-						Category:          p.Category,
-						ScopeFilter:       p.ScopeFilter,
-						Statement:         p.Statement,
-						Premise:           p.Premise,
-						PreviousStatement: prev,
-						AuthorityAnchor:   p.AuthorityAnchor,
-						DecidedAt:         p.DecidedAt,
-						Active:            true,
-						PendingVerify:     pendingVerify,
-					}
-				}
-			} else {
-				ruleIdx[p.SlotKey] = len(st.SlotRules)
-				st.SlotRules = append(st.SlotRules, SlotRule{
-					SlotKey:         p.SlotKey,
-					Domain:          p.Domain,
-					Category:        p.Category,
-					ScopeFilter:     p.ScopeFilter,
-					Statement:       p.Statement,
-					Premise:         p.Premise,
-					AuthorityAnchor: p.AuthorityAnchor,
-					DecidedAt:       p.DecidedAt,
-					Active:          true,
-					PendingVerify:   pendingVerify,
-				})
-			}
-
-		case outbox.KindNote:
-			var p outbox.NotePayload
-			if err := json.Unmarshal(op.Payload, &p); err != nil || p.Title == "" || !mayProject(p.Domain) {
-				continue
-			}
-			occ := p.OccurredAt
-			if occ <= 0 {
-				occ = op.CreatedAt
-			}
-			day := p.DayLocal
-			if day == "" {
-				day = time.UnixMilli(occ).In(loc).Format("2006-01-02")
-			}
-			id := p.ID
-			if id == "" {
-				id = "pending_" + op.OpID
-			}
-			n := EventNote{
-				ID:              id,
-				OccurredAt:      occ,
-				DayLocal:        day,
-				SealedAt:        op.CreatedAt,
-				Scope:           p.Scope,
-				Domain:          p.Domain,
-				Kind:            p.Kind,
-				StatusTag:       p.StatusTag,
-				ActorKind:       p.ActorKind,
-				NodeID:          p.NodeID,
-				AuthorModel:     p.AuthorModel,
-				Title:           p.Title,
-				Decision:        p.Decision,
-				TechWhy:         p.TechWhy,
-				HumanQuote:      p.HumanQuote,
-				Premise:         p.Premise,
-				PainSummary:     p.PainSummary,
-				Anchors:         p.Anchors,
-				AuthorityAnchor: p.AuthorityAnchor,
-				SupersedesID:    p.SupersedesID,
-				PendingVerify:   pendingVerify,
-			}
-			if idx, ok := noteIdx[id]; ok {
-				st.EventNotes[idx] = n
-			} else {
-				noteIdx[id] = len(st.EventNotes)
-				st.EventNotes = append(st.EventNotes, n)
-			}
-
-		case outbox.KindHandoff:
-			var p outbox.HandoffPayload
-			if err := json.Unmarshal(op.Payload, &p); err != nil || p.WorkKey == "" || !mayProject(p.Domain) {
-				continue
-			}
-			upd := p.UpdatedAt
-			if upd <= 0 {
-				upd = op.CreatedAt
-			}
-			status := p.Status
-			if status == "" {
-				status = "open"
-			}
-			ow := OpenWork{
-				WorkKey:   p.WorkKey,
-				Scope:     p.Scope,
-				Domain:    p.Domain,
-				NodeID:    p.NodeID,
-				Actor:     p.Actor,
-				Summary:   p.Summary,
-				NextStep:  p.NextStep,
-				Anchor:    p.Anchor,
-				UpdatedAt: upd,
-				Status:    status,
-			}
-			if idx, ok := workIdx[p.WorkKey]; ok {
-				if upd >= st.OpenWorks[idx].UpdatedAt {
-					st.OpenWorks[idx] = ow
-				}
-			} else {
-				workIdx[p.WorkKey] = len(st.OpenWorks)
-				st.OpenWorks = append(st.OpenWorks, ow)
-			}
-
-		case outbox.KindRetract:
-			var p outbox.RetractPayload
-			if err := json.Unmarshal(op.Payload, &p); err != nil || p.TargetID == "" {
-				continue
-			}
-			dec := p.DecidedAt
-			if dec <= 0 {
-				dec = op.CreatedAt
-			}
-			if strings.HasPrefix(p.TargetID, "slot:") {
-				key := strings.TrimPrefix(p.TargetID, "slot:")
-				if idx, ok := ruleIdx[key]; ok && dec >= st.SlotRules[idx].DecidedAt && mayProject(st.SlotRules[idx].Domain) {
-					if pendingVerify {
-						// Unverified MCP retract MUST NOT deactivate or hide an authoritative rule.
-						st.SlotRules[idx].PendingRetract = true
-					} else {
-						st.SlotRules[idx].Active = false
-						st.SlotRules[idx].DecidedAt = dec
-						st.SlotRules[idx].AuthorityAnchor = p.AuthorityAnchor
-					}
-				}
-			} else if idx, ok := noteIdx[p.TargetID]; ok && !st.EventNotes[idx].Redacted && mayProject(st.EventNotes[idx].Domain) {
-				if pendingVerify {
-					// Unverified MCP retract MUST NOT hide an authoritative event_note.
-					st.EventNotes[idx].PendingRetract = true
-					st.EventNotes[idx].PendingRetractReason = p.Reason
-				} else {
-					st.EventNotes[idx].Retracted = true
-					st.EventNotes[idx].RetractedReason = p.Reason
-				}
-			}
-
-		case outbox.KindProposal:
-			var p outbox.ProposalPayload
-			if err := json.Unmarshal(op.Payload, &p); err != nil || p.TargetID == "" {
-				continue
-			}
-			if idx, ok := propIdx[p.TargetID]; ok && mayProject(st.Proposals[idx].Domain) && st.Proposals[idx].Status == "pending" && st.Proposals[idx].CreatedAt == p.ExpectedCreatedAt {
-				if pendingVerify {
-					st.Proposals[idx].PendingVerify = true
-					st.Proposals[idx].ResolutionNote = p.Reason
-				} else {
-					if p.Verdict == "approve" {
-						st.Proposals[idx].Status = "approved"
-					} else if p.Verdict == "reject" {
-						st.Proposals[idx].Status = "rejected"
-					}
-					st.Proposals[idx].ResolutionNote = p.Reason
-					st.Proposals[idx].ResolutionAnchor = p.ResolutionAnchor
-				}
-			}
-
-		case outbox.KindCoreEdit:
-			var p outbox.CoreEditPayload
-			if err := json.Unmarshal(op.Payload, &p); err != nil || p.TargetFile == "" || p.TargetFile == "root.md" {
-				continue
-			}
-			st.CoreFiles[p.TargetFile] = CoreFile{
-				Name:      p.TargetFile,
-				Content:   p.Content,
-				UpdatedAt: p.UpdatedAt,
-			}
-		}
-	}
-
-	// Keep notes sorted newest-first and open works sorted newest-first for deterministic output.
-	sort.SliceStable(st.EventNotes, func(i, j int) bool {
-		if st.EventNotes[i].OccurredAt != st.EventNotes[j].OccurredAt {
-			return st.EventNotes[i].OccurredAt > st.EventNotes[j].OccurredAt
-		}
-		return st.EventNotes[i].ID < st.EventNotes[j].ID
-	})
-	sort.SliceStable(st.OpenWorks, func(i, j int) bool {
-		if st.OpenWorks[i].UpdatedAt != st.OpenWorks[j].UpdatedAt {
-			return st.OpenWorks[i].UpdatedAt > st.OpenWorks[j].UpdatedAt
-		}
-		return st.OpenWorks[i].WorkKey < st.OpenWorks[j].WorkKey
-	})
-}
-
-// SupersededNoteIDs returns the set of old note IDs hidden by a valid (non-retracted, non-redacted)
-// status_tag == "decided" note via supersedes_id (supersedes authority gate, doc 01 §I.4 & doc 02 §II Step 4).
-func SupersededNoteIDs(notes []EventNote) map[string]bool {
-	out := make(map[string]bool)
-	for _, n := range notes {
-		if n.SupersedesID != "" && !n.Retracted && !n.Redacted && !n.PendingVerify && n.StatusTag == "decided" {
-			out[n.SupersedesID] = true
-		}
-	}
-	return out
 }
 
 // ActiveRedlineRules projects active slot_rules from State into guard.RedlineRule for write-side budget checks.
@@ -1188,4 +704,150 @@ func domainMatches(domain string, allowed []string) bool {
 		return true
 	}
 	return slices.Contains(allowed, domain)
+}
+
+func scanOpenWorks(ctx context.Context, db *sql.DB) ([]OpenWork, error) {
+	rows, err := db.QueryContext(ctx, `SELECT work_key, scope, domain, node_id, actor, summary, next_step, anchor, updated_at, status FROM open_works ORDER BY updated_at DESC, work_key ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("query open_works: %w", err)
+	}
+	var out []OpenWork
+	for rows.Next() {
+		var ow OpenWork
+		if err := rows.Scan(&ow.WorkKey, &ow.Scope, &ow.Domain, &ow.NodeID, &ow.Actor, &ow.Summary, &ow.NextStep, &ow.Anchor, &ow.UpdatedAt, &ow.Status); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		out = append(out, ow)
+	}
+	rows.Close()
+	return out, rows.Err()
+}
+
+func scanTrunkNodes(ctx context.Context, db *sql.DB, clause string, args ...any) ([]TrunkNode, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id, level, kind, domain, day_local, occurred_at, covers_from, covers_to, summary_text, anchors_json, covered_ids_json, pinned, COALESCE(folded_into, ''), COALESCE(superseded_by, ''), redacted, author_model, created_at FROM trunk_nodes`+clause, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query trunk_nodes: %w", err)
+	}
+	var out []TrunkNode
+	for rows.Next() {
+		var tn TrunkNode
+		var anchorsStr, coveredStr string
+		var pinnedInt, redactedInt int
+		if err := rows.Scan(&tn.ID, &tn.Level, &tn.Kind, &tn.Domain, &tn.DayLocal, &tn.OccurredAt, &tn.CoversFrom, &tn.CoversTo, &tn.SummaryText, &anchorsStr, &coveredStr, &pinnedInt, &tn.FoldedInto, &tn.SupersededBy, &redactedInt, &tn.AuthorModel, &tn.CreatedAt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		tn.Pinned, tn.Redacted = pinnedInt == 1, redactedInt == 1
+		tn.Anchors, tn.CoveredIDs = parseStringArrayJSON(anchorsStr), parseStringArrayJSON(coveredStr)
+		out = append(out, tn)
+	}
+	rows.Close()
+	return out, rows.Err()
+}
+
+func scanEventNotes(ctx context.Context, db *sql.DB, clause string, args ...any) ([]EventNote, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id, occurred_at, day_local, sealed_at, scope, domain, kind, status_tag, actor_kind, node_id, author_model, title, decision, tech_why, human_quote, premise, pain_summary, friction_score, anchors_json, COALESCE(authority_anchor, ''), COALESCE(supersedes_id, ''), retracted, retracted_reason, redacted FROM event_notes`+clause, args...)
+	if err != nil {
+		return nil, fmt.Errorf("query event_notes: %w", err)
+	}
+	var out []EventNote
+	for rows.Next() {
+		var n EventNote
+		var anchorsStr string
+		var retInt, redInt int
+		if err := rows.Scan(&n.ID, &n.OccurredAt, &n.DayLocal, &n.SealedAt, &n.Scope, &n.Domain, &n.Kind, &n.StatusTag, &n.ActorKind, &n.NodeID, &n.AuthorModel, &n.Title, &n.Decision, &n.TechWhy, &n.HumanQuote, &n.Premise, &n.PainSummary, &n.FrictionScore, &anchorsStr, &n.AuthorityAnchor, &n.SupersedesID, &retInt, &n.RetractedReason, &redInt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		n.Retracted, n.Redacted = retInt == 1, redInt == 1
+		n.Anchors = parseStringArrayJSON(anchorsStr)
+		out = append(out, n)
+	}
+	rows.Close()
+	return out, rows.Err()
+}
+
+func scanMarks(ctx context.Context, db *sql.DB, nowMs int64) ([]Mark, error) {
+	rows, err := db.QueryContext(ctx, `SELECT trigger_key, match_tokens, valence, hit_count, half_life_days, lesson, is_self_friction, last_hit_at, anchors_json FROM marks ORDER BY last_hit_at DESC, trigger_key ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("query marks: %w", err)
+	}
+	var out []Mark
+	for rows.Next() {
+		var m Mark
+		var selfInt int
+		var anchorsStr string
+		if err := rows.Scan(&m.TriggerKey, &m.MatchTokens, &m.Valence, &m.HitCount, &m.HalfLifeDays, &m.Lesson, &selfInt, &m.LastHitAt, &anchorsStr); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		m.IsSelfFriction = selfInt == 1
+		m.Anchors = parseStringArrayJSON(anchorsStr)
+		m.EffectiveW = ComputeEffectiveWeight(m.Valence, m.LastHitAt, m.HalfLifeDays, nowMs)
+		out = append(out, m)
+	}
+	rows.Close()
+	return out, rows.Err()
+}
+
+func scanProposals(ctx context.Context, db *sql.DB, clause string) ([]Proposal, error) {
+	rows, err := db.QueryContext(ctx, `SELECT id, domain, kind, reason, target_key, summary, payload_json, anchors_json, status, created_at, COALESCE(resolved_at, 0), resolution_note, COALESCE(resolution_anchor, '') FROM proposals`+clause)
+	if err != nil {
+		return nil, fmt.Errorf("query proposals: %w", err)
+	}
+	var out []Proposal
+	for rows.Next() {
+		var p Proposal
+		var anchorsStr string
+		if err := rows.Scan(&p.ID, &p.Domain, &p.Kind, &p.Reason, &p.TargetKey, &p.Summary, &p.PayloadJSON, &anchorsStr, &p.Status, &p.CreatedAt, &p.ResolvedAt, &p.ResolutionNote, &p.ResolutionAnchor); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		p.Anchors = parseStringArrayJSON(anchorsStr)
+		out = append(out, p)
+	}
+	rows.Close()
+	return out, rows.Err()
+}
+
+func scanProcessedOps(ctx context.Context, db *sql.DB, dst map[string]outbox.ProcessedEntry, query string, args ...any) error {
+	rows, err := db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return fmt.Errorf("query processed_ops: %w", err)
+	}
+	for rows.Next() {
+		var e outbox.ProcessedEntry
+		if err := rows.Scan(&e.OpID, &e.Kind, &e.Status, &e.Reason, &e.ProcessedAt); err != nil {
+			rows.Close()
+			return err
+		}
+		dst[e.OpID] = e
+	}
+	rows.Close()
+	return rows.Err()
+}
+
+func scanSlotRules(ctx context.Context, db *sql.DB, restricted bool) ([]SlotRule, error) {
+	rows, err := db.QueryContext(ctx, `SELECT slot_key, domain, category, scope_filter, statement, premise, COALESCE(previous_statement, ''), authority_anchor, decided_at, active, COALESCE((SELECT v FROM meta WHERE k='slot_history:' || slot_rules.slot_key), '') FROM slot_rules ORDER BY slot_key ASC`)
+	if err != nil {
+		return nil, fmt.Errorf("query slot_rules: %w", err)
+	}
+	var out []SlotRule
+	for rows.Next() {
+		var sr SlotRule
+		var act int
+		var proof string
+		if err := rows.Scan(&sr.SlotKey, &sr.Domain, &sr.Category, &sr.ScopeFilter, &sr.Statement, &sr.Premise, &sr.PreviousStatement, &sr.AuthorityAnchor, &sr.DecidedAt, &act, &proof); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if restricted && sr.PreviousStatement != "" && proof != guard.RuleHistoryDigest(sr.Domain, sr.PreviousStatement) {
+			sr.PreviousStatement = ""
+		}
+		sr.Active = act == 1
+		out = append(out, sr)
+	}
+	rows.Close()
+	return out, rows.Err()
 }

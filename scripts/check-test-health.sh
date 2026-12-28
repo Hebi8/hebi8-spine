@@ -18,9 +18,7 @@ MAX_REAP_SLEEPS = 2
 PROD_EXTS = (".go", ".ts", ".tsx", ".mjs", ".js")
 WEB_EXTS = (".ts", ".tsx", ".mjs", ".js")
 LEGACY_PROD_FILE_CEILINGS = {
-    "pkg/opening/opening.go": 1750,
     "desktop/internal/stack/manager.go": 1520,
-    "pkg/spine/reader.go": 1250,
 }
 
 TICKET_FUNC_RE = re.compile(r"^Test(?:B\d+|Issue\d+|Bug\d+|PR\d+)(?:[A-Z_]|$)")

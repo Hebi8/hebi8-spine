@@ -537,6 +537,12 @@ func runRecall(ctx context.Context, paths config.Paths, args []string, stdout io
 			fmt.Fprintf(stdout, "- [%s · %s · %s · %s] %s: %s [%s]\n", n.ID, n.DayLocal, n.StatusTag, n.Domain, n.Title, n.Decision, strings.Join(n.Anchors, ", "))
 		}
 	}
+	if len(res.Proposals) > 0 {
+		fmt.Fprintln(stdout, "\n[proposals]")
+		for _, p := range res.Proposals {
+			fmt.Fprintf(stdout, "- [%s · %s · %s · expected_created_at=%d] %s (target=%s)\n", p.ID, p.Kind, p.Domain, p.CreatedAt, p.Summary, p.TargetKey)
+		}
+	}
 	if len(res.Receipts) > 0 {
 		fmt.Fprintln(stdout, "\n[receipts]")
 		for _, rc := range res.Receipts {
@@ -547,7 +553,7 @@ func runRecall(ctx context.Context, paths config.Paths, args []string, stdout io
 			fmt.Fprintf(stdout, "- [%s · %s] status=%s%s\n", rc.OpID, rc.Kind, rc.Status, reason)
 		}
 	}
-	if len(res.Rules)+len(res.OpenWorks)+len(res.Trunk)+len(res.Marks)+len(res.Notes)+len(res.Receipts) == 0 {
+	if len(res.Rules)+len(res.OpenWorks)+len(res.Trunk)+len(res.Marks)+len(res.Notes)+len(res.Proposals)+len(res.Receipts) == 0 {
 		fmt.Fprintln(stdout, "(no matches)")
 	}
 	return nil
@@ -1084,6 +1090,9 @@ func runStatus(ctx context.Context, paths config.Paths, args []string, stdout io
 	if internal != nil {
 		fmt.Fprintf(stdout, "internal: quarantined_episodes=%d session_bindings=%d last_iteration_at=%d\n",
 			internal.QuarantinedEpisodes, internal.SessionBindings, internal.LastIterationAt)
+		for _, w := range internal.CoreWarnings {
+			fmt.Fprintf(stdout, "core_warning: %s\n", w)
+		}
 	}
 	if len(rep.RecentRejectedOps) > 0 {
 		fmt.Fprintln(stdout, "recent_rejected_ops:")

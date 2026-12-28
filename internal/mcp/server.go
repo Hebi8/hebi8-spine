@@ -57,7 +57,7 @@ func ToolDefinitions() []ToolDefinition {
 	return []ToolDefinition{
 		{
 			Name:        "h8s_recall",
-			Description: "Read-only lookup (rules/works/trunk/marks/notes/op_id); domain+lexicon.",
+			Description: "Read-only lookup (rules/works/trunk/marks/notes/proposals/op_id); domain+lexicon.",
 			Annotations: &ToolAnnotations{
 				ReadOnlyHint:    true,
 				DestructiveHint: false,

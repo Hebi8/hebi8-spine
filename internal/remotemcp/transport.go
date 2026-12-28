@@ -185,9 +185,9 @@ func (s *server) rpc(w http.ResponseWriter, r *http.Request, g grant) {
 	case "ping":
 		result = struct{}{}
 	case "tools/list":
-		catalog := tools
+		catalog := s.snapshotTools()
 		if s.h8c != nil && g.Domain == "all" {
-			catalog = slices.Concat(tools, h8cTools)
+			catalog = slices.Concat(catalog, h8cTools)
 		}
 		result = map[string]any{"tools": catalog}
 	case "tools/call":

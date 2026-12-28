@@ -1,6 +1,7 @@
 package spine_test
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -544,5 +545,100 @@ func TestLinearizableReadOrderAcrossSnapshotRenameAndOutboxPrune(t *testing.T) {
 	}
 	if !hasWorkKey(stFinal.OpenWorks, "wk:lin") || stFinal.PendingOutboxCount != 0 {
 		t.Fatalf("expected wk:lin served from rotated snapshot with 0 pending outbox")
+	}
+}
+
+func TestRecallPendingProposalsDomainIsolated(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	nowMs := int64(1766923200000)
+	env := spinetest.NewEnv(t, spinetest.WithNowMs(nowMs))
+
+	env.SeedAndExport(func(tx *sql.Tx) {
+		if _, err := store.InsertProposal(ctx, tx, env.Config, store.ProposalInput{
+			ID: "prop_cross_work", Domain: "work", Kind: "rule_update", Reason: "premise_falsified",
+			TargetKey: "pref:other-repo", Summary: "Cross-scope work proposal for recall",
+			PayloadJSON: `{"statement":"keep retries bounded"}`,
+			Anchors:     []string{"h8c://desk/codex:s1#id1"}, CreatedAt: nowMs - 10000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.InsertProposal(ctx, tx, env.Config, store.ProposalInput{
+			ID: "prop_hidden_life", Domain: "life", Kind: "rule_retire", Reason: "premise_falsified",
+			TargetKey: "pref:life-only", Summary: "Hidden life proposal",
+			Anchors: []string{"h8c://desk/codex:s2#id2"}, CreatedAt: nowMs - 5000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	reader := env.Reader()
+	defer reader.Close()
+
+	res, err := reader.Recall(ctx, spine.RecallRequest{
+		Query:          "prop_cross_work",
+		WorkspaceScope: "repo:acme/sync-bus",
+		NowMs:          nowMs,
+	})
+	if err != nil {
+		t.Fatalf("Recall(prop_cross_work) failed: %v", err)
+	}
+	if len(res.Proposals) != 1 || res.Proposals[0].ID != "prop_cross_work" || res.Proposals[0].CreatedAt != nowMs-10000 {
+		t.Fatalf("expected prop_cross_work with CreatedAt=%d, got %+v", nowMs-10000, res.Proposals)
+	}
+
+	hidden, err := reader.Recall(ctx, spine.RecallRequest{
+		Query:          "prop_hidden_life",
+		WorkspaceScope: "repo:acme/sync-bus",
+		NowMs:          nowMs,
+	})
+	if err != nil {
+		t.Fatalf("Recall(prop_hidden_life) failed: %v", err)
+	}
+	if len(hidden.Proposals) != 0 {
+		t.Fatalf("expected life proposal isolated from repo scope, got %+v", hidden.Proposals)
+	}
+
+	allWork, err := reader.Recall(ctx, spine.RecallRequest{
+		WorkspaceScope: "repo:acme/sync-bus",
+		NowMs:          nowMs,
+	})
+	if err != nil {
+		t.Fatalf("Recall(empty) failed: %v", err)
+	}
+	if len(allWork.Proposals) != 1 || allWork.Proposals[0].ID != "prop_cross_work" {
+		t.Fatalf("expected only prop_cross_work in empty recall, got %+v", allWork.Proposals)
+	}
+
+	// Verify live outbox overlay does not promote inactive '[redacted]' sentinel into PreviousStatement.
+	env.SeedAndExport(func(tx *sql.Tx) {
+		if _, err := store.UpsertSlotRule(ctx, tx, env.Config, store.SlotRuleInput{
+			SlotKey: "pref:redacted-ov", Domain: "work", Category: "preference",
+			Statement: "to be forgotten", AuthorityAnchor: "h8c://desk/codex:s9#id1", DecidedAt: nowMs - 2000,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.RedactByAnchors(ctx, tx, []store.RedactionSource{{NodeName: "desk", SessionKey: "codex:s9", Reason: "forget"}}, nowMs-1000); err != nil {
+			t.Fatal(err)
+		}
+	})
+	rawRule, _ := outbox.MarshalPayload(outbox.RulePayload{
+		SlotKey: "pref:redacted-ov", Domain: "work", Category: "preference",
+		Statement: "fresh rule", AuthorityAnchor: "cli://desk@t1", DecidedAt: nowMs,
+	})
+	if err := outbox.Append(env.Paths.OutboxLock(), env.Paths.OutboxFile(), outbox.Op{
+		V: outbox.EnvelopeVersion, OpID: outbox.NewOpID("op"), Kind: outbox.KindRule,
+		Origin: outbox.OriginCLI, NodeID: "n1", CreatedAt: nowMs, Payload: rawRule,
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	stOv, err := reader.LoadState(ctx, nowMs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range stOv.SlotRules {
+		if r.SlotKey == "pref:redacted-ov" && r.PreviousStatement != "" {
+			t.Fatalf("overlay leaked redacted sentinel into PreviousStatement: %+v", r)
+		}
 	}
 }

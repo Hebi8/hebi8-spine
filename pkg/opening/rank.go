@@ -3,7 +3,6 @@ package opening
 import (
 	"math"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -132,7 +131,7 @@ func (DeterministicRanker) Rank(req RankRequest, candidates []RankCandidate) []R
 	}
 
 	clean := CleanIntentText(req.Query)
-	lexMap := buildOpeningLexiconMap(req.Lexicon)
+	lexMap := spine.BuildLexiconMap(req.Lexicon, nil)
 	pq := parseIntentQuery(clean, lexMap)
 
 	results := make([]RankedItem, n)
@@ -862,49 +861,6 @@ func containsHyphenBoundedToken(hay, tok string) bool {
 		}
 		offset = start + 1
 	}
-}
-
-// buildOpeningLexiconMap constructs a bidirectional alias map from active visible lexicon slot rules.
-func buildOpeningLexiconMap(rules []spine.SlotRule) map[string][]string {
-	lex := make(map[string][]string)
-	for _, r := range rules {
-		if !r.Active || r.Category != "lexicon" {
-			continue
-		}
-		lhs, rhs, ok := strings.Cut(r.Statement, "=")
-		if !ok {
-			continue
-		}
-		var terms []string
-		addTerm := func(raw string) {
-			t := strings.TrimSpace(raw)
-			if t == "" {
-				return
-			}
-			if !slices.ContainsFunc(terms, func(existing string) bool { return strings.EqualFold(existing, t) }) {
-				terms = append(terms, t)
-			}
-		}
-		addTerm(lhs)
-		for _, part := range strings.Split(rhs, "|") {
-			addTerm(part)
-		}
-		if len(terms) < 2 {
-			continue
-		}
-		for _, t := range terms {
-			key := strings.ToLower(t)
-			for _, other := range terms {
-				if strings.EqualFold(other, t) {
-					continue
-				}
-				if !slices.ContainsFunc(lex[key], func(existing string) bool { return strings.EqualFold(existing, other) }) {
-					lex[key] = append(lex[key], other)
-				}
-			}
-		}
-	}
-	return lex
 }
 
 func isASCIIAlnum(r rune) bool {

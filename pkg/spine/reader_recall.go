@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
-	"github.com/Hebi8/hebi8-spine/internal/guard"
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 )
 
@@ -50,6 +49,7 @@ type RecallResult struct {
 	Trunk            []TrunkNode `json:"trunk,omitempty"`
 	Marks            []Mark      `json:"marks"`
 	Notes            []EventNote `json:"notes"`
+	Proposals        []Proposal  `json:"proposals,omitempty"`
 	Receipts         []OpReceipt `json:"receipts,omitempty"`
 	RelaxedMinGroups int         `json:"relaxed_min_groups,omitempty"`
 	SnapshotRev      int64       `json:"snapshot_rev"`
@@ -110,7 +110,7 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 	applyOutboxOverlay(st, ops, r.cfg)
 
 	// Build lexicon expansion map strictly from active lexicon rules in visibleDomains.
-	lexMap := buildLexiconMap(st.SlotRules, visibleDomains)
+	lexMap := BuildLexiconMap(st.SlotRules, visibleDomains)
 	termGroups := buildExpandedTermGroups(textQuery, lexMap)
 
 	// Build supersedes authority gate set (ONLY non-retracted, non-redacted decided notes can supersede).
@@ -226,6 +226,16 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 		}
 	}
 
+	var matchedProposals []Proposal
+	for _, p := range st.Proposals {
+		if p.Status != "pending" || !domainMatches(p.Domain, visibleDomains) {
+			continue
+		}
+		if len(termGroups) == 0 || matchTermGroups(proposalHaystack(p), termGroups) {
+			matchedProposals = append(matchedProposals, p)
+		}
+	}
+
 	// Exact op_id receipt lookup (only for explicitly named op_id tokens; never enumerate processed_ops).
 	// For restricted callers, hide queued ops from hidden domains and strip raw terminal reason
 	// when the op's domain cannot be proven to lie inside visibleDomains.
@@ -289,6 +299,7 @@ func (r *Reader) Recall(ctx context.Context, req RecallRequest) (RecallResult, e
 		Trunk:            matchedTrunk,
 		Marks:            nonNilSlice(matchedMarks),
 		Notes:            nonNilSlice(matchedNotes),
+		Proposals:        matchedProposals,
 		Receipts:         receipts,
 		RelaxedMinGroups: relaxedMinGroups,
 		SnapshotRev:      st.Rev,
@@ -324,133 +335,23 @@ func (r *Reader) querySnapshotForRecall(ctx context.Context, db *sql.DB, st *Sta
 	if err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT v FROM meta WHERE k = 'rev'), '0')`).Scan(&revStr); err == nil {
 		_, _ = fmt.Sscanf(revStr, "%d", &st.Rev)
 	}
-	// slot_rules
-	if rows, err := db.QueryContext(ctx, `
-SELECT slot_key, domain, category, scope_filter, statement, premise,
-       COALESCE(previous_statement, ''), authority_anchor, decided_at, active,
-       COALESCE((SELECT v FROM meta WHERE k='slot_history:' || slot_rules.slot_key), '')
-FROM slot_rules ORDER BY slot_key ASC`); err == nil {
-		for rows.Next() {
-			var sr SlotRule
-			var act int
-			var proof string
-			if err := rows.Scan(&sr.SlotKey, &sr.Domain, &sr.Category, &sr.ScopeFilter, &sr.Statement,
-				&sr.Premise, &sr.PreviousStatement, &sr.AuthorityAnchor, &sr.DecidedAt, &act, &proof); err != nil {
-				rows.Close()
-				return err
-			}
-			// Hide unproven history before both matching and projection.
-			if restricted && sr.PreviousStatement != "" && proof != guard.RuleHistoryDigest(sr.Domain, sr.PreviousStatement) {
-				sr.PreviousStatement = ""
-			}
-			sr.Active = act == 1
-			st.SlotRules = append(st.SlotRules, sr)
-		}
-		rows.Close()
-	} else {
+	var err error
+	if st.SlotRules, err = scanSlotRules(ctx, db, restricted); err != nil {
 		return err
 	}
-	// open_works
-	if rows, err := db.QueryContext(ctx, `
-SELECT work_key, scope, domain, node_id, actor, summary, next_step, anchor, updated_at, status
-FROM open_works ORDER BY updated_at DESC, work_key ASC`); err == nil {
-		for rows.Next() {
-			var ow OpenWork
-			if err := rows.Scan(&ow.WorkKey, &ow.Scope, &ow.Domain, &ow.NodeID, &ow.Actor,
-				&ow.Summary, &ow.NextStep, &ow.Anchor, &ow.UpdatedAt, &ow.Status); err != nil {
-				rows.Close()
-				return err
-			}
-			st.OpenWorks = append(st.OpenWorks, ow)
-		}
-		rows.Close()
-	} else {
+	if st.OpenWorks, err = scanOpenWorks(ctx, db); err != nil {
 		return err
 	}
-	// trunk_nodes (active and folded early trunk nodes remain searchable; exclude redacted and superseded)
-	if rows, err := db.QueryContext(ctx, `
-SELECT id, level, kind, domain, day_local, occurred_at, covers_from, covers_to,
-       summary_text, anchors_json, covered_ids_json, pinned,
-       COALESCE(folded_into, ''), COALESCE(superseded_by, ''), redacted, author_model, created_at
-FROM trunk_nodes
-WHERE redacted = 0 AND COALESCE(superseded_by, '') = ''
-ORDER BY occurred_at DESC, id ASC`); err == nil {
-		for rows.Next() {
-			var tn TrunkNode
-			var anchorsStr, coveredStr string
-			var pinnedInt, redactedInt int
-			if err := rows.Scan(
-				&tn.ID, &tn.Level, &tn.Kind, &tn.Domain, &tn.DayLocal, &tn.OccurredAt,
-				&tn.CoversFrom, &tn.CoversTo, &tn.SummaryText, &anchorsStr, &coveredStr,
-				&pinnedInt, &tn.FoldedInto, &tn.SupersededBy, &redactedInt, &tn.AuthorModel, &tn.CreatedAt,
-			); err != nil {
-				rows.Close()
-				return err
-			}
-			tn.Pinned = pinnedInt == 1
-			tn.Redacted = redactedInt == 1
-			tn.Anchors = parseStringArrayJSON(anchorsStr)
-			tn.CoveredIDs = parseStringArrayJSON(coveredStr)
-			st.TrunkNodes = append(st.TrunkNodes, tn)
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return err
-		}
-	} else {
+	if st.TrunkNodes, err = scanTrunkNodes(ctx, db, " WHERE redacted = 0 AND COALESCE(superseded_by, '') = '' ORDER BY occurred_at DESC, id ASC"); err != nil {
 		return err
 	}
-	// event_notes
-	if rows, err := db.QueryContext(ctx, `
-SELECT id, occurred_at, day_local, sealed_at, scope, domain, kind, status_tag,
-       actor_kind, node_id, author_model, title, decision, tech_why, human_quote,
-       premise, pain_summary, friction_score, anchors_json,
-       COALESCE(authority_anchor, ''), COALESCE(supersedes_id, ''),
-       retracted, retracted_reason, redacted
-FROM event_notes ORDER BY occurred_at DESC, id ASC`); err == nil {
-		for rows.Next() {
-			var n EventNote
-			var anchorsStr string
-			var retInt, redInt int
-			if err := rows.Scan(
-				&n.ID, &n.OccurredAt, &n.DayLocal, &n.SealedAt, &n.Scope, &n.Domain, &n.Kind, &n.StatusTag,
-				&n.ActorKind, &n.NodeID, &n.AuthorModel, &n.Title, &n.Decision, &n.TechWhy, &n.HumanQuote,
-				&n.Premise, &n.PainSummary, &n.FrictionScore, &anchorsStr,
-				&n.AuthorityAnchor, &n.SupersedesID, &retInt, &n.RetractedReason, &redInt,
-			); err != nil {
-				rows.Close()
-				return err
-			}
-			n.Retracted = retInt == 1
-			n.Redacted = redInt == 1
-			_ = json.Unmarshal([]byte(anchorsStr), &n.Anchors)
-			st.EventNotes = append(st.EventNotes, n)
-		}
-		rows.Close()
-	} else {
+	if st.EventNotes, err = scanEventNotes(ctx, db, " ORDER BY occurred_at DESC, id ASC"); err != nil {
 		return err
 	}
-	// marks
-	if rows, err := db.QueryContext(ctx, `
-SELECT trigger_key, match_tokens, valence, hit_count, half_life_days, lesson,
-       is_self_friction, last_hit_at, anchors_json
-FROM marks ORDER BY last_hit_at DESC, trigger_key ASC`); err == nil {
-		for rows.Next() {
-			var m Mark
-			var selfInt int
-			var anchorsStr string
-			if err := rows.Scan(&m.TriggerKey, &m.MatchTokens, &m.Valence, &m.HitCount, &m.HalfLifeDays,
-				&m.Lesson, &selfInt, &m.LastHitAt, &anchorsStr); err != nil {
-				rows.Close()
-				return err
-			}
-			m.IsSelfFriction = selfInt == 1
-			_ = json.Unmarshal([]byte(anchorsStr), &m.Anchors)
-			m.EffectiveW = ComputeEffectiveWeight(m.Valence, m.LastHitAt, m.HalfLifeDays, nowMs)
-			st.Marks = append(st.Marks, m)
-		}
-		rows.Close()
-	} else {
+	if st.Marks, err = scanMarks(ctx, db, nowMs); err != nil {
+		return err
+	}
+	if st.Proposals, err = scanProposals(ctx, db, " WHERE status = 'pending' ORDER BY created_at DESC, id ASC"); err != nil {
 		return err
 	}
 	// A snapshot-only reader has no outbox to reconcile; only look up explicitly queried op_ids when unrestricted.
@@ -470,21 +371,7 @@ FROM marks ORDER BY last_hit_at DESC, trigger_key ASC`); err == nil {
 		}
 		return nil
 	}
-	// processed_ops
-	if rows, err := db.QueryContext(ctx, `SELECT op_id, kind, status, reason, processed_at FROM processed_ops`); err == nil {
-		for rows.Next() {
-			var e outbox.ProcessedEntry
-			if err := rows.Scan(&e.OpID, &e.Kind, &e.Status, &e.Reason, &e.ProcessedAt); err != nil {
-				rows.Close()
-				return err
-			}
-			st.ProcessedOps[e.OpID] = e
-		}
-		rows.Close()
-	} else {
-		return err
-	}
-	return nil
+	return scanProcessedOps(ctx, db, st.ProcessedOps, `SELECT op_id, kind, status, reason, processed_at FROM processed_ops`)
 }
 
 // splitRecallQuery separates explicit op_id receipt tokens from free-text search terms.
@@ -552,10 +439,17 @@ func outboxOpVisible(ctx context.Context, db *sql.DB, op outbox.Op, st *State, v
 					}
 				}
 			}
-		} else if db != nil && p.TargetID != "" {
-			var dom string
-			if err := db.QueryRowContext(ctx, `SELECT domain FROM proposals WHERE id = ?`, p.TargetID).Scan(&dom); err == nil {
-				return domainMatches(dom, visibleDomains)
+		} else if p.TargetID != "" {
+			for _, pr := range st.Proposals {
+				if pr.ID == p.TargetID {
+					return domainMatches(pr.Domain, visibleDomains)
+				}
+			}
+			if db != nil {
+				var dom string
+				if err := db.QueryRowContext(ctx, `SELECT domain FROM proposals WHERE id = ?`, p.TargetID).Scan(&dom); err == nil {
+					return domainMatches(dom, visibleDomains)
+				}
 			}
 		}
 		return checkDomainOrCaller("")
@@ -564,7 +458,8 @@ func outboxOpVisible(ctx context.Context, db *sql.DB, op outbox.Op, st *State, v
 	}
 }
 
-func buildLexiconMap(rules []SlotRule, visibleDomains []string) map[string][]string {
+// BuildLexiconMap constructs a bidirectional alias map from active lexicon slot rules matching visibleDomains.
+func BuildLexiconMap(rules []SlotRule, visibleDomains []string) map[string][]string {
 	lex := make(map[string][]string)
 	for _, r := range rules {
 		if !r.Active || r.Category != "lexicon" || !domainMatches(r.Domain, visibleDomains) {
@@ -680,6 +575,10 @@ func workHaystack(w OpenWork) string {
 
 func markHaystack(m Mark) string {
 	return strings.Join([]string{m.TriggerKey, m.MatchTokens, m.Lesson}, " ")
+}
+
+func proposalHaystack(p Proposal) string {
+	return strings.Join([]string{p.ID, p.Domain, p.Kind, p.Reason, p.TargetKey, p.Summary, p.PayloadJSON}, " ")
 }
 
 func nonNilSlice[T any](s []T) []T {

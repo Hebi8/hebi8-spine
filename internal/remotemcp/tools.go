@@ -13,19 +13,26 @@ import (
 
 var readOnly = map[string]bool{"readOnlyHint": true, "destructiveHint": false, "openWorldHint": false}
 
-var tools = []map[string]any{
-	{"name": "h8s_open", "description": bootstrap + " Read the current opening for a scope from the authorized snapshot.",
-		"annotations": readOnly,
-		"inputSchema": json.RawMessage(`{"type":"object","properties":{
-			"scope":{"type":"string"},
-			"domain":{"type":"string","enum":["all","work","life"]},
-			"mode":{"type":"string","enum":["interactive","worker"]},
-			"tier":{"type":"string","enum":["full","static","delta"],"description":"Defaults to delta for a matching scope and visible domain set marked synced, otherwise full."},
-			"include_static":{"type":"boolean","description":"Set true to force the full opening, overriding tier."}
-		}}`)},
-	{"name": "h8s_recall", "description": "Search snapshot rules, open works, marks and notes in the authorized domains.",
-		"annotations": readOnly,
-		"inputSchema": json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"scope":{"type":"string"},"domain":{"type":"string","enum":["all","work","life"]},"include_retracted":{"type":"boolean"},"include_superseded":{"type":"boolean"}}}`)},
+func (s *server) snapshotTools() []map[string]any {
+	domains := []string{"all"}
+	if s.cfg != nil {
+		domains = append(domains, s.cfg.Domains...)
+	}
+	enumJSON, _ := json.Marshal(domains)
+	return []map[string]any{
+		{"name": "h8s_open", "description": bootstrap + " Read the current opening for a scope from the authorized snapshot.",
+			"annotations": readOnly,
+			"inputSchema": json.RawMessage(`{"type":"object","properties":{
+				"scope":{"type":"string"},
+				"domain":{"type":"string","enum":` + string(enumJSON) + `},
+				"mode":{"type":"string","enum":["interactive","worker"]},
+				"tier":{"type":"string","enum":["full","static","delta"],"description":"Defaults to delta for a matching scope and visible domain set marked synced, otherwise full."},
+				"include_static":{"type":"boolean","description":"Set true to force the full opening, overriding tier."}
+			}}`)},
+		{"name": "h8s_recall", "description": "Search snapshot rules, open works, trunk, marks, notes and pending proposals in the authorized domains.",
+			"annotations": readOnly,
+			"inputSchema": json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"},"scope":{"type":"string"},"domain":{"type":"string","enum":` + string(enumJSON) + `},"include_retracted":{"type":"boolean"},"include_superseded":{"type":"boolean"}}}`)},
+	}
 }
 
 type arguments struct {

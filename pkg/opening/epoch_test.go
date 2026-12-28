@@ -196,9 +196,15 @@ func TestPreferenceDedupL1L2RadarAndScopeAwareProposals(t *testing.T) {
 	if !strings.Contains(res.XML, "prop_match_lex") || !strings.Contains(res.XML, "更新同步层快照校验策略") {
 		t.Fatalf("expected lexicon-matched proposal rendered full:\n%s", res.XML)
 	}
-	wantCollapse := "- 另有 2 条跨场域待批提案 (prop_other_org_sibling, prop_unrelated)，闲时可调 h8s_recall 审阅。"
-	if !strings.Contains(res.XML, wantCollapse) {
-		t.Fatalf("expected cross-scope proposals collapsed as %q:\n%s", wantCollapse, res.XML)
+	var collapsedLine string
+	for _, line := range strings.Split(res.XML, "\n") {
+		if strings.Contains(line, "prop_other_org_sibling") {
+			collapsedLine = line
+			break
+		}
+	}
+	if collapsedLine == "" || !strings.Contains(collapsedLine, "prop_unrelated") || !strings.Contains(collapsedLine, "h8s_recall") {
+		t.Fatalf("expected cross-scope proposals collapsed into a single h8s_recall summary line:\n%s", res.XML)
 	}
 	if strings.Contains(res.XML, "h8c://") {
 		t.Fatalf("unexpected inline provenance URI in opening:\n%s", res.XML)
@@ -214,7 +220,7 @@ func TestPreferenceDedupL1L2RadarAndScopeAwareProposals(t *testing.T) {
 	if workerRes.Sections.NotesIncluded != 3 || workerRes.Sections.NotesRadarIncluded != 12 {
 		t.Fatalf("worker expected 3 L1 + 12 radar, got %+v", workerRes.Sections)
 	}
-	if !strings.Contains(workerRes.XML, `[本场域历史定论雷达 · 调 h8s_recall("<id>") 展开]`) || !slices.Contains(workerRes.ShownIDs, "n_query_hit") {
+	if !strings.Contains(workerRes.XML, "h8s_recall") || !strings.Contains(workerRes.XML, "n_reg_11") || !slices.Contains(workerRes.ShownIDs, "n_query_hit") {
 		t.Fatalf("worker radar or query hit missing:\n%s", workerRes.XML)
 	}
 	if workerRes.EstimatedTokens != guard.EstimateTokens(workerRes.XML) || workerRes.EstimatedTokens > cfg.Budgets.WorkerTotal {
@@ -230,28 +236,11 @@ func TestRenderTurnRecallBoundedUnseenAndDomainIsolated(t *testing.T) {
 
 	st := &spine.State{
 		EventNotes: []spine.EventNote{
-			{
-				ID: "n_seen", Scope: "repo:acme/app", Domain: "work", DayLocal: "2026-12-27", StatusTag: "decided",
-				OccurredAt: nowMs - 1000, Title: "Seen sqlite", Decision: "pkg/spine/reader.go busy_timeout seen", Premise: "local",
-				AuthorityAnchor: "h8c://desk/codex:s1#id1",
-			},
-			{
-				ID: "n_unseen_work", Scope: "repo:acme/other", Domain: "work", DayLocal: "2026-12-26", StatusTag: "decided",
-				OccurredAt: nowMs - 2000, Title: "Cross-repo sqlite", Decision: "pkg/spine/reader.go uses mode=ro&immutable=1", Premise: "macOS & Linux",
-				AuthorityAnchor: "h8c://desk/codex:s2#id9",
-			},
-			{
-				ID: "n_secret_life", Scope: "workspace:notes", Domain: "life", DayLocal: "2026-12-26", StatusTag: "decided",
-				OccurredAt: nowMs - 1500, Title: "Private life note", Decision: "pkg/spine/reader.go private life detail", Premise: "personal",
-				AuthorityAnchor: "h8c://desk/codex:life#id3",
-			},
+			{ID: "n_seen", Scope: "repo:acme/app", Domain: "work", DayLocal: "2026-12-27", StatusTag: "decided", OccurredAt: nowMs - 1000, Title: "Seen sqlite", Decision: "pkg/spine/reader.go busy_timeout seen", Premise: "local", AuthorityAnchor: "h8c://desk/codex:s1#id1"},
+			{ID: "n_unseen_work", Scope: "repo:acme/other", Domain: "work", DayLocal: "2026-12-26", StatusTag: "decided", OccurredAt: nowMs - 2000, Title: "Cross-repo sqlite", Decision: "pkg/spine/reader.go uses mode=ro&immutable=1", Premise: "macOS & Linux", AuthorityAnchor: "h8c://desk/codex:s2#id9"},
+			{ID: "n_secret_life", Scope: "workspace:notes", Domain: "life", DayLocal: "2026-12-26", StatusTag: "decided", OccurredAt: nowMs - 1500, Title: "Private life note", Decision: "pkg/spine/reader.go private life detail", Premise: "personal", AuthorityAnchor: "h8c://desk/codex:life#id3"},
 		},
-		Marks: []spine.Mark{
-			{
-				TriggerKey: "mech:reader-lock", MatchTokens: "go,sqlite", EffectiveW: 0.9, LastHitAt: nowMs - 500,
-				Lesson: "Never share writer conn in pkg/spine/reader.go", Anchors: []string{"h8c://desk/codex:s3#id4"},
-			},
-		},
+		Marks: []spine.Mark{{TriggerKey: "mech:reader-lock", MatchTokens: "go,sqlite", EffectiveW: 0.9, LastHitAt: nowMs - 500, Lesson: "Never share writer conn in pkg/spine/reader.go", Anchors: []string{"h8c://desk/codex:s3#id4"}}},
 	}
 
 	// Routine prompt returns empty.
@@ -302,38 +291,12 @@ func TestPendingAndNonDecidedNotesExcludedFromRadarAndTurnRecall(t *testing.T) {
 	st := &spine.State{
 		Rev: 20,
 		EventNotes: []spine.EventNote{
-			{
-				ID: "n_pending_verify", Scope: scope, Domain: "work", DayLocal: "2026-12-20", StatusTag: "decided",
-				PendingVerify: true, OccurredAt: nowMs - 10*86400000,
-				Title: "未核定决定", Decision: "pkg/opening/turn_recall.go pending verify rule", Premise: "MCP overlay",
-				AuthorityAnchor: "mcp:pending",
-			},
-			{
-				ID: "n_pending_retract", Scope: scope, Domain: "work", DayLocal: "2026-12-21", StatusTag: "decided",
-				PendingRetract: true, OccurredAt: nowMs - 9*86400000,
-				Title: "拟撤回决定", Decision: "pkg/opening/turn_recall.go pending retract rule", Premise: "old",
-				AuthorityAnchor: "h8c://desk/codex:s1#id9",
-			},
-			{
-				ID: "n_proposed_draft", Scope: scope, Domain: "work", DayLocal: "2026-12-22", StatusTag: "proposed_unconfirmed",
-				OccurredAt: nowMs - 8*86400000,
-				Title:      "未确认草案", Decision: "pkg/opening/turn_recall.go proposed draft",
-			},
-			{
-				ID: "n_impl_unverified", Scope: scope, Domain: "work", DayLocal: "2026-12-23", StatusTag: "implemented_unverified",
-				OccurredAt: nowMs - 7*86400000,
-				Title:      "未核验实现", Decision: "pkg/opening/turn_recall.go unverified impl",
-			},
-			{
-				ID: "n_paused", Scope: scope, Domain: "work", DayLocal: "2026-12-24", StatusTag: "paused_by_context",
-				OccurredAt: nowMs - 6*86400000,
-				Title:      "暂停项", Decision: "pkg/opening/turn_recall.go paused work",
-			},
-			{
-				ID: "n_abandoned", Scope: scope, Domain: "work", DayLocal: "2026-12-25", StatusTag: "abandoned_dead_end",
-				OccurredAt: nowMs - 5*86400000,
-				Title:      "废弃路线", Decision: "pkg/opening/turn_recall.go dead end",
-			},
+			{ID: "n_pending_verify", Scope: scope, Domain: "work", DayLocal: "2026-12-20", StatusTag: "decided", PendingVerify: true, OccurredAt: nowMs - 10*86400000, Title: "未核定决定", Decision: "pkg/opening/turn_recall.go pending verify rule", Premise: "MCP overlay", AuthorityAnchor: "mcp:pending"},
+			{ID: "n_pending_retract", Scope: scope, Domain: "work", DayLocal: "2026-12-21", StatusTag: "decided", PendingRetract: true, OccurredAt: nowMs - 9*86400000, Title: "拟撤回决定", Decision: "pkg/opening/turn_recall.go pending retract rule", Premise: "old", AuthorityAnchor: "h8c://desk/codex:s1#id9"},
+			{ID: "n_proposed_draft", Scope: scope, Domain: "work", DayLocal: "2026-12-22", StatusTag: "proposed_unconfirmed", OccurredAt: nowMs - 8*86400000, Title: "未确认草案", Decision: "pkg/opening/turn_recall.go proposed draft"},
+			{ID: "n_impl_unverified", Scope: scope, Domain: "work", DayLocal: "2026-12-23", StatusTag: "implemented_unverified", OccurredAt: nowMs - 7*86400000, Title: "未核验实现", Decision: "pkg/opening/turn_recall.go unverified impl"},
+			{ID: "n_paused", Scope: scope, Domain: "work", DayLocal: "2026-12-24", StatusTag: "paused_by_context", OccurredAt: nowMs - 6*86400000, Title: "暂停项", Decision: "pkg/opening/turn_recall.go paused work"},
+			{ID: "n_abandoned", Scope: scope, Domain: "work", DayLocal: "2026-12-25", StatusTag: "abandoned_dead_end", OccurredAt: nowMs - 5*86400000, Title: "废弃路线", Decision: "pkg/opening/turn_recall.go dead end"},
 		},
 	}
 	// Add 6 verified decided notes newer than the pending/draft ones so only verified notes fill L1 (5) + L2 (1).

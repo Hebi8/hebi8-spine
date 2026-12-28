@@ -34,12 +34,13 @@ func TestCheckTestHealthGate(t *testing.T) {
 		}
 		runGit("add", rel)
 	}
-	runCheck := func() (string, error) {
-		cmd := exec.Command("sh", "-c", string(script))
+	runScript := func(src string) (string, error) {
+		cmd := exec.Command("sh", "-c", src)
 		cmd.Dir = repo
 		out, err := cmd.CombinedOutput()
 		return string(out), err
 	}
+	runCheck := func() (string, error) { return runScript(string(script)) }
 
 	runGit("init", "-q")
 	writeFile("pkg/demo/demo_test.go", "package demo_test\n\nimport \"testing\"\n\nfunc TestCleanInvariant(t *testing.T) {\n\tt."+"Parallel()\n}\n")
@@ -108,12 +109,6 @@ func TestCheckTestHealthGate(t *testing.T) {
 			want: "exceeds 1200-line production file ceiling",
 		},
 		{
-			name: "legacy monolith ceiling breach",
-			rel:  "pkg/spine/reader.go",
-			body: "package spine\n" + strings.Repeat("// line\n", 1255),
-			want: "exceeds legacy ratchet ceiling 1250",
-		},
-		{
 			name: "oversized web test file",
 			rel:  "desktop/web/tests/huge.test.ts",
 			body: "import test from \"node:test\";\n" + strings.Repeat("// line\n", 855),
@@ -145,13 +140,18 @@ func TestCheckTestHealthGate(t *testing.T) {
 		},
 	}
 
-	// Legacy monolith within ceiling and web test importing ../src while reading a local fixture must pass.
-	writeFile("pkg/spine/reader.go", "package spine\n"+strings.Repeat("// line\n", 1210))
+	// Web test importing ../src while reading a local fixture must pass; synthetic legacy ceiling entry must pass <= ceiling and fail > ceiling.
+	legacyScript := strings.Replace(string(script), "LEGACY_PROD_FILE_CEILINGS = {", "LEGACY_PROD_FILE_CEILINGS = {\"pkg/demo/legacy.go\": 1250, ", 1)
+	writeFile("pkg/demo/legacy.go", "package demo\n"+strings.Repeat("// line\n", 1210))
 	writeFile("desktop/web/tests/clean.test.ts", "import { readFileSync } from \"node:fs\";\nimport { api } from \"../src/api.ts\";\nvoid readFileSync(\"./fixture.json\", \"utf8\");\nvoid api;\n")
-	if out, err := runCheck(); err != nil {
+	if out, err := runScript(legacyScript); err != nil {
 		t.Fatalf("expected legacy ceiling and fixture read to pass, got: %s (%v)", out, err)
 	}
-	runGit("rm", "-f", "-q", "pkg/spine/reader.go", "desktop/web/tests/clean.test.ts")
+	writeFile("pkg/demo/legacy.go", "package demo\n"+strings.Repeat("// line\n", 1255))
+	if out, err := runScript(legacyScript); err == nil || !strings.Contains(out, "exceeds legacy ratchet ceiling 1250") {
+		t.Fatalf("expected legacy ceiling breach, got out=%q err=%v", out, err)
+	}
+	runGit("rm", "-f", "-q", "pkg/demo/legacy.go", "desktop/web/tests/clean.test.ts")
 
 	// Partial staging: staged oversized prod file must still fail even if worktree copy is shrunk.
 	t.Run("partial staging prod ceiling", func(t *testing.T) {
