@@ -255,6 +255,7 @@ export interface StackComponentInstallResult {
   initialized?: boolean;
   service_started?: boolean;
   relaunch_scheduled?: boolean;
+  safari_restart_needed?: boolean;
   message?: string;
 }
 
@@ -262,8 +263,21 @@ export interface StackInstallResponse {
   ok: boolean;
   target: string;
   relaunch_scheduled?: boolean;
+  safari_restart_needed?: boolean;
   app_path?: string;
   results: StackComponentInstallResult[];
+}
+
+export interface SafariExtensionStatus {
+  supported: boolean;
+  appex_installed: boolean;
+  appex_path?: string;
+  bundle_id?: string;
+  host_app_path?: string;
+  ephemeral_host?: boolean;
+  pluginkit_registered: boolean;
+  registered_path?: string;
+  stale_safari_handle: boolean;
 }
 
 export interface WebChatPluginStatus {
@@ -272,12 +286,13 @@ export interface WebChatPluginStatus {
   endpoint: string;
   daemon_online: boolean;
   managed_extension_dir?: string;
+  safari_extension?: SafariExtensionStatus;
   status?: Record<string, unknown>;
   error?: string;
 }
 
 export interface WebChatPluginActionRequest {
-  action: "pair" | "pull" | "reveal_ext";
+  action: "pair" | "pull" | "reveal_ext" | "open_safari_prefs";
   browser_id?: string;
   provider?: string;
 }
@@ -288,6 +303,8 @@ export interface WebChatPluginActionResponse {
   delivered?: number;
   managed_extension_dir?: string;
   pair_url?: string;
+  prefs_opened?: boolean;
+  safari_extension?: SafariExtensionStatus;
   output?: string;
   [key: string]: unknown;
 }

@@ -82,6 +82,26 @@ func newTestPaths(t *testing.T, extra map[string]string) config.Paths {
 	return config.ResolveWith(func(k string) string { return env[k] }, home)
 }
 
+func newIsolatedTestStack(t *testing.T, paths config.Paths, httpClient *http.Client) *stack.Manager {
+	t.Helper()
+	root := t.TempDir()
+	return stack.NewManager(stack.Options{
+		Paths:          paths,
+		HomeDir:        root,
+		BinDir:         filepath.Join(root, ".local", "bin"),
+		LaunchAgentDir: filepath.Join(root, "LaunchAgents"),
+		LogsDir:        filepath.Join(root, "Logs"),
+		AppBundlePath:  filepath.Join(root, "Applications", "Spine.app"),
+		ExecutablePath: filepath.Join(root, "Applications", "Spine.app", "Contents", "MacOS", "Spine"),
+		GOOS:           "linux",
+		GOARCH:         "amd64",
+		HTTPClient:     httpClient,
+		Runner: func(context.Context, []string, string, ...string) ([]byte, error) {
+			return nil, nil
+		},
+	})
+}
+
 func startTestDaemon(t *testing.T, paths config.Paths, mutate func(*Config, *spine.Bridge)) (string, string, *http.Client) {
 	t.Helper()
 	tok, err := config.EnsureToken(paths.TokenFile)
@@ -93,6 +113,9 @@ func startTestDaemon(t *testing.T, paths config.Paths, mutate func(*Config, *spi
 	cfg := Config{ListenAddr: "127.0.0.1:0", Paths: paths, Bridge: bridge, PairingToken: tok, DisableAutoBootstrap: true}
 	if mutate != nil {
 		mutate(&cfg, bridge)
+	}
+	if cfg.Stack == nil {
+		cfg.Stack = newIsolatedTestStack(t, paths, cfg.HTTPClient)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	srv, err := NewServer(cfg)
@@ -124,9 +147,9 @@ func TestLoopbackSecurityAuthAccountsAndRetiredRoutes(t *testing.T) {
 	paths := newTestPaths(t, nil)
 	base, tok, client := startTestDaemon(t, paths, nil)
 
-	// Security checks: evil origin & DNS rebinding blocked; health reports spine-desktop.
+	// Security checks: evil origin & DNS rebinding blocked; health reports spine-desktop with version/commit.
 	resHealth, bodyHealth := doJSON(t, client, "GET", base+"/api/v1/health", "", "", "", nil)
-	if resHealth.StatusCode != http.StatusOK || !bytes.Contains(bodyHealth, []byte(`"spine-desktop"`)) {
+	if resHealth.StatusCode != http.StatusOK || !bytes.Contains(bodyHealth, []byte(`"spine-desktop"`)) || !bytes.Contains(bodyHealth, []byte(`"version"`)) || !bytes.Contains(bodyHealth, []byte(`"commit"`)) {
 		t.Fatalf("unexpected health: %d %s", resHealth.StatusCode, bodyHealth)
 	}
 	if res, _ := doJSON(t, client, "GET", base+"/api/v1/accounts", tok, "https://evil.example", "", nil); res.StatusCode != http.StatusForbidden {
@@ -514,8 +537,8 @@ func TestForcedShutdownWaitsForActiveHandler(t *testing.T) {
 	handlerEntered, releaseHandler, reqDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	var pluginArgs []string
 	srv, err := NewServer(Config{
-		ListenAddr: "127.0.0.1:0", Paths: paths, Bridge: bridge, PairingToken: tok,
-		DisableAutoBootstrap: true, ShutdownTimeout: 10 * time.Millisecond,
+		ListenAddr: "127.0.0.1:0", Paths: paths, Bridge: bridge, Stack: newIsolatedTestStack(t, paths, nil),
+		PairingToken: tok, DisableAutoBootstrap: true, ShutdownTimeout: 10 * time.Millisecond,
 		PluginRunner: func(_ context.Context, _ string, args ...string) ([]byte, error) {
 			pluginArgs = append([]string(nil), args...)
 			close(handlerEntered)
@@ -553,4 +576,148 @@ func TestForcedShutdownWaitsForActiveHandler(t *testing.T) {
 	if strings.Join(pluginArgs, " ") != "status --listen 127.0.0.1:17890 --json" {
 		t.Fatalf("unexpected portless webchat listen args: %v", pluginArgs)
 	}
+}
+
+func TestWebChatPluginSafariExtensionHealthAndActions(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	appPath := filepath.Join(root, "Applications", "Spine.app")
+	appexPath := filepath.Join(appPath, "Contents", "PlugIns", "SpineWebChatExtension.appex")
+	paths := newTestPaths(t, nil)
+
+	var (
+		mu             sync.Mutex
+		openedPrefsID  string
+		registeredPath string
+		pluginCalls    [][]string
+	)
+	mgr := stack.NewManager(stack.Options{
+		Paths:         paths,
+		HomeDir:       root,
+		AppBundlePath: appPath,
+		GOOS:          "darwin",
+		GOARCH:        "arm64",
+		OpenSafariPrefs: func(bundleID string) error {
+			mu.Lock()
+			openedPrefsID = bundleID
+			mu.Unlock()
+			return nil
+		},
+		Runner: func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if name == "pluginkit" && len(args) >= 2 && args[0] == "-m" {
+				if registeredPath == "" {
+					return nil, nil
+				}
+				return []byte("+    com.hebi8.spine-client.Extension(0.3.2)\tUUID-1\t2026-12-29\t" + registeredPath + "\n"), nil
+			}
+			if name == "pluginkit" && len(args) == 2 && args[0] == "-a" {
+				registeredPath = args[1]
+			}
+			return nil, nil
+		},
+	})
+
+	base, tok, client := startTestDaemon(t, paths, func(c *Config, _ *spine.Bridge) {
+		c.Stack = mgr
+		c.PluginRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
+			mu.Lock()
+			pluginCalls = append(pluginCalls, append([]string{name}, args...))
+			mu.Unlock()
+			return []byte(`{"ok":true,"pair_url":"http://127.0.0.1:17890/ext/pair?browser=safari"}`), nil
+		}
+	})
+
+	// 1. Even when h8c-webchat CLI is NOT installed, status returns safari_extension health
+	// and open_safari_prefs returns 409 Conflict when no .appex is installed.
+	resSt, bodySt := doJSON(t, client, "GET", base+"/api/v1/webchat-plugin/status", tok, base, "", nil)
+	if resSt.StatusCode != http.StatusOK || !bytes.Contains(bodySt, []byte(`"safari_extension"`)) || !bytes.Contains(bodySt, []byte(`"appex_installed":false`)) {
+		t.Fatalf("expected safari_extension even without webchat CLI: %d %s", resSt.StatusCode, bodySt)
+	}
+	if resPrefs, _ := doJSON(t, client, "POST", base+"/api/v1/webchat-plugin/action", tok, base, "", map[string]string{
+		"action": "open_safari_prefs",
+	}); resPrefs.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 when .appex missing, got %d", resPrefs.StatusCode)
+	}
+
+	// 2. When h8c-webchat IS installed but .appex is missing, pair --browser safari returns 409
+	// and never opens a dead pairing tab.
+	wcBin := filepath.Join(root, "h8c-webchat")
+	if err := os.WriteFile(wcBin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pathsWithWC := newTestPaths(t, map[string]string{"H8C_WEBCHAT_BIN": wcBin})
+	mgrWithWC := stack.NewManager(stack.Options{
+		Paths:         pathsWithWC,
+		HomeDir:       root,
+		AppBundlePath: appPath,
+		GOOS:          "darwin",
+		GOARCH:        "arm64",
+		OpenSafariPrefs: func(bundleID string) error {
+			mu.Lock()
+			openedPrefsID = bundleID
+			mu.Unlock()
+			return nil
+		},
+		Runner: func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if name == "pluginkit" && len(args) >= 2 && args[0] == "-m" {
+				if registeredPath == "" {
+					return nil, nil
+				}
+				return []byte("+    com.hebi8.spine-client.Extension(0.3.2)\tUUID-1\t2026-12-29\t" + registeredPath + "\n"), nil
+			}
+			if name == "pluginkit" && len(args) == 2 && args[0] == "-a" {
+				registeredPath = args[1]
+			}
+			return nil, nil
+		},
+	})
+	baseWC, tokWC, clientWC := startTestDaemon(t, pathsWithWC, func(c *Config, _ *spine.Bridge) {
+		c.Stack = mgrWithWC
+		c.PluginRunner = func(_ context.Context, name string, args ...string) ([]byte, error) {
+			mu.Lock()
+			pluginCalls = append(pluginCalls, append([]string{name}, args...))
+			mu.Unlock()
+			return []byte(`{"ok":true,"pair_url":"http://127.0.0.1:17890/ext/pair?browser=safari"}`), nil
+		}
+	})
+
+	if resNoAppex, _ := doJSON(t, clientWC, "POST", baseWC+"/api/v1/webchat-plugin/action", tokWC, baseWC, "", map[string]string{
+		"action": "pair", "browser_id": "safari",
+	}); resNoAppex.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 for safari pair without .appex, got %d", resNoAppex.StatusCode)
+	}
+	mu.Lock()
+	if len(pluginCalls) != 0 {
+		mu.Unlock()
+		t.Fatalf("must not invoke h8c-webchat pair when .appex is missing: %v", pluginCalls)
+	}
+	mu.Unlock()
+
+	// 3. Once .appex is installed, both open_safari_prefs (even without CLI) and pair --browser safari succeed.
+	_ = os.MkdirAll(filepath.Join(appexPath, "Contents"), 0o755)
+	_ = os.WriteFile(filepath.Join(appexPath, "Contents", "Info.plist"), []byte(`<?xml version="1.0"?><plist><dict><key>CFBundleIdentifier</key><string>com.hebi8.spine-client.Extension</string></dict></plist>`), 0o644)
+
+	resPrefsOK, bodyPrefsOK := doJSON(t, client, "POST", base+"/api/v1/webchat-plugin/action", tok, base, "", map[string]string{
+		"action": "open_safari_prefs",
+	})
+	if resPrefsOK.StatusCode != http.StatusOK || !bytes.Contains(bodyPrefsOK, []byte(`"prefs_opened":true`)) || !bytes.Contains(bodyPrefsOK, []byte(`"pluginkit_registered":true`)) {
+		t.Fatalf("open_safari_prefs failed: %d %s", resPrefsOK.StatusCode, bodyPrefsOK)
+	}
+
+	resPairOK, bodyPairOK := doJSON(t, clientWC, "POST", baseWC+"/api/v1/webchat-plugin/action", tokWC, baseWC, "", map[string]string{
+		"action": "pair", "browser_id": "safari",
+	})
+	if resPairOK.StatusCode != http.StatusOK || !bytes.Contains(bodyPairOK, []byte(`"pair_url"`)) {
+		t.Fatalf("safari pair failed: %d %s", resPairOK.StatusCode, bodyPairOK)
+	}
+	mu.Lock()
+	if openedPrefsID != "com.hebi8.spine-client.Extension" || len(pluginCalls) != 1 {
+		mu.Unlock()
+		t.Fatalf("openedPrefsID=%q pluginCalls=%v", openedPrefsID, pluginCalls)
+	}
+	mu.Unlock()
 }

@@ -1,7 +1,10 @@
 import type {
   CodeSignSummary,
+  SafariExtensionStatus,
   StackComponentStatus,
+  StackInstallResponse,
   StackStatusResponse,
+  WebChatPluginStatus,
 } from "../../typesExt.ts";
 
 export interface CodeSignBadgeInfo {
@@ -92,4 +95,37 @@ export function formatManagedExtensionPath(raw?: string | null): string {
   const trimmed = (raw || "").trim();
   if (!trimmed) return "";
   return trimmed.replace(/^\/(?:Users|home)\/[^/]+(\/.*)?$/, (_, rest: string | undefined) => `~${rest || ""}`);
+}
+
+export interface SafariExtensionBadgeInfo {
+  label: string;
+  tone: "ok" | "warn" | "muted";
+}
+
+export function describeSafariExtensionStatus(
+  ext?: SafariExtensionStatus | null,
+): SafariExtensionBadgeInfo | null {
+  if (!ext || !ext.supported) return null;
+  if (ext.ephemeral_host) {
+    return { label: "临时卷运行中，请先拖入 /Applications", tone: "warn" };
+  }
+  if (!ext.appex_installed) {
+    return { label: "未安装 Safari .appex 宿主", tone: "muted" };
+  }
+  if (ext.pluginkit_registered) {
+    return { label: "PlugInKit 已注册", tone: "ok" };
+  }
+  return { label: "待注册 PlugInKit", tone: "warn" };
+}
+
+export function needsSafariRestartAfterInstall(res?: StackInstallResponse | null): boolean {
+  if (!res) return false;
+  return Boolean(res.safari_restart_needed || res.results?.some((r) => Boolean(r.safari_restart_needed)));
+}
+
+export function shouldShowWebChatPluginCard(plugin?: WebChatPluginStatus | null): boolean {
+  if (!plugin) return false;
+  if (plugin.installed) return true;
+  const sf = plugin.safari_extension;
+  return Boolean(sf?.supported && (sf.appex_installed || sf.stale_safari_handle || sf.ephemeral_host));
 }

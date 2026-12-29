@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -244,4 +247,122 @@ func TestConcurrentRequestsDuringClose(t *testing.T) {
 	ctrl.Close(ctx)
 	close(done)
 	workersWg.Wait()
+}
+
+func TestStartRetiresLegacyServiceOnHTTP403AndEADDRINUSE(t *testing.T) {
+	t.Parallel()
+
+	t.Run("http_403_foreign_service", func(t *testing.T) {
+		t.Parallel()
+		paths := newTestPaths(t)
+		legacySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+		}))
+		addr := strings.TrimPrefix(legacySrv.URL, "http://")
+		t.Cleanup(legacySrv.Close)
+
+		var retireCalls atomic.Int32
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		ctrl, err := Start(ctx, Options{
+			Addr:                 addr,
+			Paths:                &paths,
+			DisableAutoBootstrap: true,
+			RetireLegacyService: func(_ context.Context, _ config.Paths) (bool, error) {
+				retireCalls.Add(1)
+				legacySrv.Close()
+				return true, nil
+			},
+			RetryWait: func(context.Context, time.Duration) error { return nil },
+		})
+		if err != nil {
+			t.Fatalf("Start self-heal after 403 failed: %v", err)
+		}
+		defer ctrl.Close(ctx)
+		if !ctrl.Owned() || retireCalls.Load() != 1 {
+			t.Fatalf("owned=%v retireCalls=%d, want true and 1", ctrl.Owned(), retireCalls.Load())
+		}
+		resp, err := http.Get(ctrl.BaseOrigin() + "/api/v1/health")
+		if err != nil {
+			t.Fatalf("health after self-heal: %v", err)
+		}
+		defer resp.Body.Close()
+		var health map[string]any
+		if err := json.NewDecoder(resp.Body).Decode(&health); err != nil {
+			t.Fatalf("decode health: %v", err)
+		}
+		if health["service"] != "spine-desktop" || health["version"] == "" {
+			t.Fatalf("unexpected health payload: %+v", health)
+		}
+	})
+
+	t.Run("eaddrinuse_listener", func(t *testing.T) {
+		t.Parallel()
+		paths := newTestPaths(t)
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen blocker: %v", err)
+		}
+		addr := ln.Addr().String()
+		var closeOnce sync.Once
+		closeBlocker := func() { closeOnce.Do(func() { _ = ln.Close() }) }
+		t.Cleanup(closeBlocker)
+		go func() {
+			for {
+				conn, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				_ = conn.Close()
+			}
+		}()
+
+		var retireCalls atomic.Int32
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		ctrl, err := Start(ctx, Options{
+			Addr:                 addr,
+			Paths:                &paths,
+			DisableAutoBootstrap: true,
+			RetireLegacyService: func(_ context.Context, _ config.Paths) (bool, error) {
+				retireCalls.Add(1)
+				closeBlocker()
+				return true, nil
+			},
+			RetryWait: func(context.Context, time.Duration) error { return nil },
+		})
+		if err != nil {
+			t.Fatalf("Start self-heal after EADDRINUSE failed: %v", err)
+		}
+		defer ctrl.Close(ctx)
+		if !ctrl.Owned() || retireCalls.Load() != 1 {
+			t.Fatalf("owned=%v retireCalls=%d, want true and 1", ctrl.Owned(), retireCalls.Load())
+		}
+	})
+
+	t.Run("preserves_retire_error_in_diagnostics", func(t *testing.T) {
+		t.Parallel()
+		paths := newTestPaths(t)
+		legacySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+		}))
+		t.Cleanup(legacySrv.Close)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, err := Start(ctx, Options{
+			Addr:                 strings.TrimPrefix(legacySrv.URL, "http://"),
+			Paths:                &paths,
+			DisableAutoBootstrap: true,
+			RetireLegacyService: func(_ context.Context, _ config.Paths) (bool, error) {
+				return false, errors.New("permission denied archiving plist")
+			},
+			RetryWait: func(context.Context, time.Duration) error { return nil },
+		})
+		if err == nil || !strings.Contains(err.Error(), "permission denied archiving plist") {
+			t.Fatalf("expected retire failure details in Start error, got %v", err)
+		}
+	})
 }

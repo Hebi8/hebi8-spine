@@ -12,11 +12,16 @@ import {
   unifyArchiveItems,
 } from "../src/components/ArchivesView/archiveHelpers.ts";
 import {
+  describeSafariExtensionStatus,
   formatCodeSignBadge,
   formatManagedExtensionPath,
   getComponentUpdateState,
   mergeLocalStackStatus,
+  needsSafariRestartAfterInstall,
+  shouldShowWebChatPluginCard,
 } from "../src/components/AccessView/stackBrowserHelpers.ts";
+import { api } from "../src/api.ts";
+import { resetPreviewStore, setPreviewModeForTest } from "../src/preview.ts";
 import type { H8CSession, Session, SpineView, StackStatusResponse } from "../src/types.ts";
 
 function makeH8C(overrides: Partial<H8CSession>): H8CSession {
@@ -260,4 +265,116 @@ test("stackBrowserHelpers formats codesign badges, preserves remote checks, and 
   );
   assert.equal(formatManagedExtensionPath("/opt/spine/ext"), "/opt/spine/ext");
   assert.equal(formatManagedExtensionPath(""), "");
+});
+
+test("Safari extension helpers and preview open_safari_prefs action follow macOS contract", async () => {
+  assert.equal(describeSafariExtensionStatus(null), null);
+  assert.equal(
+    describeSafariExtensionStatus({
+      supported: false,
+      appex_installed: false,
+      pluginkit_registered: false,
+      stale_safari_handle: false,
+    }),
+    null,
+  );
+  assert.deepEqual(
+    describeSafariExtensionStatus({
+      supported: true,
+      appex_installed: true,
+      ephemeral_host: true,
+      pluginkit_registered: false,
+      stale_safari_handle: false,
+    }),
+    { label: "临时卷运行中，请先拖入 /Applications", tone: "warn" },
+  );
+  assert.deepEqual(
+    describeSafariExtensionStatus({
+      supported: true,
+      appex_installed: false,
+      pluginkit_registered: false,
+      stale_safari_handle: false,
+    }),
+    { label: "未安装 Safari .appex 宿主", tone: "muted" },
+  );
+  assert.deepEqual(
+    describeSafariExtensionStatus({
+      supported: true,
+      appex_installed: true,
+      pluginkit_registered: false,
+      stale_safari_handle: false,
+    }),
+    { label: "待注册 PlugInKit", tone: "warn" },
+  );
+  assert.deepEqual(
+    describeSafariExtensionStatus({
+      supported: true,
+      appex_installed: true,
+      pluginkit_registered: true,
+      stale_safari_handle: false,
+    }),
+    { label: "PlugInKit 已注册", tone: "ok" },
+  );
+
+  assert.equal(shouldShowWebChatPluginCard(null), false);
+  assert.equal(
+    shouldShowWebChatPluginCard({
+      installed: false,
+      endpoint: "http://127.0.0.1:17890",
+      daemon_online: false,
+      safari_extension: { supported: true, appex_installed: false, pluginkit_registered: false, stale_safari_handle: false },
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowWebChatPluginCard({
+      installed: false,
+      endpoint: "http://127.0.0.1:17890",
+      daemon_online: false,
+      safari_extension: { supported: true, appex_installed: true, pluginkit_registered: false, stale_safari_handle: false },
+    }),
+    true,
+  );
+  assert.equal(
+    shouldShowWebChatPluginCard({
+      installed: false,
+      endpoint: "http://127.0.0.1:17890",
+      daemon_online: false,
+      safari_extension: { supported: true, appex_installed: false, pluginkit_registered: false, stale_safari_handle: true },
+    }),
+    true,
+  );
+
+  assert.equal(needsSafariRestartAfterInstall({ ok: true, target: "app", results: [] }), false);
+  assert.equal(
+    needsSafariRestartAfterInstall({ ok: true, target: "app", safari_restart_needed: true, results: [] }),
+    true,
+  );
+  assert.equal(
+    needsSafariRestartAfterInstall({
+      ok: true,
+      target: "all",
+      results: [{ target: "app", changed: true, safari_restart_needed: true }],
+    }),
+    true,
+  );
+
+  setPreviewModeForTest(true);
+  resetPreviewStore();
+  try {
+    const status = await api.getWebChatPluginStatus();
+    assert.equal(status.safari_extension?.supported, true);
+    assert.equal(status.safari_extension?.appex_installed, true);
+    assert.equal(status.safari_extension?.pluginkit_registered, true);
+    assert.equal(status.safari_extension?.stale_safari_handle, false);
+
+    const prefsRes = await api.runWebChatPluginAction({ action: "open_safari_prefs" });
+    assert.equal(prefsRes.ok, true);
+    assert.equal(prefsRes.action, "open_safari_prefs");
+    assert.equal(prefsRes.prefs_opened, true);
+    assert.equal(prefsRes.safari_extension?.pluginkit_registered, true);
+  } finally {
+    setPreviewModeForTest(null);
+    resetPreviewStore();
+  }
 });

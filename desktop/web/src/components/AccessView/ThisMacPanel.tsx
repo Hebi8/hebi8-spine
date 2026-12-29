@@ -56,7 +56,6 @@ function parseHookClients(raw: Record<string, unknown> | null): ParsedHookClient
 
 export function ThisMacPanel({ refreshTick, onChanged }: Props) {
   const [hooksRaw, setHooksRaw] = useState<Record<string, unknown> | null>(null);
-  const [webchatInstalled, setWebchatInstalled] = useState(false);
   const [busy, setBusy] = useState("");
   const [notice, setNotice] = useState("");
 
@@ -109,12 +108,9 @@ export function ThisMacPanel({ refreshTick, onChanged }: Props) {
       <StackComponentsCard
         refreshTick={refreshTick}
         onChanged={onChanged}
-        onWebChatInstalledChange={setWebchatInstalled}
       />
 
-      {webchatInstalled && (
-        <WebChatPluginCard refreshTick={refreshTick} onChanged={onChanged} />
-      )}
+      <WebChatPluginCard refreshTick={refreshTick} onChanged={onChanged} />
 
       <section className="orbit-panel space-y-3">
         <div className="orbit-panel-head mb-1">

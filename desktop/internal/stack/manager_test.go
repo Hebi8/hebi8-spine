@@ -393,8 +393,8 @@ func TestStackAppSelfUpdateTeamIDGuardAndAtomicSwap(t *testing.T) {
 		mu.Lock()
 		team := stagedTeam
 		mu.Unlock()
-		if name == "ditto" && len(args) == 4 && args[0] == "-x" && args[1] == "-k" {
-			stagedExe := filepath.Join(args[3], "Spine.app", "Contents", "MacOS", "Spine")
+		if name == "ditto" && len(args) >= 4 && args[0] == "-x" && args[1] == "-k" {
+			stagedExe := filepath.Join(args[len(args)-1], "Spine.app", "Contents", "MacOS", "Spine")
 			if err := os.MkdirAll(filepath.Dir(stagedExe), 0o755); err != nil {
 				return nil, err
 			}

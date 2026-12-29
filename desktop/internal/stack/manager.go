@@ -55,6 +55,7 @@ type Options struct {
 	OnH8CInstalled     func(binPath string)
 	OnWebChatInstalled func(binPath string)
 	OnAppInstalled     func(appPath string)
+	OpenSafariPrefs    func(bundleID string) error
 }
 
 type ComponentStatus struct {
@@ -88,24 +89,26 @@ type InstallRequest struct {
 }
 
 type ComponentInstallResult struct {
-	Target            string           `json:"target"`
-	Changed           bool             `json:"changed"`
-	InstalledVersion  string           `json:"installed_version,omitempty"`
-	PreviousVersion   string           `json:"previous_version,omitempty"`
-	Path              string           `json:"path,omitempty"`
-	CodeSign          *CodeSignSummary `json:"codesign,omitempty"`
-	Initialized       bool             `json:"initialized,omitempty"`
-	ServiceStarted    bool             `json:"service_started,omitempty"`
-	RelaunchScheduled bool             `json:"relaunch_scheduled,omitempty"`
-	Message           string           `json:"message,omitempty"`
+	Target              string           `json:"target"`
+	Changed             bool             `json:"changed"`
+	InstalledVersion    string           `json:"installed_version,omitempty"`
+	PreviousVersion     string           `json:"previous_version,omitempty"`
+	Path                string           `json:"path,omitempty"`
+	CodeSign            *CodeSignSummary `json:"codesign,omitempty"`
+	Initialized         bool             `json:"initialized,omitempty"`
+	ServiceStarted      bool             `json:"service_started,omitempty"`
+	RelaunchScheduled   bool             `json:"relaunch_scheduled,omitempty"`
+	SafariRestartNeeded bool             `json:"safari_restart_needed,omitempty"`
+	Message             string           `json:"message,omitempty"`
 }
 
 type InstallResult struct {
-	OK                bool                     `json:"ok"`
-	Target            string                   `json:"target"`
-	RelaunchScheduled bool                     `json:"relaunch_scheduled,omitempty"`
-	AppPath           string                   `json:"app_path,omitempty"`
-	Results           []ComponentInstallResult `json:"results"`
+	OK                  bool                     `json:"ok"`
+	Target              string                   `json:"target"`
+	RelaunchScheduled   bool                     `json:"relaunch_scheduled,omitempty"`
+	SafariRestartNeeded bool                     `json:"safari_restart_needed,omitempty"`
+	AppPath             string                   `json:"app_path,omitempty"`
+	Results             []ComponentInstallResult `json:"results"`
 }
 
 type componentSpec struct {
@@ -177,6 +180,7 @@ type Manager struct {
 	onH8CInstalled     func(binPath string)
 	onWebChatInstalled func(binPath string)
 	onAppInstalled     func(appPath string)
+	openSafariPrefs    func(bundleID string) error
 
 	mutMu   sync.Mutex
 	cacheMu sync.Mutex
@@ -244,6 +248,10 @@ func NewManager(opts Options) *Manager {
 	if h8cClient == nil && strings.TrimSpace(opts.Paths.H8CSocket) != "" {
 		h8cClient = h8c.NewClient(opts.Paths.H8CSocket)
 	}
+	openSafariPrefs := opts.OpenSafariPrefs
+	if openSafariPrefs == nil {
+		openSafariPrefs = OpenSafariExtensionPreferences
+	}
 
 	return &Manager{
 		paths:              opts.Paths,
@@ -267,6 +275,7 @@ func NewManager(opts Options) *Manager {
 		onH8CInstalled:     opts.OnH8CInstalled,
 		onWebChatInstalled: opts.OnWebChatInstalled,
 		onAppInstalled:     opts.OnAppInstalled,
+		openSafariPrefs:    openSafariPrefs,
 		cache:              map[string]cachedRelease{},
 	}
 }

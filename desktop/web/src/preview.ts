@@ -144,6 +144,17 @@ function createInitialStore(): PreviewStore {
     webchat: {
       installed: true, bin_path: "/Users/alice/.local/bin/h8c-webchat", endpoint: "http://127.0.0.1:17890",
       daemon_online: true, managed_extension_dir: "/Users/alice/.local/share/h8c-webchat/extension",
+      safari_extension: {
+        supported: true,
+        appex_installed: true,
+        appex_path: "/Applications/Spine.app/Contents/PlugIns/SpineWebChatExtension.appex",
+        bundle_id: "com.hebi8.spine-client.Extension",
+        host_app_path: "/Applications/Spine.app",
+        ephemeral_host: false,
+        pluginkit_registered: true,
+        registered_path: "/Applications/Spine.app/Contents/PlugIns/SpineWebChatExtension.appex",
+        stale_safari_handle: false,
+      },
       status: { extension_ws_clients: 1 },
     },
   };
@@ -326,6 +337,18 @@ export async function handlePreviewRequest<T>(rawPath: string, init: RequestInit
   if (route === "webchat-plugin/status") return clone(store.webchat) as T;
   if (route === "webchat-plugin/action" && method === "POST") {
     const req = body as unknown as WebChatPluginActionRequest;
+    if (req.action === "open_safari_prefs") {
+      if (store.webchat.safari_extension?.appex_installed && !store.webchat.safari_extension.ephemeral_host) {
+        store.webchat.safari_extension.pluginkit_registered = true;
+        store.webchat.safari_extension.registered_path = store.webchat.safari_extension.appex_path;
+      }
+      return clone<WebChatPluginActionResponse>({
+        ok: true,
+        action: req.action,
+        prefs_opened: Boolean(store.webchat.safari_extension?.appex_installed),
+        safari_extension: store.webchat.safari_extension,
+      }) as T;
+    }
     return clone<WebChatPluginActionResponse>({ ok: true, action: req.action, delivered: req.action === "pull" ? 1 : 0, managed_extension_dir: store.webchat.managed_extension_dir }) as T;
   }
   return {} as T;

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -18,9 +20,16 @@ import (
 	"github.com/Hebi8/hebi8-spine/desktop/internal/config"
 	"github.com/Hebi8/hebi8-spine/desktop/internal/daemon"
 	"github.com/Hebi8/hebi8-spine/desktop/internal/spine"
+	"github.com/Hebi8/hebi8-spine/desktop/internal/stack"
 )
 
-const defaultProbeTimeout = 1500 * time.Millisecond
+const (
+	defaultProbeTimeout   = 1500 * time.Millisecond
+	legacyHealMaxAttempts = 20
+	legacyHealRetryDelay  = 50 * time.Millisecond
+)
+
+var errForeignService = errors.New("non-spine service")
 
 type Options struct {
 	Addr                 string
@@ -29,6 +38,8 @@ type Options struct {
 	DisableAutoBootstrap bool
 	OnRelaunch           func(appPath string)
 	LaunchApp            func(appPath string) error
+	RetireLegacyService  func(context.Context, config.Paths) (bool, error)
+	RetryWait            func(context.Context, time.Duration) error
 }
 
 type Controller struct {
@@ -73,10 +84,51 @@ func Start(ctx context.Context, opts Options) (*Controller, error) {
 		timeout = defaultProbeTimeout
 	}
 	client, baseOrigin := &http.Client{Timeout: timeout}, "http://"+addr
+	retireLegacy := opts.RetireLegacyService
+	if retireLegacy == nil && runtime.GOOS == "darwin" && addrUsesPort(addr, "17880") {
+		retireLegacy = defaultRetireLegacyService
+	}
+	retryWait := opts.RetryWait
+	if retryWait == nil {
+		retryWait = defaultRetryWait
+	}
+	retiredLegacy := false
+
 	if attached, probeErr := probeExisting(ctx, client, baseOrigin, token); attached {
 		return &Controller{addr: addr, baseOrigin: baseOrigin, token: token, client: client}, nil
 	} else if probeErr != nil {
-		return nil, probeErr
+		if !errors.Is(probeErr, errForeignService) || retireLegacy == nil {
+			return nil, probeErr
+		}
+		retiredLegacy = true
+		retired, retireErr := retireLegacy(ctx, paths)
+		if !retired {
+			if retireErr != nil {
+				return nil, fmt.Errorf("%w (retire legacy service: %v)", probeErr, retireErr)
+			}
+			return nil, probeErr
+		}
+		var lastErr error = probeErr
+		for range legacyHealMaxAttempts {
+			if err := retryWait(ctx, legacyHealRetryDelay); err != nil {
+				return nil, lastErr
+			}
+			attached, retryErr := probeExisting(ctx, client, baseOrigin, token)
+			if attached {
+				return &Controller{addr: addr, baseOrigin: baseOrigin, token: token, client: client}, nil
+			}
+			if retryErr == nil {
+				lastErr = nil
+				break
+			}
+			lastErr = retryErr
+			if !errors.Is(retryErr, errForeignService) {
+				return nil, retryErr
+			}
+		}
+		if lastErr != nil {
+			return nil, lastErr
+		}
 	}
 	bridge := spine.NewBridge(paths)
 
@@ -111,7 +163,42 @@ func Start(ctx context.Context, opts Options) (*Controller, error) {
 		return nil, fmt.Errorf("init daemon: %w", err)
 	}
 	srvCtx, srvCancel := context.WithCancel(context.Background())
+	var lastRetireErr error
 	boundURL, errCh, err := srv.Start(srvCtx)
+	if err != nil && errors.Is(err, syscall.EADDRINUSE) {
+		if attached, probeErr := probeExisting(ctx, client, baseOrigin, token); attached {
+			srvCancel()
+			_ = bridge.Close()
+			return &Controller{addr: addr, baseOrigin: baseOrigin, token: token, client: client}, nil
+		} else if probeErr != nil && !errors.Is(probeErr, errForeignService) {
+			srvCancel()
+			_ = bridge.Close()
+			return nil, probeErr
+		} else {
+			shouldRetryBind := retiredLegacy
+			if !retiredLegacy && retireLegacy != nil {
+				retiredLegacy = true
+				retired, rerr := retireLegacy(ctx, paths)
+				if rerr != nil {
+					lastRetireErr = rerr
+				}
+				if retired {
+					shouldRetryBind = true
+				}
+			}
+			if shouldRetryBind {
+				for range legacyHealMaxAttempts {
+					if werr := retryWait(ctx, legacyHealRetryDelay); werr != nil {
+						break
+					}
+					boundURL, errCh, err = srv.Start(srvCtx)
+					if err == nil || !errors.Is(err, syscall.EADDRINUSE) {
+						break
+					}
+				}
+			}
+		}
+	}
 	if err != nil {
 		srvCancel()
 		_ = bridge.Close()
@@ -119,8 +206,14 @@ func Start(ctx context.Context, opts Options) (*Controller, error) {
 			if attached, probeErr := probeExisting(ctx, client, baseOrigin, token); attached {
 				return &Controller{addr: addr, baseOrigin: baseOrigin, token: token, client: client}, nil
 			} else if probeErr != nil {
+				if lastRetireErr != nil {
+					return nil, fmt.Errorf("%w (retire legacy service: %v)", probeErr, lastRetireErr)
+				}
 				return nil, probeErr
 			}
+		}
+		if lastRetireErr != nil {
+			return nil, fmt.Errorf("listen %s: %w (retire legacy service: %v)", addr, err, lastRetireErr)
 		}
 		return nil, fmt.Errorf("listen %s: %w", addr, err)
 	}
@@ -132,11 +225,41 @@ func Start(ctx context.Context, opts Options) (*Controller, error) {
 	return ctrl, nil
 }
 
+func addrUsesPort(addr, wantPort string) bool {
+	_, port, err := net.SplitHostPort(addr)
+	return err == nil && port == wantPort
+}
+
+func defaultRetireLegacyService(ctx context.Context, paths config.Paths) (bool, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false, err
+	}
+	return stack.RetireLegacyH8SWebLaunchAgent(
+		ctx,
+		filepath.Join(home, "Library", "LaunchAgents"),
+		filepath.Join(paths.DataDir, "retired"),
+		os.Getuid(),
+		nil,
+	)
+}
+
+func defaultRetryWait(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
 func defaultLaunchApp(appPath string) error {
 	if strings.TrimSpace(appPath) == "" {
 		return nil
 	}
-	return execCommandStart("open", "-n", appPath)
+	return stack.SpawnPostExitRelaunch(os.Getpid(), appPath)
 }
 
 func probeHealth(ctx context.Context, client *http.Client, baseOrigin string) (bool, error) {
@@ -155,7 +278,7 @@ func probeHealth(ctx context.Context, client *http.Client, baseOrigin string) (b
 		Service string `json:"service"`
 	}
 	if resp.StatusCode != http.StatusOK || json.Unmarshal(body, &health) != nil || !health.OK || health.Service != "spine-desktop" {
-		return false, fmt.Errorf("port %s is occupied by a non-spine service (HTTP %d)", strings.TrimPrefix(baseOrigin, "http://"), resp.StatusCode)
+		return false, fmt.Errorf("port %s is occupied by a %w (HTTP %d)", strings.TrimPrefix(baseOrigin, "http://"), errForeignService, resp.StatusCode)
 	}
 	return true, nil
 }
@@ -214,10 +337,6 @@ func (c *Controller) BootstrapURL(ctx context.Context) string {
 		return c.baseOrigin
 	}
 	return c.baseOrigin + "/#bootstrap=" + url.QueryEscape(nonce)
-}
-
-func execCommandStart(name string, args ...string) error {
-	return exec.Command(name, args...).Start()
 }
 
 func (c *Controller) Close(_ context.Context) {

@@ -93,14 +93,18 @@ if [[ "$DRY_RUN" != "1" ]]; then
   fi
 fi
 
+if command -v xattr >/dev/null 2>&1; then
+  xattr -dr com.apple.quarantine "${ABS_OUT_DIR}/Spine.app" 2>/dev/null || true
+fi
+
 echo "==> Archiving ${APP_ZIP}"
-ditto -c -k --keepParent "${ABS_OUT_DIR}/Spine.app" "${ABS_OUT_DIR}/${APP_ZIP}"
+ditto --noqtn -c -k --keepParent "${ABS_OUT_DIR}/Spine.app" "${ABS_OUT_DIR}/${APP_ZIP}"
 
 echo "==> Creating ${APP_DMG}"
 DMG_STAGE="${ABS_OUT_DIR}/.dmg-stage"
 rm -rf "$DMG_STAGE" "${ABS_OUT_DIR}/${APP_DMG}"
 mkdir -p "$DMG_STAGE"
-ditto "${ABS_OUT_DIR}/Spine.app" "${DMG_STAGE}/Spine.app"
+ditto --noqtn "${ABS_OUT_DIR}/Spine.app" "${DMG_STAGE}/Spine.app"
 ln -s /Applications "${DMG_STAGE}/Applications"
 hdiutil create -volname "Spine" -srcfolder "$DMG_STAGE" -ov -format UDZO "${ABS_OUT_DIR}/${APP_DMG}" >/dev/null
 rm -rf "$DMG_STAGE"

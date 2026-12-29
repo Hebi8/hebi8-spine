@@ -7,6 +7,7 @@ import {
   formatCodeSignBadge,
   getComponentUpdateState,
   mergeLocalStackStatus,
+  needsSafariRestartAfterInstall,
 } from "./stackBrowserHelpers";
 
 type StackKey = "app" | "h8s" | "h8c" | "webchat";
@@ -14,7 +15,6 @@ type StackKey = "app" | "h8s" | "h8c" | "webchat";
 interface Props {
   refreshTick: number;
   onChanged: () => void;
-  onWebChatInstalledChange?: (installed: boolean) => void;
 }
 
 const COMPONENT_META: Array<{
@@ -29,7 +29,7 @@ const COMPONENT_META: Array<{
   { key: "webchat", title: "H8C WebChat 插件 (h8c-webchat)", subtitle: "可选外部浏览器采集插件", optional: true },
 ];
 
-export function StackComponentsCard({ refreshTick, onChanged, onWebChatInstalledChange }: Props) {
+export function StackComponentsCard({ refreshTick, onChanged }: Props) {
   const [status, setStatus] = useState<StackStatusResponse | null>(null);
   const [checking, setChecking] = useState(false);
   const [busyTarget, setBusyTarget] = useState("");
@@ -40,9 +40,8 @@ export function StackComponentsCard({ refreshTick, onChanged, onWebChatInstalled
     const res = await api.getStackStatus({ check: false }).catch(() => null);
     if (res) {
       setStatus((prev) => mergeLocalStackStatus(prev, res));
-      onWebChatInstalledChange?.(Boolean(res.components?.webchat?.installed));
     }
-  }, [onWebChatInstalledChange]);
+  }, []);
 
   useEffect(() => {
     loadLocal();
@@ -55,7 +54,6 @@ export function StackComponentsCard({ refreshTick, onChanged, onWebChatInstalled
     try {
       const res = await api.getStackStatus({ check: true, force: true });
       setStatus(res);
-      onWebChatInstalledChange?.(Boolean(res.components?.webchat?.installed));
       const list = Object.values(res.components || {});
       const updatable = list.filter((c) => c.installed && c.update_available).length;
       const failed = list.filter((c) => Boolean(c.check_error)).length;
@@ -81,8 +79,13 @@ export function StackComponentsCard({ refreshTick, onChanged, onWebChatInstalled
     setNotice("");
     try {
       const res = await api.installStackComponent({ target, action });
+      const safariRestart = needsSafariRestartAfterInstall(res);
       if (res.relaunch_scheduled) {
-        setNotice("Spine.app 已更新，正在切换至新版本…");
+        setNotice(
+          safariRestart
+            ? "Spine.app 已更新，正在切换至新版本；请随后完全退出并重开 Safari（⌘Q）以刷新扩展句柄。"
+            : "Spine.app 已更新，正在切换至新版本…",
+        );
       } else if (action === "init") {
         setNotice("h8s 已完成初始化");
       } else if (action === "start_service") {
@@ -92,7 +95,11 @@ export function StackComponentsCard({ refreshTick, onChanged, onWebChatInstalled
         const summary = (changed.length > 0 ? changed : res.results)
           .map((r) => `${r.target} ${r.installed_version || "ok"}`)
           .join(" · ");
-        setNotice(`已完成：${summary}`);
+        setNotice(
+          safariRestart
+            ? `已完成：${summary} · 请完全退出并重开 Safari（⌘Q）以刷新扩展句柄`
+            : `已完成：${summary}`,
+        );
       }
       await loadLocal();
       onChanged();
@@ -325,7 +332,7 @@ export function StackComponentsCard({ refreshTick, onChanged, onWebChatInstalled
         })}
       </div>
 
-      {notice && <div className="text-[11px] text-[var(--ok)] truncate">{notice}</div>}
+      {notice && <div className="text-[11px] text-[var(--ok)] break-words">{notice}</div>}
       {errMsg && <div className="text-[11px] text-[var(--bad)] truncate" title={errMsg}>{errMsg}</div>}
     </section>
   );

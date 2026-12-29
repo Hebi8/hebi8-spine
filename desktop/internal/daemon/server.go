@@ -194,7 +194,7 @@ func (s *Server) defaultShutdownAndRelaunch(appPath string) {
 		time.Sleep(150 * time.Millisecond)
 		s.SchedulePostShutdown(func() {
 			if runtime.GOOS == "darwin" && strings.HasSuffix(appPath, ".app") {
-				_ = exec.Command("open", "-n", appPath).Start()
+				_ = stack.SpawnPostExitRelaunch(os.Getpid(), appPath)
 			}
 		})
 	}()
@@ -235,6 +235,13 @@ func (s *Server) ShutdownAndWait() {
 func (s *Server) runStartupBootstrap() {
 	if s.disableAutoBootstrap || s.stack == nil {
 		return
+	}
+	if runtime.GOOS == "darwin" {
+		s.spawnBackground(func(ctx context.Context) {
+			sweepCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			s.stack.SweepRetiredAppBundles(sweepCtx)
+		})
 	}
 	if !s.stack.IsH8SInstalled() {
 		s.spawnBackground(func(ctx context.Context) {

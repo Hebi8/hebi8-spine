@@ -13,13 +13,14 @@ import (
 )
 
 type webChatPluginStatus struct {
-	Installed           bool            `json:"installed"`
-	BinPath             string          `json:"bin_path,omitempty"`
-	Endpoint            string          `json:"endpoint"`
-	DaemonOnline        bool            `json:"daemon_online"`
-	ManagedExtensionDir string          `json:"managed_extension_dir,omitempty"`
-	Status              json.RawMessage `json:"status,omitempty"`
-	Error               string          `json:"error,omitempty"`
+	Installed           bool                         `json:"installed"`
+	BinPath             string                       `json:"bin_path,omitempty"`
+	Endpoint            string                       `json:"endpoint"`
+	DaemonOnline        bool                         `json:"daemon_online"`
+	ManagedExtensionDir string                       `json:"managed_extension_dir,omitempty"`
+	SafariExtension     *stack.SafariExtensionStatus `json:"safari_extension,omitempty"`
+	Status              json.RawMessage              `json:"status,omitempty"`
+	Error               string                       `json:"error,omitempty"`
 }
 
 func extractManagedExtDir(raw json.RawMessage) string {
@@ -42,6 +43,10 @@ func (s *Server) handleWebChatPluginStatus(w http.ResponseWriter, r *http.Reques
 		Installed: installed,
 		BinPath:   binPath,
 		Endpoint:  ep,
+	}
+	if s.stack != nil {
+		safariSt := s.stack.InspectSafariExtension(r.Context())
+		res.SafariExtension = &safariSt
 	}
 	if !installed {
 		writeJSON(w, http.StatusOK, res)
@@ -91,9 +96,43 @@ func (s *Server) handleWebChatPluginAction(w http.ResponseWriter, r *http.Reques
 	}
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	switch action {
-	case "pair", "pull", "reveal_ext":
+	case "pair", "pull", "reveal_ext", "open_safari_prefs":
 	default:
-		writeError(w, http.StatusBadRequest, "invalid action (expected pair, pull, or reveal_ext)")
+		writeError(w, http.StatusBadRequest, "invalid action (expected pair, pull, reveal_ext, or open_safari_prefs)")
+		return
+	}
+
+	cmdCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+
+	if action == "open_safari_prefs" {
+		if s.stack == nil {
+			writeError(w, http.StatusServiceUnavailable, "stack manager is unavailable")
+			return
+		}
+		st, opened, err := s.stack.PrepareSafariExtension(cmdCtx, true)
+		if !st.Supported {
+			writeError(w, http.StatusConflict, "Safari extension preferences are only supported on macOS")
+			return
+		}
+		if st.EphemeralHost {
+			writeError(w, http.StatusConflict, "Spine.app is running from a mounted disk image or translocated path; move it to /Applications first")
+			return
+		}
+		if !st.AppexInstalled {
+			writeError(w, http.StatusConflict, "No Safari extension (.appex) bundle is installed on this Mac yet")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":               true,
+			"action":           "open_safari_prefs",
+			"prefs_opened":     opened,
+			"safari_extension": st,
+		})
 		return
 	}
 
@@ -103,20 +142,35 @@ func (s *Server) handleWebChatPluginAction(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	cmdCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-
 	_, listenAddr := stack.ResolveWebChatEndpoint(s.paths.WebChatURL)
 	listenFlags := []string{"--listen", listenAddr}
 	var args []string
 	switch action {
 	case "pair":
-		args = append([]string{"pair"}, listenFlags...)
-		if bid := strings.TrimSpace(req.BrowserID); bid != "" {
-			if !isSafeTokenArg(bid) {
-				writeError(w, http.StatusBadRequest, "invalid browser_id")
-				return
+		bid := strings.TrimSpace(req.BrowserID)
+		if bid != "" && !isSafeTokenArg(bid) {
+			writeError(w, http.StatusBadRequest, "invalid browser_id")
+			return
+		}
+		if strings.EqualFold(bid, "safari") && s.stack != nil {
+			st, _, perr := s.stack.PrepareSafariExtension(cmdCtx, true)
+			if st.Supported {
+				if st.EphemeralHost {
+					writeError(w, http.StatusConflict, "Spine.app is running from a mounted disk image or translocated path; move it to /Applications first")
+					return
+				}
+				if !st.AppexInstalled {
+					writeError(w, http.StatusConflict, "No Safari extension (.appex) bundle is installed on this Mac yet")
+					return
+				}
+				if perr != nil {
+					writeError(w, http.StatusBadGateway, perr.Error())
+					return
+				}
 			}
+		}
+		args = append([]string{"pair"}, listenFlags...)
+		if bid != "" {
 			args = append(args, "--browser", bid)
 		}
 		args = append(args, "--json")

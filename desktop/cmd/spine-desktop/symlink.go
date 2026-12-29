@@ -5,19 +5,23 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/Hebi8/hebi8-spine/desktop/internal/stack"
 )
 
-const (
-	appBundleSpineRel = "Spine.app/Contents/Resources/bin/spine"
-	appBundleH8SRel   = "Spine.app/Contents/Resources/bin/h8s"
-)
+// IsEphemeralAppLocation reports whether exePath is inside a mounted DMG volume
+// (/Volumes/...) or Gatekeeper AppTranslocation directory.
+func IsEphemeralAppLocation(exePath string) bool {
+	return stack.IsEphemeralAppPath(exePath)
+}
 
 // EnsureCLISymlink links targetBinDir/spine -> <Spine.app>/Contents/Resources/bin/spine
 // and, if targetBinDir/h8s does not exist yet (or is already a managed Spine.app symlink),
 // links targetBinDir/h8s -> <Spine.app>/Contents/Resources/bin/h8s.
-// It never overwrites standalone binaries, unrelated symlinks, or creates legacy swc symlinks.
+// It skips ephemeral DMG/AppTranslocation paths and never overwrites standalone binaries,
+// unrelated symlinks, or creates legacy swc symlinks.
 func EnsureCLISymlink(exePath, targetBinDir string) error {
-	if strings.TrimSpace(exePath) == "" || strings.TrimSpace(targetBinDir) == "" {
+	if strings.TrimSpace(exePath) == "" || strings.TrimSpace(targetBinDir) == "" || IsEphemeralAppLocation(exePath) {
 		return nil
 	}
 	resBinDir := filepath.Clean(filepath.Join(filepath.Dir(exePath), "..", "Resources", "bin"))
@@ -28,19 +32,19 @@ func EnsureCLISymlink(exePath, targetBinDir string) error {
 	if err := os.MkdirAll(targetBinDir, 0o755); err != nil {
 		return err
 	}
-	if err := linkBundleBinary(filepath.Join(targetBinDir, "spine"), bundledSpine, appBundleSpineRel); err != nil {
+	if err := linkBundleBinary(filepath.Join(targetBinDir, "spine"), bundledSpine, "spine"); err != nil {
 		return err
 	}
 	bundledH8S := filepath.Join(resBinDir, "h8s")
 	if info, err := os.Stat(bundledH8S); err == nil && !info.IsDir() {
-		if err := linkBundleBinary(filepath.Join(targetBinDir, "h8s"), bundledH8S, appBundleH8SRel); err != nil {
+		if err := linkBundleBinary(filepath.Join(targetBinDir, "h8s"), bundledH8S, "h8s"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func linkBundleBinary(dst, bundled, managedRel string) error {
+func linkBundleBinary(dst, bundled, binName string) error {
 	existing, err := os.Lstat(dst)
 	if errors.Is(err, os.ErrNotExist) {
 		return os.Symlink(bundled, dst)
@@ -52,9 +56,7 @@ func linkBundleBinary(dst, bundled, managedRel string) error {
 	if err != nil || target == bundled {
 		return err
 	}
-	slash := filepath.ToSlash(target)
-	managed := slash == managedRel || strings.HasSuffix(slash, "/"+managedRel)
-	if !managed {
+	if !stack.IsManagedSpineAppBinTarget(target, binName) {
 		return nil
 	}
 	if err := os.Remove(dst); err != nil {

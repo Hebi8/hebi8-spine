@@ -76,4 +76,55 @@ func TestEnsureCLISymlink(t *testing.T) {
 	if got, _ := os.Readlink(spineDst); got != lookalike {
 		t.Fatalf("lookalike symlink overwritten: got %q want %q", got, lookalike)
 	}
+
+	// 4. Heals symlinks left pointing into .Spine.app.old.* or retired-apps/Spine.app.old.*,
+	// while ignoring unrelated paths that happen to end with Spine.app.old.*.
+	for _, oldTarget := range []string{
+		filepath.Join(root, ".Spine.app.old.abc123", "Contents", "Resources", "bin", "spine"),
+		filepath.Join(root, "retired-apps", "Spine.app.old.1798000000.beef", "Contents", "Resources", "bin", "spine"),
+	} {
+		_ = os.Remove(spineDst)
+		if err := os.Symlink(oldTarget, spineDst); err != nil {
+			t.Fatalf("seed old symlink %q: %v", oldTarget, err)
+		}
+		if err := EnsureCLISymlink(exe2, binDir); err != nil {
+			t.Fatalf("heal old symlink %q: %v", oldTarget, err)
+		}
+		if got, err := os.Readlink(spineDst); err != nil || got != spine2 {
+			t.Fatalf("old target %q was not healed: got %q err=%v want %q", oldTarget, got, err, spine2)
+		}
+	}
+
+	unrelatedOld := filepath.Join(root, "other-dir", "Spine.app.old.123", "Contents", "Resources", "bin", "spine")
+	_ = os.Remove(spineDst)
+	_ = os.Symlink(unrelatedOld, spineDst)
+	if err := EnsureCLISymlink(exe2, binDir); err != nil {
+		t.Fatalf("preserve unrelated old symlink: %v", err)
+	}
+	if got, _ := os.Readlink(spineDst); got != unrelatedOld {
+		t.Fatalf("unrelated old symlink overwritten: got %q want %q", got, unrelatedOld)
+	}
+
+	// 5. Ephemeral DMG (/Volumes/...) and Gatekeeper AppTranslocation paths must never mutate symlinks.
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{"/Volumes/Spine/Spine.app/Contents/MacOS/Spine", true},
+		{"/private/var/folders/aa/bb/T/AppTranslocation/1234/d/Spine.app/Contents/MacOS/Spine", true},
+		{"/Applications/Spine.app/Contents/MacOS/Spine", false},
+		{"", false},
+	} {
+		if got := IsEphemeralAppLocation(tc.path); got != tc.want {
+			t.Fatalf("IsEphemeralAppLocation(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+
+	ephemeralBinDir := filepath.Join(root, "ephemeral-bin")
+	if err := EnsureCLISymlink("/Volumes/Spine/Spine.app/Contents/MacOS/Spine", ephemeralBinDir); err != nil {
+		t.Fatalf("ephemeral symlink guard: %v", err)
+	}
+	if _, err := os.Stat(ephemeralBinDir); !os.IsNotExist(err) {
+		t.Fatalf("ephemeral DMG launch must not create %s", ephemeralBinDir)
+	}
 }

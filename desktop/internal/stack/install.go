@@ -58,7 +58,11 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (InstallResul
 		targets = []string{target}
 	case "all":
 		// "all" only updates already-installed components (never auto-installing optional h8c or webchat).
-		if m.IsH8SInstalled() {
+		// On macOS, when h8s is managed by Spine.app (bundled symlink), let the "app" update upgrade
+		// Spine.app and its bundled h8s/spine atomically instead of clobbering the symlink with a standalone binary.
+		targetApp, insideBundle := m.TargetAppBundle()
+		skipBundledH8S := m.goos == "darwin" && m.isManagedBundledH8S() && (insideBundle || dirExists(targetApp))
+		if m.IsH8SInstalled() && !skipBundledH8S {
 			targets = append(targets, "h8s")
 		}
 		if m.IsH8CInstalled() {
@@ -85,9 +89,14 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (InstallResul
 			r, err = m.installCLI(ctx, componentSpecs[t], req.Version, req.Force)
 		case "app":
 			r, err = m.installApp(ctx, req.Version, req.Force)
-			if err == nil && r.RelaunchScheduled {
-				out.RelaunchScheduled = true
-				out.AppPath = r.Path
+			if err == nil {
+				if r.RelaunchScheduled {
+					out.RelaunchScheduled = true
+					out.AppPath = r.Path
+				}
+				if r.SafariRestartNeeded {
+					out.SafariRestartNeeded = true
+				}
 			}
 		}
 		if err != nil {
@@ -215,8 +224,32 @@ func (m *Manager) resolveCLITarget(spec componentSpec) (dstPath, existingPath st
 	// Never overwrite a binary sealed inside a macOS .app bundle; install standalone CLI in binDir instead.
 	if strings.Contains(filepath.ToSlash(filepath.Clean(dstPath)), ".app/Contents/") {
 		dstPath = filepath.Join(m.binDir, binName)
+	} else if resolved, err := filepath.EvalSymlinks(dstPath); err == nil && strings.Contains(filepath.ToSlash(filepath.Clean(resolved)), ".app/Contents/") {
+		dstPath = filepath.Join(m.binDir, binName)
 	}
 	return dstPath, existingPath, installed
+}
+
+func (m *Manager) isManagedBundledH8S() bool {
+	binPath, ok := m.resolveInstalledBin(m.getPaths().H8SBin, "h8s")
+	if !ok {
+		return false
+	}
+	if IsManagedSpineAppBinTarget(binPath, "h8s") {
+		return true
+	}
+	info, err := os.Lstat(binPath)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return false
+	}
+	target, err := os.Readlink(binPath)
+	if err != nil {
+		return false
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(binPath), target)
+	}
+	return IsManagedSpineAppBinTarget(target, "h8s")
 }
 
 func (m *Manager) downloadVerifiedAsset(ctx context.Context, spec componentSpec, rel releaseInfo, archiveName, dir string) (string, error) {
@@ -315,6 +348,7 @@ func (m *Manager) installCLI(ctx context.Context, spec componentSpec, requestedV
 		}
 		if m.goos == "darwin" {
 			res.CodeSign = &cs
+			_, _ = m.runCmd(ctx, nil, "xattr", "-d", "com.apple.quarantine", stagedPath)
 		}
 
 		if err := os.Rename(stagedPath, dstPath); err != nil {
@@ -433,7 +467,7 @@ func (m *Manager) installApp(ctx context.Context, requestedVersion string, force
 	}
 	defer os.RemoveAll(stageDir)
 
-	if out, err := m.runCmd(ctx, nil, "ditto", "-x", "-k", zipPath, stageDir); err != nil {
+	if out, err := m.runCmd(ctx, nil, "ditto", "-x", "-k", "--noqtn", zipPath, stageDir); err != nil {
 		return ComponentInstallResult{}, fmt.Errorf("ditto extract %s: %w (%s)", archiveName, err, strings.TrimSpace(string(out)))
 	}
 
@@ -447,6 +481,7 @@ func (m *Manager) installApp(ctx context.Context, requestedVersion string, force
 		return ComponentInstallResult{}, err
 	}
 	res.CodeSign = &cs
+	_, _ = m.runCmd(ctx, nil, "xattr", "-dr", "com.apple.quarantine", stagedApp)
 
 	backupPath := filepath.Join(parentDir, fmt.Sprintf(".Spine.app.old.%s", randHex(6)))
 	hadExisting := dirExists(targetApp)
@@ -461,14 +496,53 @@ func (m *Manager) installApp(ctx context.Context, requestedVersion string, force
 		}
 		return ComponentInstallResult{}, fmt.Errorf("swap staged Spine.app into place: %w", err)
 	}
+
+	retiredPath := backupPath
 	if hadExisting {
-		_ = os.RemoveAll(backupPath)
+		for _, oldAppex := range findAppExtensions(backupPath) {
+			_, _ = m.runCmd(ctx, nil, "pluginkit", "-r", oldAppex)
+		}
+		retiredNow := m.now()
+		retiredDir := m.retiredAppsDir()
+		dest := filepath.Join(retiredDir, fmt.Sprintf("Spine.app.old.%d.%s", retiredNow.UnixMilli(), randHex(4)))
+		if err := os.MkdirAll(retiredDir, 0o700); err == nil {
+			if err := os.Rename(backupPath, dest); err == nil {
+				retiredPath = dest
+			}
+		}
+		// Stamp actual retirement time on disk so fallback age protection does not use the old bundle's original ModTime.
+		_ = os.Chtimes(retiredPath, retiredNow, retiredNow)
 	}
+
+	if newAppexes := findAppExtensions(targetApp); len(newAppexes) > 0 {
+		_, _ = m.runCmd(ctx, nil, lsregisterPath, "-f", targetApp)
+		for _, newAppex := range newAppexes {
+			_, _ = m.runCmd(ctx, nil, "pluginkit", "-a", newAppex)
+		}
+	}
+
+	allOpen, safariOpen, lsofOK := m.inspectOpenProcessPaths(ctx, "Safari", "Spine", "SpineWebChatExtension")
+	safariMappedRetired := hadExisting && lsofOK && (pathListMatchesBundle(safariOpen, retiredPath) || pathListMatchesBundle(safariOpen, backupPath))
+	if safariMappedRetired {
+		res.SafariRestartNeeded = true
+	}
+	var keepPaths []string
+	if hadExisting && (insideBundle || !lsofOK) {
+		keepPaths = append(keepPaths, retiredPath)
+		if backupPath != retiredPath {
+			keepPaths = append(keepPaths, backupPath)
+		}
+	}
+	m.sweepRetiredAppBundlesWithOpenPaths(allOpen, lsofOK, keepPaths...)
 
 	res.Changed = true
 	res.InstalledVersion = rel.TagName
 	res.RelaunchScheduled = insideBundle
-	res.Message = fmt.Sprintf("Spine.app updated to %s", rel.TagName)
+	if res.SafariRestartNeeded {
+		res.Message = fmt.Sprintf("Spine.app updated to %s (restart Safari to release old extension handles)", rel.TagName)
+	} else {
+		res.Message = fmt.Sprintf("Spine.app updated to %s", rel.TagName)
+	}
 
 	if m.onAppInstalled != nil {
 		m.onAppInstalled(targetApp)

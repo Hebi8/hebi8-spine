@@ -18,7 +18,7 @@ Applies to `desktop/` (independent Go module `desktop/go.mod`, `CGO_ENABLED=0`) 
 
 - **4-component stack boundaries**: `desktop/internal/stack` manages `Spine.app` (`app`), `h8s`, `h8c`, and optional `h8c-webchat` (browser capture sidecar on `127.0.0.1:17890`) via verified GitHub Releases (SHA-256 + version/downgrade guards). Keep `h8c-webchat` strictly optional and decoupled over its CLI/HTTP seam.
 - **CLI hook & `h8c` skill serialization**: `Bridge.hooksMu` serializes `h8s setup/enable/disable` mutations against best-effort `h8c` skill syncing (`desktop/internal/spine/cli_hooks.go`) across `claude`, `codex`, and `antigravity`.
-- **Signed macOS `.app` bundle integrity**: `desktop/internal/stack/codesign.go` verifies Developer ID / notarized signatures before replacing binaries or app bundles and refuses silent ad-hoc signature regressions. Keep `desktop/scripts/package-macos-app.sh` and `release-macos.sh` passing `bash -n`.
+- **Signed macOS `.app` bundle integrity**: `desktop/internal/stack/codesign.go` verifies Developer ID / notarized signatures before replacing binaries or app bundles and refuses silent ad-hoc signature regressions. Verified updates extract with `ditto --noqtn`, strip `com.apple.quarantine` only after SHA-256 + signature checks succeed, defer retired `.app.old` unlinking while Safari/Spine hold open handles (`app_lifecycle.go`), retire legacy `io.github.hebi8.h8s-web` LaunchAgents on `:17880`, and keep `desktop/scripts/package-macos-app.sh` and `release-macos.sh` passing `bash -n`.
 
 ## Offline `?preview=1` Verification Rule
 
@@ -38,7 +38,7 @@ Applies to `desktop/` (independent Go module `desktop/go.mod`, `CGO_ENABLED=0`) 
 | `desktop/internal/daemon` | `NewServer`, `VerifyLoopbackListen`, `checkRequestOrigin`, `nonceBook`, `sessionBook`, `wsHub`, `handlers_*.go` | Loopback HTTP/WS server, auth guards, and thin route handlers. |
 | `desktop/internal/spine` | `Bridge`, `view.go`, `prism.go`, `cli_hooks.go`, `settings.go`, `accounts.go`, `exec.go` | Read-only `pkg/spine.Reader` views, Opening Prism budget report, serialized CLI hooks + `h8c` skill sync, and `h8s` subprocess bridge. |
 | `desktop/internal/h8c` | `Client` (`client.go`) | Pure Unix `control.sock` proxy for status, sessions, messages, search, and forget. |
-| `desktop/internal/stack` | `Manager` (`manager.go`, `install.go`, `releases.go`), `codesign.go`, `services.go`, `semver.go` | 4-component release check/install, macOS signature verification, launchd/service management, and safe app relaunch. |
+| `desktop/internal/stack` | `Manager` (`manager.go`, `install.go`, `releases.go`), `app_lifecycle.go`, `safari_ext.go`, `safari_prefs_*.go`, `codesign.go`, `services.go`, `semver.go` | 4-component release check/install, macOS signature verification, legacy `h8s-web` LaunchAgent retirement, deferred `.app.old` cleanup, post-exit relaunch, and Safari `.appex` PlugInKit/preferences health. |
 | `desktop/web/src/` | `api.ts`, `apiExt.ts`, `apiHelpers.ts`, `preview.ts`, `types.ts`, `typesExt.ts` | Typed loopback client, URL bootstrap/token helpers, live WS subscriber, and zero-daemon `?preview=1` fixture engine. |
 | `desktop/web/src/components/` | `FlightStage/` (`flightModel.ts`, `FlightWorkspace.tsx`, `SpineFlightCanvas.tsx`, `zones/`), `SubjectView/`, `AccessView/`, `ArchivesView/`, `TopologyView/` | Five-Bone FlightStage UI, Opening Prism & Core editor, Stack/Hook/Strategy modals, H8C archive reader, and mesh topology view. |
 

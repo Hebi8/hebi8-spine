@@ -4,21 +4,80 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 )
 
 const (
-	h8cLaunchAgentLabel     = "io.github.hebi8.h8c"
-	webchatLaunchAgentLabel = "io.github.hebi8.h8c-webchat"
-	defaultWebChatListen    = "127.0.0.1:17890"
-	defaultWebChatURL       = "http://127.0.0.1:17890"
+	LegacyH8SWebLaunchAgentLabel = "io.github.hebi8.h8s-web"
+	h8cLaunchAgentLabel          = "io.github.hebi8.h8c"
+	webchatLaunchAgentLabel      = "io.github.hebi8.h8c-webchat"
+	defaultWebChatListen         = "127.0.0.1:17890"
+	defaultWebChatURL            = "http://127.0.0.1:17890"
 )
+
+// RetireLegacyH8SWebLaunchAgent boots out and archives the pre-v0.3.0
+// io.github.hebi8.h8s-web LaunchAgent if its plist exists or it is currently loaded.
+func RetireLegacyH8SWebLaunchAgent(
+	ctx context.Context,
+	launchAgentDir, archiveDir string,
+	uid int,
+	run func(ctx context.Context, args ...string) ([]byte, error),
+) (bool, error) {
+	if run == nil {
+		run = func(ctx context.Context, args ...string) ([]byte, error) {
+			return exec.CommandContext(ctx, "launchctl", args...).CombinedOutput()
+		}
+	}
+	var plistPath string
+	if strings.TrimSpace(launchAgentDir) != "" {
+		plistPath = filepath.Join(launchAgentDir, LegacyH8SWebLaunchAgentLabel+".plist")
+	}
+	plistExists := false
+	if plistPath != "" {
+		if _, err := os.Lstat(plistPath); err == nil {
+			plistExists = true
+		}
+	}
+	guiDomain := fmt.Sprintf("gui/%d", uid)
+	target := guiDomain + "/" + LegacyH8SWebLaunchAgentLabel
+	_, printErr := run(ctx, "print", target)
+	loaded := printErr == nil
+	if !plistExists && !loaded {
+		return false, nil
+	}
+
+	_, _ = run(ctx, "bootout", target)
+	if plistExists {
+		if _, err := run(ctx, "print", target); err == nil {
+			_, _ = run(ctx, "bootout", guiDomain, plistPath)
+		}
+		raw, readErr := os.ReadFile(plistPath)
+		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+			return false, fmt.Errorf("read legacy launch agent plist: %w", readErr)
+		}
+		if readErr == nil && strings.TrimSpace(archiveDir) != "" {
+			if err := os.MkdirAll(archiveDir, 0o700); err != nil {
+				return false, fmt.Errorf("create retired launch agent archive dir: %w", err)
+			}
+			archivePath := filepath.Join(archiveDir, LegacyH8SWebLaunchAgentLabel+".plist")
+			if err := atomicWriteFile(archivePath, raw, 0o600); err != nil {
+				return false, fmt.Errorf("archive legacy launch agent plist: %w", err)
+			}
+		}
+		if err := os.Remove(plistPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false, fmt.Errorf("remove legacy launch agent plist: %w", err)
+		}
+	}
+	return true, nil
+}
 
 // ResolveWebChatEndpoint validates a loopback WebChat URL and returns a consistent
 // (endpointURL, hostPortListenAddr) pair for LaunchAgent plists, health probes, and CLI calls.

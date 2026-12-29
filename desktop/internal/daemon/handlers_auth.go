@@ -5,12 +5,17 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/Hebi8/hebi8-spine/desktop/internal/buildinfo"
 )
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	bi := buildinfo.Read()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"service": "spine-desktop",
+		"version": bi.Version,
+		"commit":  bi.Commit,
 	})
 }
 

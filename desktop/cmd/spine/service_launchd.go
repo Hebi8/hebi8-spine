@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/Hebi8/hebi8-spine/desktop/internal/config"
 	"github.com/Hebi8/hebi8-spine/desktop/internal/daemon"
+	"github.com/Hebi8/hebi8-spine/desktop/internal/stack"
 )
 
 const launchAgentLabel = "io.github.hebi8.spine-desktop"
@@ -222,6 +224,12 @@ func cmdService(ctx context.Context, paths config.Paths, args []string, stdout i
 		}
 		if err := os.MkdirAll(agentsDir, 0o700); err != nil {
 			return err
+		}
+		if _, port, perr := net.SplitHostPort(cleanAddr); perr == nil && port == "17880" {
+			archiveDir := filepath.Join(paths.DataDir, "retired")
+			if _, rerr := stack.RetireLegacyH8SWebLaunchAgent(ctx, agentsDir, archiveDir, serviceGetuid(), launchctlRunner); rerr != nil {
+				return rerr
+			}
 		}
 		plist := renderLaunchAgentPlist(exe, cleanAddr, home, paths, os.Getenv("PATH"))
 		if err := installLaunchAgentWithRollback(ctx, guiDomain, serviceTarget, plistPath, plist); err != nil {
