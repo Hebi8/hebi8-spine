@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -52,6 +53,7 @@ func sha256Hex(data []byte) string {
 type mockReleaseEntry struct {
 	tag, assetName string
 	payload        []byte
+	extraAssets    map[string][]byte
 	badSHA         *atomic.Bool
 }
 
@@ -66,25 +68,40 @@ func newMockReleaseServer(t *testing.T, extra http.HandlerFunc) *mockReleaseServ
 	t.Helper()
 	m := &mockReleaseServer{entries: map[string]mockReleaseEntry{}, hits: map[string]*atomic.Int32{}}
 	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if repo, ok := strings.CutPrefix(r.URL.Path, "/repos/"); ok && strings.HasSuffix(repo, "/releases/latest") {
-			repo = strings.TrimSuffix(repo, "/releases/latest")
-			m.mu.RLock()
-			e, found := m.entries[repo]
-			counter := m.hits[repo]
-			m.mu.RUnlock()
-			if found {
-				if counter != nil {
-					counter.Add(1)
-				}
-				var assets []map[string]string
-				if e.assetName != "" {
-					assets = []map[string]string{
-						{"name": "checksums.txt", "browser_download_url": m.srv.URL + "/dl/" + repo + "/checksums.txt"},
-						{"name": e.assetName, "browser_download_url": m.srv.URL + "/dl/" + repo + "/" + e.assetName},
+		if repo, ok := strings.CutPrefix(r.URL.Path, "/repos/"); ok {
+			var matchRepo string
+			if base, isLatest := strings.CutSuffix(repo, "/releases/latest"); isLatest {
+				matchRepo = base
+			} else if base, _, isTag := strings.Cut(repo, "/releases/tags/"); isTag {
+				matchRepo = base
+			}
+			if matchRepo != "" {
+				m.mu.RLock()
+				e, found := m.entries[matchRepo]
+				counter := m.hits[matchRepo]
+				m.mu.RUnlock()
+				if found {
+					if counter != nil {
+						counter.Add(1)
 					}
+					var assets []map[string]string
+					if e.assetName != "" || len(e.extraAssets) > 0 {
+						assets = append(assets, map[string]string{"name": "checksums.txt", "browser_download_url": m.srv.URL + "/dl/" + matchRepo + "/checksums.txt"})
+					}
+					if e.assetName != "" {
+						assets = append(assets, map[string]string{"name": e.assetName, "browser_download_url": m.srv.URL + "/dl/" + matchRepo + "/" + e.assetName})
+					}
+					extraNames := make([]string, 0, len(e.extraAssets))
+					for name := range e.extraAssets {
+						extraNames = append(extraNames, name)
+					}
+					sort.Strings(extraNames)
+					for _, name := range extraNames {
+						assets = append(assets, map[string]string{"name": name, "browser_download_url": m.srv.URL + "/dl/" + matchRepo + "/" + name})
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": e.tag, "assets": assets})
+					return
 				}
-				_ = json.NewEncoder(w).Encode(map[string]any{"tag_name": e.tag, "assets": assets})
-				return
 			}
 		}
 		if rest, ok := strings.CutPrefix(r.URL.Path, "/dl/"); ok {
@@ -94,16 +111,36 @@ func newMockReleaseServer(t *testing.T, extra http.HandlerFunc) *mockReleaseServ
 				e, found := m.entries[repo]
 				m.mu.RUnlock()
 				if found && file == "checksums.txt" {
-					sum := sha256Hex(e.payload)
-					if e.badSHA != nil && e.badSHA.Load() {
-						sum = strings.Repeat("0", 64)
+					bad := e.badSHA != nil && e.badSHA.Load()
+					writeLine := func(name string, data []byte) {
+						sum := sha256Hex(data)
+						if bad {
+							sum = strings.Repeat("0", 64)
+						}
+						_, _ = fmt.Fprintf(w, "%s  %s\n", sum, name)
 					}
-					_, _ = fmt.Fprintf(w, "%s  %s\n", sum, e.assetName)
+					if e.assetName != "" {
+						writeLine(e.assetName, e.payload)
+					}
+					extraNames := make([]string, 0, len(e.extraAssets))
+					for name := range e.extraAssets {
+						extraNames = append(extraNames, name)
+					}
+					sort.Strings(extraNames)
+					for _, name := range extraNames {
+						writeLine(name, e.extraAssets[name])
+					}
 					return
 				}
 				if found && file == e.assetName {
 					_, _ = w.Write(e.payload)
 					return
+				}
+				if found {
+					if data, ok := e.extraAssets[file]; ok {
+						_, _ = w.Write(data)
+						return
+					}
 				}
 			}
 		}
@@ -637,5 +674,92 @@ func TestStackH8CVersionJSONFallbackAndSkillRefresh(t *testing.T) {
 				t.Fatalf("unexpected h8c calls (withOnHook=%v): %v", tc.withOnHook, calls)
 			}
 		})
+	}
+}
+
+func TestStackStatusWebChatOptionASafariHostUpdate(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	binDir := filepath.Join(home, ".local", "bin")
+	wcBin := filepath.Join(binDir, "h8c-webchat")
+	wcAppPath := filepath.Join(home, "Applications", "H8CWebChat.app")
+	_ = os.MkdirAll(binDir, 0o755)
+	_ = os.WriteFile(wcBin, []byte("#!/bin/sh\n"), 0o755)
+
+	rs := newMockReleaseServer(t, nil)
+	rs.setRelease(RepoApp, mockReleaseEntry{tag: "v0.3.2"})
+	rs.setRelease(RepoH8C, mockReleaseEntry{tag: "v0.2.5"})
+	rs.setRelease(RepoWebChat, mockReleaseEntry{
+		tag: "v0.2.0", assetName: "h8c-webchat_v0.2.0_darwin_arm64.tar.gz", payload: []byte("cli"),
+	})
+
+	newMgr := func(goos string) *Manager {
+		return NewManager(Options{
+			Paths:         testResolvePaths(home, map[string]string{"H8C_WEBCHAT_BIN": wcBin}),
+			HomeDir:       home,
+			BinDir:        binDir,
+			AppBundlePath: filepath.Join(home, "Applications", "Spine.app"),
+			GOOS:          goos,
+			GOARCH:        "arm64",
+			APIBaseURL:    rs.srv.URL,
+			HTTPClient:    rs.srv.Client(),
+			BuildInfo:     func() buildinfo.Info { return buildinfo.Info{Version: "v0.3.2", Commit: "aaa"} },
+			Getenv:        func(string) string { return "" },
+			Runner: func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+				if name == wcBin {
+					return []byte(`{"version":"v0.2.0","commit":"cafe12345678"}`), nil
+				}
+				if name == "codesign" {
+					return []byte("Identifier=io.github.hebi8.h8c-webchat\nSignature=adhoc\n"), nil
+				}
+				return nil, fmt.Errorf("unexpected cmd: %s %v", name, args)
+			},
+		})
+	}
+
+	mgr := newMgr("darwin")
+
+	// 1. CLI-only release (no H8CWebChat-*.zip): CLI at v0.2.0 stays up-to-date.
+	stCLIOnly, err := mgr.Status(t.Context(), true, true)
+	if err != nil || stCLIOnly.Components["webchat"].UpdateAvailable || stCLIOnly.Components["webchat"].LatestVersion != "v0.2.0" {
+		t.Fatalf("CLI-only release must not flag update_available: %+v err=%v", stCLIOnly.Components["webchat"], err)
+	}
+
+	// 2. Release publishes H8CWebChat-v0.2.0-darwin-arm64.zip while H8CWebChat.app is missing -> UpdateAvailable=true.
+	rs.setRelease(RepoWebChat, mockReleaseEntry{
+		tag: "v0.2.0", assetName: "h8c-webchat_v0.2.0_darwin_arm64.tar.gz", payload: []byte("cli"),
+		extraAssets: map[string][]byte{"H8CWebChat-v0.2.0-darwin-arm64.zip": []byte("zip")},
+	})
+	stMissing, err := mgr.Status(t.Context(), true, true)
+	if err != nil || !stMissing.Components["webchat"].UpdateAvailable || stMissing.Components["webchat"].LatestVersion != "v0.2.0" {
+		t.Fatalf("expected UpdateAvailable=true when CLI is current but H8CWebChat.app is missing: %+v err=%v", stMissing.Components["webchat"], err)
+	}
+
+	// Local check=0 refresh re-evaluates fresh in-memory cache with zero extra HTTP hits.
+	hitsBefore := rs.hitCount(RepoWebChat)
+	stLocalMissing, err := mgr.Status(t.Context(), false, false)
+	if err != nil || rs.hitCount(RepoWebChat) != hitsBefore || !stLocalMissing.Components["webchat"].UpdateAvailable {
+		t.Fatalf("local check=0 should keep UpdateAvailable=true while H8CWebChat.app is missing: %+v hits=%d->%d err=%v", stLocalMissing.Components["webchat"], hitsBefore, rs.hitCount(RepoWebChat), err)
+	}
+
+	// 3. Pre-release H8CReleaseVersion=v0.2.0-rc.1 behind v0.2.0 -> UpdateAvailable=true.
+	writeMockWebChatApp(t, wcAppPath, "v0.2.0-rc.1", "0.2.0")
+	stPre, err := mgr.Status(t.Context(), false, false)
+	if err != nil || !stPre.Components["webchat"].UpdateAvailable {
+		t.Fatalf("expected UpdateAvailable=true for lagging pre-release H8CWebChat.app: %+v err=%v", stPre.Components["webchat"], err)
+	}
+
+	// 4. Once H8CWebChat.app matches v0.2.0, local check=0 clears UpdateAvailable=false with zero extra HTTP hits.
+	writeMockWebChatApp(t, wcAppPath, "v0.2.0", "0.2.0")
+	stCurrent, err := mgr.Status(t.Context(), false, false)
+	if err != nil || rs.hitCount(RepoWebChat) != hitsBefore || stCurrent.Components["webchat"].UpdateAvailable || stCurrent.Components["webchat"].LatestVersion != "v0.2.0" {
+		t.Fatalf("expected UpdateAvailable=false once H8CWebChat.app is current: %+v hits=%d->%d err=%v", stCurrent.Components["webchat"], hitsBefore, rs.hitCount(RepoWebChat), err)
+	}
+
+	// 5. Linux never flags macOS H8CWebChat.app as an update.
+	_ = os.RemoveAll(wcAppPath)
+	stLinux, err := newMgr("linux").Status(t.Context(), true, true)
+	if err != nil || stLinux.Components["webchat"].UpdateAvailable {
+		t.Fatalf("linux must not flag H8CWebChat.app update: %+v err=%v", stLinux.Components["webchat"], err)
 	}
 }

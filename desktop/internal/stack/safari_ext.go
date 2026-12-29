@@ -31,18 +31,16 @@ type SafariExtensionStatus struct {
 }
 
 func (m *Manager) safariHostCandidates() []string {
-	targetApp, _ := m.TargetAppBundle()
 	var raw []string
-	if strings.TrimSpace(targetApp) != "" {
-		raw = append(raw, filepath.Clean(targetApp))
-	}
-	if strings.TrimSpace(m.homeDir) != "" {
-		raw = append(raw, filepath.Join(m.homeDir, "Applications", "H8CWebChat.app"))
+	if wcApp := m.webchatAppBundlePath(); wcApp != "" {
+		raw = append(raw, wcApp)
 	}
 	if m.appBundlePath != "" && filepath.Clean(filepath.Dir(m.appBundlePath)) != "/Applications" {
 		raw = append(raw, filepath.Join(filepath.Dir(m.appBundlePath), "H8CWebChat.app"))
-	} else {
-		raw = append(raw, "/Applications/H8CWebChat.app")
+	}
+	raw = append(raw, "/Applications/H8CWebChat.app")
+	if targetApp, _ := m.TargetAppBundle(); strings.TrimSpace(targetApp) != "" {
+		raw = append(raw, filepath.Clean(targetApp))
 	}
 
 	seen := map[string]struct{}{}
@@ -58,68 +56,97 @@ func (m *Manager) safariHostCandidates() []string {
 	return out
 }
 
-func parsePlistBundleIDXML(raw []byte) string {
+func parsePlistTopLevelStringsXML(raw []byte) (map[string]string, bool) {
 	dec := xml.NewDecoder(bytes.NewReader(raw))
+	out := map[string]string{}
 	dictDepth := 0
-	expectBundleID := false
+	arrayDepth := 0
+	curKey := ""
 	for {
 		tok, err := dec.Token()
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				return ""
-			}
-			return ""
+			return out, errors.Is(err, io.EOF)
 		}
 		switch el := tok.(type) {
 		case xml.StartElement:
 			switch el.Name.Local {
 			case "dict":
 				dictDepth++
-				expectBundleID = false
-			case "key":
+				curKey = ""
+			case "array":
+				arrayDepth++
 				if dictDepth == 1 {
+					curKey = ""
+				}
+			case "key":
+				if dictDepth == 1 && arrayDepth == 0 {
 					var key string
 					if dec.DecodeElement(&key, &el) == nil {
-						expectBundleID = strings.TrimSpace(key) == "CFBundleIdentifier"
+						curKey = strings.TrimSpace(key)
+					} else {
+						curKey = ""
 					}
 				}
 			case "string":
-				if dictDepth == 1 && expectBundleID {
+				if dictDepth == 1 && arrayDepth == 0 && curKey != "" {
 					var val string
 					if dec.DecodeElement(&val, &el) == nil {
-						return strings.TrimSpace(val)
+						out[curKey] = strings.TrimSpace(val)
 					}
-					expectBundleID = false
+					curKey = ""
 				}
 			default:
-				if dictDepth == 1 {
-					expectBundleID = false
+				if dictDepth == 1 && arrayDepth == 0 {
+					curKey = ""
 				}
 			}
 		case xml.EndElement:
-			if el.Name.Local == "dict" && dictDepth > 0 {
-				dictDepth--
+			switch el.Name.Local {
+			case "dict":
+				if dictDepth > 0 {
+					dictDepth--
+				}
+			case "array":
+				if arrayDepth > 0 {
+					arrayDepth--
+				}
 			}
 		}
 	}
 }
 
-func (m *Manager) readAppexBundleID(ctx context.Context, appexPath string) string {
-	plistPath := filepath.Join(appexPath, "Contents", "Info.plist")
+func (m *Manager) readPlistTopLevelStrings(ctx context.Context, plistPath string) map[string]string {
 	raw, err := os.ReadFile(plistPath)
 	if err != nil {
-		return ""
+		return nil
 	}
 	trimmed := bytes.TrimSpace(raw)
 	if bytes.HasPrefix(trimmed, []byte("<?xml")) || bytes.HasPrefix(trimmed, []byte("<plist")) {
-		if id := parsePlistBundleIDXML(trimmed); id != "" {
-			return id
+		if vals, ok := parsePlistTopLevelStringsXML(trimmed); ok {
+			return vals
 		}
 	}
 	if out, perr := m.runCmd(ctx, nil, "plutil", "-convert", "xml1", "-o", "-", plistPath); perr == nil {
-		return parsePlistBundleIDXML(out)
+		vals, _ := parsePlistTopLevelStringsXML(out)
+		return vals
 	}
-	return ""
+	return nil
+}
+
+func (m *Manager) readAppexBundleID(ctx context.Context, appexPath string) string {
+	vals := m.readPlistTopLevelStrings(ctx, filepath.Join(appexPath, "Contents", "Info.plist"))
+	return vals["CFBundleIdentifier"]
+}
+
+func (m *Manager) readBundleReleaseVersion(ctx context.Context, bundlePath string) string {
+	if strings.TrimSpace(bundlePath) == "" {
+		return ""
+	}
+	vals := m.readPlistTopLevelStrings(ctx, filepath.Join(bundlePath, "Contents", "Info.plist"))
+	if v := strings.TrimSpace(vals["H8CReleaseVersion"]); v != "" {
+		return v
+	}
+	return strings.TrimSpace(vals["CFBundleShortVersionString"])
 }
 
 type plugInKitEntry struct {
@@ -176,7 +203,9 @@ func isKnownSafariExtensionID(id string) bool {
 func hasStaleSafariHandle(safariPaths []string) bool {
 	for _, raw := range safariPaths {
 		slash := filepath.ToSlash(filepath.Clean(raw))
-		if strings.Contains(slash, "/.Spine.app.old.") || strings.Contains(slash, "/retired-apps/") {
+		if strings.Contains(slash, "/.Spine.app.old.") ||
+			strings.Contains(slash, "/.H8CWebChat.app.old.") ||
+			strings.Contains(slash, "/retired-apps/") {
 			return true
 		}
 		if idx := strings.Index(slash, ".appex"); idx >= 0 {
@@ -245,7 +274,7 @@ func (m *Manager) InspectSafariExtension(ctx context.Context) SafariExtensionSta
 		}
 	}
 
-	_, safariPaths, ok := m.inspectOpenProcessPaths(ctx, "Safari")
+	_, safariPaths, ok := m.inspectOpenProcessPaths(ctx, "Safari", "H8CWebChat", "SpineWebChatExtension")
 	if ok && hasStaleSafariHandle(safariPaths) {
 		st.StaleSafariHandle = true
 	}

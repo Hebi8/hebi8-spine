@@ -50,13 +50,15 @@ export function mergeLocalStackStatus(
       continue;
     }
     const latest = comp.latest_version || old.latest_version || "";
+    const hasLiveReleaseEval = Boolean(comp.latest_version);
     const checkError = comp.check_error || old.check_error || "";
     const curNorm = normVersion(comp.current_version);
-    const updateAvailable =
-      Boolean(comp.installed && latest) &&
-      curNorm !== normVersion(latest) &&
-      curNorm === normVersion(old.current_version) &&
-      Boolean(old.update_available);
+    const updateAvailable = hasLiveReleaseEval
+      ? Boolean(comp.installed && comp.update_available)
+      : Boolean(comp.installed && latest) &&
+        (curNorm !== normVersion(latest) || key === "webchat") &&
+        curNorm === normVersion(old.current_version) &&
+        Boolean(old.update_available);
     merged[key] = {
       ...comp,
       latest_version: latest || undefined,

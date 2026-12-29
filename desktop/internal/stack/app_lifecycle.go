@@ -3,6 +3,7 @@ package stack
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path"
@@ -18,6 +19,8 @@ const (
 	retiredBundleFallbackAge = 10 * time.Minute
 	postExitRelaunchScript   = `pid="$1"; app="$2"; i=0; while [ "$i" -lt 100 ] && kill -0 "$pid" 2>/dev/null; do sleep 0.05; i=$((i+1)); done; exec open "$app"`
 )
+
+var retiredBundleLSOFProcesses = []string{"Safari", "Spine", "H8CWebChat", "SpineWebChatExtension"}
 
 // IsEphemeralAppPath reports whether p points inside a mounted macOS volume
 // (/Volumes/...) or Gatekeeper AppTranslocation directory.
@@ -86,6 +89,13 @@ func findAppExtensions(bundlePath string) []string {
 	return out
 }
 
+func (m *Manager) webchatAppBundlePath() string {
+	if strings.TrimSpace(m.homeDir) == "" {
+		return ""
+	}
+	return filepath.Join(m.homeDir, "Applications", "H8CWebChat.app")
+}
+
 func (m *Manager) retiredAppsDir() string {
 	base := strings.TrimSpace(m.getPaths().H8SCacheDir)
 	if base == "" {
@@ -114,7 +124,9 @@ func parseLSOFProcessPaths(output string) (allPaths []string, safariPaths []stri
 			}
 			sawRecord = true
 			allPaths = append(allPaths, p)
-			if strings.HasPrefix(curCmd, "Safari") {
+			if strings.HasPrefix(curCmd, "Safari") ||
+				strings.HasPrefix(curCmd, "H8CWebChatExt") ||
+				strings.HasPrefix(curCmd, "SpineWebChatExt") {
 				safariPaths = append(safariPaths, p)
 			}
 		}
@@ -207,26 +219,87 @@ func sameCleanPath(a, b string) bool {
 func retiredBundleTimestamp(candPath string, modTime time.Time) time.Time {
 	retiredAt := modTime
 	base := filepath.Base(candPath)
-	if rest, ok := strings.CutPrefix(base, "Spine.app.old."); ok {
-		msStr, _, _ := strings.Cut(rest, ".")
-		if ms, err := strconv.ParseInt(msStr, 10, 64); err == nil && ms > 0 {
-			if ts := time.UnixMilli(ms); ts.After(retiredAt) {
-				retiredAt = ts
+	for _, prefix := range []string{"Spine.app.old.", "H8CWebChat.app.old."} {
+		if rest, ok := strings.CutPrefix(base, prefix); ok {
+			msStr, _, _ := strings.Cut(rest, ".")
+			if ms, err := strconv.ParseInt(msStr, 10, 64); err == nil && ms > 0 {
+				if ts := time.UnixMilli(ms); ts.After(retiredAt) {
+					retiredAt = ts
+				}
 			}
+			break
 		}
 	}
 	return retiredAt
 }
 
-// SweepRetiredAppBundles removes previously retired Spine.app bundles once no
-// active Safari, Spine, or extension process maps files inside them.
+// swapAndRetireAppBundle atomically replaces targetApp with stagedApp, refreshes
+// PlugInKit/LaunchServices registration for any embedded Safari .appex bundles,
+// relocates the replaced bundle into retired-apps/, and sweeps retired bundles
+// that have no open Safari/Spine/extension handles.
+func (m *Manager) swapAndRetireAppBundle(ctx context.Context, stagedApp, targetApp string, protectSelf bool) (bool, error) {
+	bundleName := filepath.Base(targetApp)
+	parentDir := filepath.Dir(targetApp)
+	backupPath := filepath.Join(parentDir, fmt.Sprintf(".%s.old.%s", bundleName, randHex(6)))
+	hadExisting := dirExists(targetApp)
+	if hadExisting {
+		if err := os.Rename(targetApp, backupPath); err != nil {
+			return false, fmt.Errorf("move existing %s aside: %w", bundleName, err)
+		}
+	}
+	if err := os.Rename(stagedApp, targetApp); err != nil {
+		if hadExisting {
+			_ = os.Rename(backupPath, targetApp)
+		}
+		return false, fmt.Errorf("swap staged %s into place: %w", bundleName, err)
+	}
+
+	retiredPath := backupPath
+	if hadExisting {
+		for _, oldAppex := range findAppExtensions(backupPath) {
+			_, _ = m.runCmd(ctx, nil, "pluginkit", "-r", oldAppex)
+		}
+		retiredNow := m.now()
+		retiredDir := m.retiredAppsDir()
+		dest := filepath.Join(retiredDir, fmt.Sprintf("%s.old.%d.%s", bundleName, retiredNow.UnixMilli(), randHex(4)))
+		if err := os.MkdirAll(retiredDir, 0o700); err == nil {
+			if err := os.Rename(backupPath, dest); err == nil {
+				retiredPath = dest
+			}
+		}
+		// Stamp actual retirement time on disk so fallback age protection does not use the old bundle's original ModTime.
+		_ = os.Chtimes(retiredPath, retiredNow, retiredNow)
+	}
+
+	if newAppexes := findAppExtensions(targetApp); len(newAppexes) > 0 {
+		_, _ = m.runCmd(ctx, nil, lsregisterPath, "-f", targetApp)
+		for _, newAppex := range newAppexes {
+			_, _ = m.runCmd(ctx, nil, "pluginkit", "-a", newAppex)
+		}
+	}
+
+	allOpen, safariOpen, lsofOK := m.inspectOpenProcessPaths(ctx, retiredBundleLSOFProcesses...)
+	safariMappedRetired := hadExisting && lsofOK && (pathListMatchesBundle(safariOpen, retiredPath) || pathListMatchesBundle(safariOpen, backupPath))
+	var keepPaths []string
+	if hadExisting && (protectSelf || !lsofOK) {
+		keepPaths = append(keepPaths, retiredPath)
+		if backupPath != retiredPath {
+			keepPaths = append(keepPaths, backupPath)
+		}
+	}
+	m.sweepRetiredAppBundlesWithOpenPaths(allOpen, lsofOK, keepPaths...)
+	return safariMappedRetired, nil
+}
+
+// SweepRetiredAppBundles removes previously retired Spine.app and H8CWebChat.app bundles
+// once no active Safari, Spine, or extension process maps files inside them.
 func (m *Manager) SweepRetiredAppBundles(ctx context.Context) {
 	if m.goos != "darwin" {
 		return
 	}
 	m.mutMu.Lock()
 	defer m.mutMu.Unlock()
-	allOpen, _, lsofOK := m.inspectOpenProcessPaths(ctx, "Safari", "Spine", "SpineWebChatExtension")
+	allOpen, _, lsofOK := m.inspectOpenProcessPaths(ctx, retiredBundleLSOFProcesses...)
 	m.sweepRetiredAppBundlesWithOpenPaths(allOpen, lsofOK)
 }
 
@@ -247,10 +320,17 @@ func (m *Manager) sweepRetiredAppBundlesWithOpenPaths(allOpen []string, lsofOK b
 		}
 	}
 
-	collect(m.retiredAppsDir(), "Spine.app.old.")
+	retiredDir := m.retiredAppsDir()
+	collect(retiredDir, "Spine.app.old.")
+	collect(retiredDir, "H8CWebChat.app.old.")
 	targetApp, _ := m.TargetAppBundle()
 	if parent := filepath.Dir(targetApp); parent != "" && parent != "." {
 		collect(parent, ".Spine.app.old.")
+	}
+	if wcApp := m.webchatAppBundlePath(); wcApp != "" {
+		if parent := filepath.Dir(wcApp); parent != "" && parent != "." {
+			collect(parent, ".H8CWebChat.app.old.")
+		}
 	}
 
 	now := m.now()

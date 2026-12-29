@@ -89,18 +89,16 @@ func (m *Manager) Install(ctx context.Context, req InstallRequest) (InstallResul
 			r, err = m.installCLI(ctx, componentSpecs[t], req.Version, req.Force)
 		case "app":
 			r, err = m.installApp(ctx, req.Version, req.Force)
-			if err == nil {
-				if r.RelaunchScheduled {
-					out.RelaunchScheduled = true
-					out.AppPath = r.Path
-				}
-				if r.SafariRestartNeeded {
-					out.SafariRestartNeeded = true
-				}
+			if err == nil && r.RelaunchScheduled {
+				out.RelaunchScheduled = true
+				out.AppPath = r.Path
 			}
 		}
 		if err != nil {
 			return InstallResult{}, fmt.Errorf("%s: %w", t, err)
+		}
+		if r.SafariRestartNeeded {
+			out.SafariRestartNeeded = true
 		}
 		out.Results = append(out.Results, r)
 	}
@@ -410,14 +408,112 @@ func (m *Manager) installCLI(ctx context.Context, spec componentSpec, requestedV
 			}
 			res.ServiceStarted = true
 		}
+		if m.goos == "darwin" {
+			appChanged, safariRestart, err := m.installWebChatSafariApp(ctx, spec, rel, requestedVersion, force, res.Changed)
+			if err != nil {
+				return ComponentInstallResult{}, err
+			}
+			if appChanged {
+				res.Changed = true
+				if res.InstalledVersion == "" {
+					res.InstalledVersion = rel.TagName
+				}
+			}
+			if safariRestart {
+				res.SafariRestartNeeded = true
+			}
+		}
 	}
 
 	if res.Changed {
-		res.Message = fmt.Sprintf("%s %s ready", spec.name, res.InstalledVersion)
+		if res.SafariRestartNeeded {
+			res.Message = fmt.Sprintf("%s %s ready (restart Safari to release old extension handles)", spec.name, res.InstalledVersion)
+		} else {
+			res.Message = fmt.Sprintf("%s %s ready", spec.name, res.InstalledVersion)
+		}
 	} else {
 		res.Message = fmt.Sprintf("%s already at %s", spec.name, res.InstalledVersion)
 	}
 	return res, nil
+}
+
+func (m *Manager) webchatSafariAppNeedsUpdate(
+	ctx context.Context,
+	rel releaseInfo,
+	requestedVersion string,
+	force, cliChanged bool,
+) (string, bool) {
+	if m.goos != "darwin" {
+		return "", false
+	}
+	webchatAppPath := m.webchatAppBundlePath()
+	if webchatAppPath == "" {
+		return "", false
+	}
+	safariArchiveName := fmt.Sprintf("H8CWebChat-%s-darwin-%s.zip", rel.TagName, m.goarch)
+	if _, ok := findAsset(rel.Assets, safariArchiveName); !ok {
+		return "", false
+	}
+	existingAppVer := m.readBundleReleaseVersion(ctx, webchatAppPath)
+	needed := force || cliChanged || !dirExists(webchatAppPath) ||
+		UpdateAvailable(existingAppVer, rel.TagName) ||
+		(strings.TrimSpace(requestedVersion) != "" && strings.TrimPrefix(existingAppVer, "v") != strings.TrimPrefix(rel.TagName, "v"))
+	return safariArchiveName, needed
+}
+
+func (m *Manager) installWebChatSafariApp(
+	ctx context.Context,
+	spec componentSpec,
+	rel releaseInfo,
+	requestedVersion string,
+	force, cliChanged bool,
+) (bool, bool, error) {
+	safariArchiveName, needed := m.webchatSafariAppNeedsUpdate(ctx, rel, requestedVersion, force, cliChanged)
+	if !needed {
+		return false, false, nil
+	}
+	webchatAppPath := m.webchatAppBundlePath()
+
+	dlDir, err := os.MkdirTemp("", "spine-webchat-app-dl-*")
+	if err != nil {
+		return false, false, err
+	}
+	defer os.RemoveAll(dlDir)
+
+	zipPath, err := m.downloadVerifiedAsset(ctx, spec, rel, safariArchiveName, dlDir)
+	if err != nil {
+		return false, false, err
+	}
+
+	parentDir := filepath.Dir(webchatAppPath)
+	if err := os.MkdirAll(parentDir, 0o755); err != nil {
+		return false, false, err
+	}
+	stageDir, err := os.MkdirTemp(parentDir, ".H8CWebChat.stage-*")
+	if err != nil {
+		return false, false, fmt.Errorf("create H8CWebChat.app staging dir in %s: %w", parentDir, err)
+	}
+	defer os.RemoveAll(stageDir)
+
+	if out, err := m.runCmd(ctx, nil, "ditto", "-x", "-k", "--noqtn", zipPath, stageDir); err != nil {
+		return false, false, fmt.Errorf("ditto extract %s: %w (%s)", safariArchiveName, err, strings.TrimSpace(string(out)))
+	}
+
+	stagedApp := filepath.Join(stageDir, "H8CWebChat.app")
+	if !dirExists(stagedApp) {
+		return false, false, fmt.Errorf("extracted archive %s does not contain H8CWebChat.app", safariArchiveName)
+	}
+
+	if _, err := m.verifyStagedBundleSignature(ctx, webchatAppPath, stagedApp, WebChatAppCodeSignIdentifier, true); err != nil {
+		return false, false, err
+	}
+	_, _ = m.runCmd(ctx, nil, "xattr", "-dr", "com.apple.quarantine", stagedApp)
+
+	safariRestart, err := m.swapAndRetireAppBundle(ctx, stagedApp, webchatAppPath, false)
+	if err != nil {
+		return false, false, err
+	}
+	return true, safariRestart, nil
 }
 
 func (m *Manager) installApp(ctx context.Context, requestedVersion string, force bool) (ComponentInstallResult, error) {
@@ -483,61 +579,15 @@ func (m *Manager) installApp(ctx context.Context, requestedVersion string, force
 	res.CodeSign = &cs
 	_, _ = m.runCmd(ctx, nil, "xattr", "-dr", "com.apple.quarantine", stagedApp)
 
-	backupPath := filepath.Join(parentDir, fmt.Sprintf(".Spine.app.old.%s", randHex(6)))
-	hadExisting := dirExists(targetApp)
-	if hadExisting {
-		if err := os.Rename(targetApp, backupPath); err != nil {
-			return ComponentInstallResult{}, fmt.Errorf("move existing Spine.app aside: %w", err)
-		}
+	safariRestart, err := m.swapAndRetireAppBundle(ctx, stagedApp, targetApp, insideBundle)
+	if err != nil {
+		return ComponentInstallResult{}, err
 	}
-	if err := os.Rename(stagedApp, targetApp); err != nil {
-		if hadExisting {
-			_ = os.Rename(backupPath, targetApp)
-		}
-		return ComponentInstallResult{}, fmt.Errorf("swap staged Spine.app into place: %w", err)
-	}
-
-	retiredPath := backupPath
-	if hadExisting {
-		for _, oldAppex := range findAppExtensions(backupPath) {
-			_, _ = m.runCmd(ctx, nil, "pluginkit", "-r", oldAppex)
-		}
-		retiredNow := m.now()
-		retiredDir := m.retiredAppsDir()
-		dest := filepath.Join(retiredDir, fmt.Sprintf("Spine.app.old.%d.%s", retiredNow.UnixMilli(), randHex(4)))
-		if err := os.MkdirAll(retiredDir, 0o700); err == nil {
-			if err := os.Rename(backupPath, dest); err == nil {
-				retiredPath = dest
-			}
-		}
-		// Stamp actual retirement time on disk so fallback age protection does not use the old bundle's original ModTime.
-		_ = os.Chtimes(retiredPath, retiredNow, retiredNow)
-	}
-
-	if newAppexes := findAppExtensions(targetApp); len(newAppexes) > 0 {
-		_, _ = m.runCmd(ctx, nil, lsregisterPath, "-f", targetApp)
-		for _, newAppex := range newAppexes {
-			_, _ = m.runCmd(ctx, nil, "pluginkit", "-a", newAppex)
-		}
-	}
-
-	allOpen, safariOpen, lsofOK := m.inspectOpenProcessPaths(ctx, "Safari", "Spine", "SpineWebChatExtension")
-	safariMappedRetired := hadExisting && lsofOK && (pathListMatchesBundle(safariOpen, retiredPath) || pathListMatchesBundle(safariOpen, backupPath))
-	if safariMappedRetired {
-		res.SafariRestartNeeded = true
-	}
-	var keepPaths []string
-	if hadExisting && (insideBundle || !lsofOK) {
-		keepPaths = append(keepPaths, retiredPath)
-		if backupPath != retiredPath {
-			keepPaths = append(keepPaths, backupPath)
-		}
-	}
-	m.sweepRetiredAppBundlesWithOpenPaths(allOpen, lsofOK, keepPaths...)
 
 	res.Changed = true
 	res.InstalledVersion = rel.TagName
 	res.RelaunchScheduled = insideBundle
+	res.SafariRestartNeeded = safariRestart
 	if res.SafariRestartNeeded {
 		res.Message = fmt.Sprintf("Spine.app updated to %s (restart Safari to release old extension handles)", rel.TagName)
 	} else {

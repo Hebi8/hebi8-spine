@@ -190,7 +190,12 @@ export function WebChatPluginCard({ refreshTick, onChanged }: Props) {
 
       {isSafariMode && canUseSafariExt && (
         <div className="text-[10.5px] text-[var(--muted)] px-0.5">
-          请在 Safari → 设置 → 扩展中启用 Spine WebChat 扩展并允许访问对应网页后完成配对。
+          请在 Safari → 设置 → 扩展中启用 H8C WebChat Bridge 扩展并允许访问对应网页后完成配对。
+        </div>
+      )}
+      {isSafariMode && !canUseSafariExt && !safariExt?.ephemeral_host && (
+        <div className="text-[10.5px] text-[var(--muted)] px-0.5">
+          尚未检测到 H8CWebChat.app Safari 扩展宿主，在上方安装或更新 WebChat 组件即可自动部署。
         </div>
       )}
 

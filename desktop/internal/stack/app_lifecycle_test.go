@@ -539,3 +539,307 @@ func TestSafariExtensionInspectAndPrepare(t *testing.T) {
 		t.Fatal("unexpected IsEphemeralAppPath result")
 	}
 }
+
+func writeMockWebChatApp(t *testing.T, bundlePath, releaseVer, shortVer string) {
+	t.Helper()
+	appexDir := filepath.Join(bundlePath, "Contents", "PlugIns", "H8CWebChatExtension.appex", "Contents")
+	if err := os.MkdirAll(appexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	infoPlist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>%s</string>
+  <key>H8CReleaseVersion</key><string>%s</string>
+  <key>CFBundleShortVersionString</key><string>%s</string>
+</dict></plist>`, WebChatAppCodeSignIdentifier, releaseVer, shortVer)
+	if err := os.WriteFile(filepath.Join(bundlePath, "Contents", "Info.plist"), []byte(infoPlist), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	extPlist := `<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>io.github.hebi8.h8c-webchat.app.Extension</string></dict></plist>`
+	if err := os.WriteFile(filepath.Join(appexDir, "Info.plist"), []byte(extPlist), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInstallWebChatOptionASafariAppLifecycle(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	binDir := filepath.Join(root, ".local", "bin")
+	cacheDir := filepath.Join(root, "h8s-cache")
+	retiredDir := filepath.Join(cacheDir, "retired-apps")
+	wcAppPath := filepath.Join(root, "Applications", "H8CWebChat.app")
+	wcAppexPath := filepath.Join(wcAppPath, "Contents", "PlugIns", "H8CWebChatExtension.appex")
+
+	// Seed a legacy Spine.app .appex to confirm H8CWebChat.app takes precedence once installed.
+	legacyApp := filepath.Join(root, "Applications", "Spine.app")
+	legacyAppex := filepath.Join(legacyApp, "Contents", "PlugIns", "SpineWebChatExtension.appex", "Contents")
+	_ = os.MkdirAll(legacyAppex, 0o755)
+	_ = os.WriteFile(filepath.Join(legacyAppex, "Info.plist"), []byte(`<plist><dict><key>CFBundleIdentifier</key><string>com.hebi8.spine-client.Extension</string></dict></plist>`), 0o644)
+
+	rs := newMockReleaseServer(t, nil)
+	rs.setRelease(RepoWebChat, mockReleaseEntry{
+		tag: "v0.2.0", assetName: "h8c-webchat_v0.2.0_darwin_arm64.tar.gz",
+		payload:     buildTarGz(t, "h8c-webchat", []byte("#!/bin/sh\n")),
+		extraAssets: map[string][]byte{"H8CWebChat-v0.2.0-darwin-arm64.zip": []byte("zip-v0.2.0")},
+	})
+
+	var (
+		mu            sync.Mutex
+		calls         []string
+		safariMapsOld bool
+		cliVer        = "v0.2.0"
+		zipReleaseVer = "v0.2.0"
+		zipShortVer   = "0.2.0"
+		now           = time.Unix(1_798_300_000, 0)
+	)
+	runner := func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+		mu.Lock()
+		calls = append(calls, name+" "+strings.Join(args, " "))
+		mapOld, curCLIVer, relV, shortV := safariMapsOld, cliVer, zipReleaseVer, zipShortVer
+		mu.Unlock()
+		switch {
+		case name == "ditto":
+			writeMockWebChatApp(t, filepath.Join(args[len(args)-1], "H8CWebChat.app"), relV, shortV)
+			return nil, nil
+		case name == "codesign" && args[0] == "-dvvv":
+			id := "io.github.hebi8.h8c-webchat"
+			if strings.Contains(args[1], "H8CWebChat.app") {
+				id = WebChatAppCodeSignIdentifier
+			}
+			return []byte(fmt.Sprintf("Identifier=%s\nAuthority=Developer ID Application: Example Corp (TEAM123456)\nTeamIdentifier=TEAM123456\n", id)), nil
+		case name == "codesign":
+			return []byte("valid on disk"), nil
+		case name == "xattr" || name == "launchctl" || name == "pluginkit" || name == lsregisterPath:
+			return nil, nil
+		case name == "lsof":
+			if !mapOld {
+				return nil, nil
+			}
+			entries, _ := os.ReadDir(retiredDir)
+			var sb strings.Builder
+			sb.WriteString("p777\ncSafari\n")
+			for _, e := range entries {
+				sb.WriteString("n" + filepath.Join(retiredDir, e.Name(), "Contents", "PlugIns", "H8CWebChatExtension.appex", "Contents", "MacOS", "Ext") + "\n")
+			}
+			return []byte(sb.String()), nil
+		case strings.HasSuffix(name, "/h8c-webchat"):
+			return []byte(fmt.Sprintf(`{"version":%q,"commit":"abc123456789"}`, curCLIVer)), nil
+		default:
+			return nil, fmt.Errorf("unexpected cmd: %s %v", name, args)
+		}
+	}
+
+	mgr := NewManager(Options{
+		Paths: testResolvePaths(root, map[string]string{
+			"H8S_CACHE_DIR":   cacheDir,
+			"H8C_WEBCHAT_BIN": filepath.Join(binDir, "h8c-webchat"),
+		}),
+		HomeDir: root, BinDir: binDir, LaunchAgentDir: filepath.Join(root, "LaunchAgents"), LogsDir: filepath.Join(root, "Logs"),
+		AppBundlePath: legacyApp, GOOS: "darwin", GOARCH: "arm64",
+		APIBaseURL: rs.srv.URL, HTTPClient: rs.srv.Client(), Runner: runner,
+		Now: func() time.Time { return now }, GetUID: func() int { return 501 }, Getenv: func(string) string { return "" },
+	})
+
+	// 1. Fresh install deploys CLI + ~/Applications/H8CWebChat.app and registers LaunchServices + PlugInKit.
+	res, err := mgr.Install(t.Context(), InstallRequest{Target: "webchat"})
+	if err != nil || !res.OK || !res.Results[0].Changed || res.SafariRestartNeeded || !dirExists(wcAppPath) {
+		t.Fatalf("fresh Option A webchat install failed: res=%+v err=%v", res, err)
+	}
+	if st := mgr.InspectSafariExtension(t.Context()); !st.AppexInstalled || st.HostAppPath != wcAppPath || st.BundleID != "io.github.hebi8.h8c-webchat.app.Extension" {
+		t.Fatalf("expected InspectSafariExtension to prefer H8CWebChat.app over legacy Spine.app, got %+v", st)
+	}
+	mu.Lock()
+	joined := strings.Join(calls, "\n")
+	calls = nil
+	mu.Unlock()
+	if !strings.Contains(joined, WebChatAppCodeSignIdentifier) || !strings.Contains(joined, lsregisterPath+" -f "+wcAppPath) || !strings.Contains(joined, "pluginkit -a "+wcAppexPath) {
+		t.Fatalf("missing expected codesign/lsregister/pluginkit commands:\n%s", joined)
+	}
+	if strings.Index(joined, "xattr -dr com.apple.quarantine") < strings.Index(joined, "codesign --verify --deep --strict") {
+		t.Fatalf("xattr -dr must run after deep codesign verify:\n%s", joined)
+	}
+
+	// 2. Upgrade while Safari maps H8CWebChat.app defers unlink under retired-apps/H8CWebChat.app.old.* and flags SafariRestartNeeded.
+	rs.setRelease(RepoWebChat, mockReleaseEntry{
+		tag: "v0.2.1", assetName: "h8c-webchat_v0.2.1_darwin_arm64.tar.gz",
+		payload:     buildTarGz(t, "h8c-webchat", []byte("#!/bin/sh\n")),
+		extraAssets: map[string][]byte{"H8CWebChat-v0.2.1-darwin-arm64.zip": []byte("zip-v0.2.1")},
+	})
+	mu.Lock()
+	safariMapsOld, zipReleaseVer, zipShortVer = true, "v0.2.1", "0.2.1"
+	mu.Unlock()
+
+	upRes, err := mgr.Install(t.Context(), InstallRequest{Target: "webchat", Force: true})
+	if err != nil || !upRes.SafariRestartNeeded || !upRes.Results[0].SafariRestartNeeded || !strings.Contains(upRes.Results[0].Message, "Safari") {
+		t.Fatalf("expected SafariRestartNeeded on H8CWebChat.app upgrade while Safari holds handle, got %+v err=%v", upRes, err)
+	}
+	entries, err := os.ReadDir(retiredDir)
+	if err != nil || len(entries) != 1 || !strings.HasPrefix(entries[0].Name(), "H8CWebChat.app.old.") {
+		t.Fatalf("expected retired H8CWebChat.app.old.* preserved in %s, got %v err=%v", retiredDir, entries, err)
+	}
+	if st := mgr.InspectSafariExtension(t.Context()); !st.StaleSafariHandle {
+		t.Fatalf("expected StaleSafariHandle=true while Safari maps retired H8CWebChat.app, got %+v", st)
+	}
+	if !hasStaleSafariHandle([]string{"/Users/alice/Applications/.H8CWebChat.app.old.abc123/Contents/PlugIns/H8CWebChatExtension.appex"}) {
+		t.Fatal("expected hasStaleSafariHandle to detect /.H8CWebChat.app.old.")
+	}
+	if ts := retiredBundleTimestamp(filepath.Join(retiredDir, entries[0].Name()), now.Add(-time.Hour)); !ts.Equal(now) {
+		t.Fatalf("retiredBundleTimestamp(H8CWebChat.app.old.*) = %v, want %v", ts, now)
+	}
+
+	// 3. Releasing Safari handle lets SweepRetiredAppBundles remove both retired-apps/ and ~/Applications/.H8CWebChat.app.old.*.
+	staleHidden := filepath.Join(root, "Applications", ".H8CWebChat.app.old.stale1")
+	_ = os.MkdirAll(staleHidden, 0o755)
+	mu.Lock()
+	safariMapsOld = false
+	mu.Unlock()
+	mgr.SweepRetiredAppBundles(t.Context())
+	if rem, _ := os.ReadDir(retiredDir); len(rem) != 0 || dirExists(staleHidden) {
+		t.Fatalf("expected retired H8CWebChat bundles swept after Safari released handle, retired=%d staleHidden=%v", len(rem), dirExists(staleHidden))
+	}
+}
+
+func TestInstallWebChatOptionASelfHealPrereleaseAndCompat(t *testing.T) {
+	t.Parallel()
+
+	t.Run("self_heal_prerelease_and_fail_closed_signature", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		binDir := filepath.Join(root, ".local", "bin")
+		wcBin := filepath.Join(binDir, "h8c-webchat")
+		wcAppPath := filepath.Join(root, "Applications", "H8CWebChat.app")
+		_ = os.MkdirAll(binDir, 0o755)
+		_ = os.WriteFile(wcBin, []byte("#!/bin/sh\n"), 0o755)
+
+		rs := newMockReleaseServer(t, nil)
+		rs.setRelease(RepoWebChat, mockReleaseEntry{
+			tag: "v0.1.2", assetName: "h8c-webchat_v0.1.2_darwin_arm64.tar.gz",
+			payload:     buildTarGz(t, "h8c-webchat", []byte("#!/bin/sh\n")),
+			extraAssets: map[string][]byte{"H8CWebChat-v0.1.2-darwin-arm64.zip": []byte("zip-v0.1.2")},
+		})
+
+		var (
+			mu          sync.Mutex
+			stagedTeam  = "TEAM123456"
+			stagedAdHoc bool
+			xattrBundle bool
+			zipRelVer   = "v0.1.2"
+			launchCalls int
+		)
+		mgr := NewManager(Options{
+			Paths:   testResolvePaths(root, map[string]string{"H8S_CACHE_DIR": filepath.Join(root, "cache"), "H8C_WEBCHAT_BIN": wcBin}),
+			HomeDir: root, BinDir: binDir, LaunchAgentDir: filepath.Join(root, "LaunchAgents"), LogsDir: filepath.Join(root, "Logs"),
+			AppBundlePath: filepath.Join(root, "Applications", "Spine.app"), GOOS: "darwin", GOARCH: "arm64",
+			APIBaseURL: rs.srv.URL, HTTPClient: rs.srv.Client(), Getenv: func(string) string { return "" },
+			Runner: func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+				mu.Lock()
+				team, adhoc, relV := stagedTeam, stagedAdHoc, zipRelVer
+				if name == "launchctl" {
+					launchCalls++
+				}
+				if name == "xattr" && len(args) >= 3 && args[0] == "-dr" {
+					xattrBundle = true
+				}
+				mu.Unlock()
+				switch {
+				case name == "ditto":
+					writeMockWebChatApp(t, filepath.Join(args[len(args)-1], "H8CWebChat.app"), relV, "0.1.2")
+					return nil, nil
+				case name == "codesign" && args[0] == "-dvvv":
+					if adhoc && strings.Contains(args[1], ".H8CWebChat.stage-") {
+						return []byte("Identifier=" + WebChatAppCodeSignIdentifier + "\nSignature=adhoc\n"), nil
+					}
+					tID := "TEAM123456"
+					if strings.Contains(args[1], ".H8CWebChat.stage-") {
+						tID = team
+					}
+					id := "io.github.hebi8.h8c-webchat"
+					if strings.Contains(args[1], "H8CWebChat.app") {
+						id = WebChatAppCodeSignIdentifier
+					}
+					return []byte(fmt.Sprintf("Identifier=%s\nAuthority=Developer ID Application: Example (%s)\nTeamIdentifier=%s\n", id, tID, tID)), nil
+				case name == "codesign" || name == "xattr" || name == "launchctl" || name == "pluginkit" || name == lsregisterPath || name == "lsof":
+					return nil, nil
+				case name == wcBin:
+					return []byte(`{"version":"v0.1.2","commit":"111111111111"}`), nil
+				default:
+					return nil, fmt.Errorf("unexpected cmd: %s %v", name, args)
+				}
+			},
+		})
+
+		// 0. First install MUST reject non-Developer-ID (e.g. ad-hoc) H8CWebChat.app before stripping quarantine.
+		mu.Lock()
+		stagedAdHoc = true
+		mu.Unlock()
+		if _, err := mgr.Install(t.Context(), InstallRequest{Target: "webchat"}); err == nil || !strings.Contains(err.Error(), "Developer ID") || dirExists(wcAppPath) || xattrBundle {
+			t.Fatalf("first install must reject ad-hoc H8CWebChat.app without xattr/install: err=%v exists=%v xattr=%v", err, dirExists(wcAppPath), xattrBundle)
+		}
+		mu.Lock()
+		stagedAdHoc = false
+		mu.Unlock()
+
+		// 1. CLI is already at v0.1.2, H8CWebChat.app is missing -> self-heals H8CWebChat.app without restarting LaunchAgent.
+		res, err := mgr.Install(t.Context(), InstallRequest{Target: "webchat"})
+		if err != nil || !res.Results[0].Changed || res.Results[0].ServiceStarted || !dirExists(wcAppPath) {
+			t.Fatalf("expected missing H8CWebChat.app self-heal without daemon bounce, got res=%+v err=%v", res, err)
+		}
+		if launchCalls != 0 {
+			t.Fatalf("expected 0 launchctl calls during app-only self-heal, got %d", launchCalls)
+		}
+
+		// 2. Pre-release H8CReleaseVersion=v0.1.2-rc.1 with numeric CFBundleShortVersionString=0.1.2 upgrades to v0.1.2.
+		writeMockWebChatApp(t, wcAppPath, "v0.1.2-rc.1", "0.1.2")
+		upRes, err := mgr.Install(t.Context(), InstallRequest{Target: "webchat"})
+		if err != nil || !upRes.Results[0].Changed {
+			t.Fatalf("expected v0.1.2-rc.1 -> v0.1.2 H8CWebChat.app upgrade, got %+v err=%v", upRes, err)
+		}
+		if got := mgr.readBundleReleaseVersion(t.Context(), wcAppPath); got != "v0.1.2" {
+			t.Fatalf("readBundleReleaseVersion = %q, want v0.1.2", got)
+		}
+
+		// 3. Already at v0.1.2 -> no-op.
+		noopRes, err := mgr.Install(t.Context(), InstallRequest{Target: "webchat"})
+		if err != nil || noopRes.Results[0].Changed {
+			t.Fatalf("expected no-op when both CLI and H8CWebChat.app are at v0.1.2, got %+v err=%v", noopRes, err)
+		}
+
+		// 4. Published H8CWebChat-*.zip failing TeamID verification MUST fail closed and preserve existing bundle.
+		mu.Lock()
+		stagedTeam = "WRONGTEAM9"
+		mu.Unlock()
+		if _, err := mgr.Install(t.Context(), InstallRequest{Target: "webchat", Force: true}); err == nil || !strings.Contains(err.Error(), "TeamIdentifier") {
+			t.Fatalf("expected TeamIdentifier fail-closed error, got %v", err)
+		}
+		if got := mgr.readBundleReleaseVersion(t.Context(), wcAppPath); got != "v0.1.2" {
+			t.Fatalf("existing H8CWebChat.app must be preserved on verification failure, got %q", got)
+		}
+	})
+
+	t.Run("graceful_skip_when_release_has_no_safari_app_asset", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		binDir := filepath.Join(root, ".local", "bin")
+		rs := newMockReleaseServer(t, nil)
+		rs.setRelease(RepoWebChat, mockReleaseEntry{
+			tag: "v0.1.0", assetName: "h8c-webchat_v0.1.0_darwin_arm64.tar.gz",
+			payload: buildTarGz(t, "h8c-webchat", []byte("#!/bin/sh\n")),
+		})
+		mgr := NewManager(Options{
+			Paths:   testResolvePaths(root, map[string]string{"H8C_WEBCHAT_BIN": filepath.Join(binDir, "h8c-webchat")}),
+			HomeDir: root, BinDir: binDir, LaunchAgentDir: filepath.Join(root, "LaunchAgents"), LogsDir: filepath.Join(root, "Logs"),
+			GOOS: "darwin", GOARCH: "arm64", APIBaseURL: rs.srv.URL, HTTPClient: rs.srv.Client(),
+			GetUID: func() int { return 501 }, Getenv: func(string) string { return "" },
+			Runner: func(_ context.Context, _ []string, name string, args ...string) ([]byte, error) {
+				if name == "codesign" && args[0] == "-dvvv" {
+					return []byte("Identifier=io.github.hebi8.h8c-webchat\nSignature=adhoc\n"), nil
+				}
+				return nil, nil
+			},
+		})
+		res, err := mgr.Install(t.Context(), InstallRequest{Target: "webchat"})
+		if err != nil || !res.OK || !res.Results[0].Changed || dirExists(filepath.Join(root, "Applications", "H8CWebChat.app")) {
+			t.Fatalf("CLI-only release should succeed without H8CWebChat.app, got res=%+v err=%v", res, err)
+		}
+	})
+}

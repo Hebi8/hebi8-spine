@@ -3,12 +3,14 @@ package stack
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
 const (
-	AppCodeSignIdentifier = "com.hebi8.spine-client"
-	devIDAuthorityPrefix  = "Developer ID Application:"
+	AppCodeSignIdentifier        = "com.hebi8.spine-client"
+	WebChatAppCodeSignIdentifier = "io.github.hebi8.h8c-webchat.app"
+	devIDAuthorityPrefix         = "Developer ID Application:"
 )
 
 // CodeSignSummary summarizes macOS codesign metadata for a binary or .app bundle.
@@ -158,14 +160,29 @@ func (m *Manager) prepareStagedBinarySignature(ctx context.Context, existingPath
 // verifyStagedAppBundleSignature validates a staged Spine.app bundle and enforces
 // Apple Developer ID Application requirements, bundle identifier, and TeamIdentifier continuity.
 func (m *Manager) verifyStagedAppBundleSignature(ctx context.Context, existingAppPath, stagedAppPath string) (CodeSignSummary, error) {
+	return m.verifyStagedBundleSignature(ctx, existingAppPath, stagedAppPath, AppCodeSignIdentifier, false)
+}
+
+// verifyStagedBundleSignature validates a staged macOS .app bundle against expectedIdentifier,
+// enforcing Apple Developer ID Application requirements, TeamIdentifier continuity,
+// and deep strict verification. When requireDeveloperID is true, non-Developer-ID bundles
+// (including ad-hoc or unsigned bundles on first install) are unconditionally rejected.
+func (m *Manager) verifyStagedBundleSignature(ctx context.Context, existingAppPath, stagedAppPath, expectedIdentifier string, requireDeveloperID bool) (CodeSignSummary, error) {
 	if m.goos != "darwin" {
 		return CodeSignSummary{}, nil
+	}
+	bundleName := filepath.Base(stagedAppPath)
+	if bundleName == "" || bundleName == "." {
+		bundleName = "app bundle"
+	}
+	if strings.TrimSpace(expectedIdentifier) == "" {
+		return CodeSignSummary{}, fmt.Errorf("missing expected codesign identifier for %s", bundleName)
 	}
 	var existingInfo CodeSignSummary
 	if existingAppPath != "" && dirExists(existingAppPath) {
 		info, err := m.inspectCodeSign(ctx, existingAppPath)
 		if err != nil {
-			return CodeSignSummary{}, fmt.Errorf("inspect existing Spine.app signature: %w", err)
+			return CodeSignSummary{}, fmt.Errorf("inspect existing %s signature: %w", bundleName, err)
 		}
 		existingInfo = info
 	}
@@ -176,32 +193,37 @@ func (m *Manager) verifyStagedAppBundleSignature(ctx context.Context, existingAp
 	}
 
 	if stagedInfo.IsDeveloperID() {
-		if stagedInfo.Identifier != AppCodeSignIdentifier {
-			return CodeSignSummary{}, fmt.Errorf("staged Spine.app identifier %q does not match expected %q", stagedInfo.Identifier, AppCodeSignIdentifier)
+		if stagedInfo.Identifier != expectedIdentifier {
+			return CodeSignSummary{}, fmt.Errorf("staged %s identifier %q does not match expected %q", bundleName, stagedInfo.Identifier, expectedIdentifier)
 		}
 		if existingInfo.TeamID != "" && stagedInfo.TeamID != existingInfo.TeamID {
-			return CodeSignSummary{}, fmt.Errorf("staged Spine.app TeamIdentifier %q does not match installed %q", stagedInfo.TeamID, existingInfo.TeamID)
+			return CodeSignSummary{}, fmt.Errorf("staged %s TeamIdentifier %q does not match installed %q", bundleName, stagedInfo.TeamID, existingInfo.TeamID)
 		}
-		req := developerIDRequirement(AppCodeSignIdentifier, existingInfo.TeamID)
+		req := developerIDRequirement(expectedIdentifier, existingInfo.TeamID)
 		if out, verr := m.runCmd(ctx, nil, "codesign", "--verify", "--deep", "--strict", "-R="+req, stagedAppPath); verr != nil {
-			return CodeSignSummary{}, fmt.Errorf("verify staged Spine.app Developer ID signature: %w (%s)", verr, strings.TrimSpace(string(out)))
+			return CodeSignSummary{}, fmt.Errorf("verify staged %s Developer ID signature: %w (%s)", bundleName, verr, strings.TrimSpace(string(out)))
 		}
 		return stagedInfo, nil
 	}
 
+	if requireDeveloperID {
+		return CodeSignSummary{}, fmt.Errorf("refusing %s without valid Apple Developer ID Application signature (signed=%v adhoc=%v authority=%q team=%q)",
+			bundleName, stagedInfo.Signed, stagedInfo.AdHoc, stagedInfo.Authority, stagedInfo.TeamID)
+	}
+
 	if existingInfo.IsDeveloperID() || existingInfo.TeamID != "" {
-		return CodeSignSummary{}, fmt.Errorf("refusing to replace Developer ID Spine.app (team %s) with non-Developer-ID bundle", existingInfo.TeamID)
+		return CodeSignSummary{}, fmt.Errorf("refusing to replace Developer ID %s (team %s) with non-Developer-ID bundle", bundleName, existingInfo.TeamID)
 	}
 
 	if stagedInfo.Signed && !stagedInfo.AdHoc {
-		return CodeSignSummary{}, fmt.Errorf("rejecting Spine.app with untrusted non-Developer-ID authority %q", stagedInfo.Authority)
+		return CodeSignSummary{}, fmt.Errorf("rejecting %s with untrusted non-Developer-ID authority %q", bundleName, stagedInfo.Authority)
 	}
 
-	if stagedInfo.Identifier != "" && stagedInfo.Identifier != AppCodeSignIdentifier {
-		return CodeSignSummary{}, fmt.Errorf("staged Spine.app identifier %q does not match expected %q", stagedInfo.Identifier, AppCodeSignIdentifier)
+	if stagedInfo.Identifier != "" && stagedInfo.Identifier != expectedIdentifier {
+		return CodeSignSummary{}, fmt.Errorf("staged %s identifier %q does not match expected %q", bundleName, stagedInfo.Identifier, expectedIdentifier)
 	}
 	if out, verr := m.runCmd(ctx, nil, "codesign", "--verify", "--deep", "--strict", stagedAppPath); verr != nil {
-		return CodeSignSummary{}, fmt.Errorf("verify staged Spine.app signature: %w (%s)", verr, strings.TrimSpace(string(out)))
+		return CodeSignSummary{}, fmt.Errorf("verify staged %s signature: %w (%s)", bundleName, verr, strings.TrimSpace(string(out)))
 	}
 	return stagedInfo, nil
 }

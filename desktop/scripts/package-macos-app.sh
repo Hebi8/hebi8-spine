@@ -17,18 +17,10 @@ COMMIT="${COMMIT:-$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null ||
 GOARCH="${GOARCH:-arm64}"
 OUT_DIR="${OUT_DIR:-dist}"
 SKIP_NOTARIZE="${SKIP_NOTARIZE:-0}"
-SAFARI_EXT_SRC="${SAFARI_EXT_SRC:-}"
-SKIP_SAFARI_EXT="${SKIP_SAFARI_EXT:-0}"
-SAFARI_NUMERIC_VER="${CLEAN_VER%%[-+]*}"
-if [[ ! "$SAFARI_NUMERIC_VER" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
-  SAFARI_NUMERIC_VER="0.1.0"
-fi
-APPEX_ENTITLEMENTS=""
 
 mkdir -p "$OUT_DIR"
 ABS_OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
 APP_DIR="${ABS_OUT_DIR}/Spine.app"
-APPEX_DST="${APP_DIR}/Contents/PlugIns/SpineWebChatExtension.appex"
 
 # Under GitHub Actions (especially macOS self-hosted LaunchAgent runners), skip
 # ~/Library/Application Support/go/env so TCC-protected paths cannot block `go`.
@@ -158,100 +150,6 @@ cat > "${APP_DIR}/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Optional Safari Web Extension (.appex) build & embedding when SAFARI_EXT_SRC is explicitly set.
-if [[ "$(uname -s)" == "Darwin" ]] && [[ -n "$SAFARI_EXT_SRC" ]] && [[ "$SKIP_SAFARI_EXT" != "1" ]]; then
-  if [[ ! -f "${SAFARI_EXT_SRC}/manifest.json" ]]; then
-    echo "ERROR: SAFARI_EXT_SRC is missing manifest.json: ${SAFARI_EXT_SRC}" >&2
-    exit 1
-  fi
-  ensure_fallback_scratch
-  SAFARI_STAGE_SRC="${FALLBACK_SCRATCH}/safari-ext-src"
-  SAFARI_PROJ_DIR="${FALLBACK_SCRATCH}/safari-xcode"
-  SAFARI_DERIVED="${FALLBACK_SCRATCH}/safari-derived"
-  mkdir -p "$SAFARI_STAGE_SRC" "$SAFARI_PROJ_DIR"
-
-  echo "==> Staging Safari Web Extension from ${SAFARI_EXT_SRC} (version=${SAFARI_NUMERIC_VER})"
-  for item in manifest.json icons background content popup; do
-    if [[ -e "${SAFARI_EXT_SRC}/${item}" ]]; then
-      cp -R "${SAFARI_EXT_SRC}/${item}" "${SAFARI_STAGE_SRC}/${item}"
-    fi
-  done
-
-  python3 - "${SAFARI_STAGE_SRC}/manifest.json" "$SAFARI_NUMERIC_VER" <<'PY'
-import json
-import sys
-
-manifest_path, numeric_ver = sys.argv[1], sys.argv[2]
-with open(manifest_path, "r", encoding="utf-8") as fh:
-    data = json.load(fh)
-data.pop("key", None)
-data["version"] = numeric_ver
-with open(manifest_path, "w", encoding="utf-8") as fh:
-    json.dump(data, fh, indent=2, ensure_ascii=False)
-    fh.write("\n")
-PY
-
-  echo "==> Converting Safari Web Extension via xcrun safari-web-extension-converter"
-  xcrun safari-web-extension-converter "$SAFARI_STAGE_SRC" \
-    --project-location "$SAFARI_PROJ_DIR" \
-    --app-name "SpineWebChatHost" \
-    --bundle-identifier "com.hebi8.spine-client" \
-    --macos-only \
-    --no-open \
-    --no-prompt \
-    --force
-
-  XCODEPROJ="$(find "$SAFARI_PROJ_DIR" -maxdepth 2 -name '*.xcodeproj' | head -n 1)"
-  if [[ -z "$XCODEPROJ" ]]; then
-    echo "ERROR: safari-web-extension-converter did not generate an .xcodeproj" >&2
-    exit 1
-  fi
-
-  XCODE_ARCH="$GOARCH"
-  if [[ "$GOARCH" == "amd64" ]]; then
-    XCODE_ARCH="x86_64"
-  fi
-  echo "==> Building Safari Web Extension .appex (arch=${XCODE_ARCH})"
-  xcodebuild -project "$XCODEPROJ" \
-    -target "SpineWebChatHost Extension" \
-    -configuration Release \
-    SYMROOT="${SAFARI_DERIVED}/Build/Products" \
-    OBJROOT="${SAFARI_DERIVED}/Build/Intermediates.noindex" \
-    MACOSX_DEPLOYMENT_TARGET=13.0 \
-    ARCHS="$XCODE_ARCH" \
-    ONLY_ACTIVE_ARCH=NO \
-    CODE_SIGNING_ALLOWED=NO \
-    CODE_SIGNING_REQUIRED=NO \
-    build
-
-  BUILT_APPEX="$(find "${SAFARI_DERIVED}/Build/Products/Release" -maxdepth 4 -name '*.appex' | head -n 1)"
-  if [[ -z "$BUILT_APPEX" || ! -d "$BUILT_APPEX" ]]; then
-    echo "ERROR: xcodebuild did not produce a .appex bundle" >&2
-    exit 1
-  fi
-
-  mkdir -p "${APP_DIR}/Contents/PlugIns"
-  rm -rf "$APPEX_DST"
-  ditto --noqtn "$BUILT_APPEX" "$APPEX_DST"
-  plutil -replace CFBundleIdentifier -string "com.hebi8.spine-client.Extension" "${APPEX_DST}/Contents/Info.plist"
-  plutil -replace CFBundleShortVersionString -string "${SAFARI_NUMERIC_VER}" "${APPEX_DST}/Contents/Info.plist"
-  plutil -replace CFBundleVersion -string "${SAFARI_NUMERIC_VER}" "${APPEX_DST}/Contents/Info.plist"
-
-  APPEX_ENTITLEMENTS="${FALLBACK_SCRATCH}/appex.entitlements"
-  cat > "$APPEX_ENTITLEMENTS" <<ENTITLEMENTS
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>com.apple.security.app-sandbox</key>
-  <true/>
-  <key>com.apple.security.network.client</key>
-  <true/>
-</dict>
-</plist>
-ENTITLEMENTS
-fi
-
 # Inside-out code signing & optional notarization on macOS.
 if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
   ensure_fallback_scratch
@@ -270,9 +168,6 @@ if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
     echo "==> Signing bundled h8s, spine CLI, desktop binary, and Spine.app (${sign_id})"
     codesign "${common_args[@]}" --identifier "io.github.hebi8.h8s" "${APP_DIR}/Contents/Resources/bin/h8s"
     codesign "${common_args[@]}" --identifier "com.hebi8.spine-client.cli" "${APP_DIR}/Contents/Resources/bin/spine"
-    if [[ -d "$APPEX_DST" ]]; then
-      codesign "${common_args[@]}" --entitlements "$APPEX_ENTITLEMENTS" "$APPEX_DST"
-    fi
     codesign "${common_args[@]}" "${APP_DIR}/Contents/MacOS/Spine"
     codesign "${common_args[@]}" "$APP_DIR"
     codesign --verify --deep --strict "$APP_DIR"
@@ -282,7 +177,7 @@ if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
   if [[ -n "${APPLE_CERTIFICATE_P12:-}" ]] && [[ "${CODESIGN_IDENTITY:-}" != "-" ]]; then
     : "${APPLE_CERTIFICATE_PASSWORD:?APPLE_CERTIFICATE_PASSWORD is required when APPLE_CERTIFICATE_P12 is set}"
     LOCK_FILE="${RUNNER_TEMP:-/tmp}/spine-codesign.lock"
-    export APP_DIR APPEX_DST APPEX_ENTITLEMENTS FALLBACK_SCRATCH APPLE_CERTIFICATE_P12 APPLE_CERTIFICATE_PASSWORD
+    export APP_DIR FALLBACK_SCRATCH APPLE_CERTIFICATE_P12 APPLE_CERTIFICATE_PASSWORD
     /usr/bin/lockf -k "$LOCK_FILE" bash -c '
       set -euo pipefail
       umask 077
@@ -322,9 +217,6 @@ if [[ "$(uname -s)" == "Darwin" ]] && command -v codesign >/dev/null 2>&1; then
       fi
       codesign --force --sign "$identity" --keychain "$kc" --options runtime --timestamp --identifier "io.github.hebi8.h8s" "${APP_DIR}/Contents/Resources/bin/h8s"
       codesign --force --sign "$identity" --keychain "$kc" --options runtime --timestamp --identifier "com.hebi8.spine-client.cli" "${APP_DIR}/Contents/Resources/bin/spine"
-      if [[ -d "${APPEX_DST:-}" ]]; then
-        codesign --force --sign "$identity" --keychain "$kc" --options runtime --timestamp --entitlements "$APPEX_ENTITLEMENTS" "$APPEX_DST"
-      fi
       codesign --force --sign "$identity" --keychain "$kc" --options runtime --timestamp "${APP_DIR}/Contents/MacOS/Spine"
       codesign --force --sign "$identity" --keychain "$kc" --options runtime --timestamp "$APP_DIR"
       codesign --verify --deep --strict "$APP_DIR"

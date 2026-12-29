@@ -520,6 +520,19 @@ func (m *Manager) Status(ctx context.Context, checkRemote, forceRemote bool) (St
 	}
 	components["webchat"] = wcComp
 
+	applyRelease := func(key string, c ComponentStatus, rel releaseInfo) ComponentStatus {
+		c.LatestVersion = rel.TagName
+		if c.Installed {
+			c.UpdateAvailable = UpdateAvailable(c.CurrentVersion, rel.TagName)
+			if key == "webchat" && !c.UpdateAvailable {
+				if _, needSafari := m.webchatSafariAppNeedsUpdate(ctx, rel, "", false, false); needSafari {
+					c.UpdateAvailable = true
+				}
+			}
+		}
+		return c
+	}
+
 	var checkedAtMs int64
 	if checkRemote {
 		checkedAtMs = m.now().UnixMilli()
@@ -527,25 +540,30 @@ func (m *Manager) Status(ctx context.Context, checkRemote, forceRemote bool) (St
 		var mu sync.Mutex
 		for _, name := range []string{"app", "h8s", "h8c", "webchat"} {
 			spec := componentSpecs[name]
+			mu.Lock()
+			cur := components[name]
+			mu.Unlock()
 			wg.Add(1)
-			go func(key string, sp componentSpec) {
+			go func(key string, sp componentSpec, c ComponentStatus) {
 				defer wg.Done()
 				rel, err := m.resolveLatestRelease(ctx, sp, forceRemote)
-				mu.Lock()
-				defer mu.Unlock()
-				c := components[key]
 				if err != nil {
 					c.CheckError = err.Error()
 				} else {
-					c.LatestVersion = rel.TagName
-					if c.Installed {
-						c.UpdateAvailable = UpdateAvailable(c.CurrentVersion, rel.TagName)
-					}
+					c = applyRelease(key, c, rel)
 				}
+				mu.Lock()
 				components[key] = c
-			}(name, spec)
+				mu.Unlock()
+			}(name, spec, cur)
 		}
 		wg.Wait()
+	} else {
+		for _, name := range []string{"app", "h8s", "h8c", "webchat"} {
+			if entry, ok := m.getCachedRelease(componentSpecs[name].repo); ok {
+				components[name] = applyRelease(name, components[name], entry.info)
+			}
+		}
 	}
 
 	return StackStatus{
@@ -554,6 +572,16 @@ func (m *Manager) Status(ctx context.Context, checkRemote, forceRemote bool) (St
 		CheckedAtMs: checkedAtMs,
 		Components:  components,
 	}, nil
+}
+
+func (m *Manager) getCachedRelease(repo string) (cachedRelease, bool) {
+	m.cacheMu.Lock()
+	defer m.cacheMu.Unlock()
+	entry, ok := m.cache[repo]
+	if !ok || m.now().Sub(entry.fetchedAt) >= remoteCacheTTL {
+		return cachedRelease{}, false
+	}
+	return entry, true
 }
 
 func (m *Manager) inspectCLIVersion(ctx context.Context, binPath string) (version, commit string) {

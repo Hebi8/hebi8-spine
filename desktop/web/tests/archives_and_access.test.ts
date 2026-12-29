@@ -255,6 +255,56 @@ test("stackBrowserHelpers formats codesign badges, preserves remote checks, and 
   assert.equal(merged.components.webchat.latest_version, "v0.1.1");
   assert.equal(merged.components.webchat.update_available, true);
 
+  // When CLI is already at latest_version (v0.2.0) but H8CWebChat.app is missing/outdated,
+  // a cacheless local refresh preserves webchat.update_available=true, while a backend-evaluated
+  // local refresh (latest_version populated) immediately clears it once deployed.
+  const prevWebChatSafariLag: StackStatusResponse = {
+    os: "darwin",
+    arch: "arm64",
+    checked_at_ms: 1766000000000,
+    components: {
+      webchat: { name: "webchat", repo: "Hebi8/h8c-webchat", installed: true, current_version: "v0.2.0", latest_version: "v0.2.0", update_available: true },
+    },
+  };
+  const mergedNoCache = mergeLocalStackStatus(prevWebChatSafariLag, {
+    os: "darwin",
+    arch: "arm64",
+    components: {
+      webchat: { name: "webchat", repo: "Hebi8/h8c-webchat", installed: true, current_version: "v0.2.0", update_available: false },
+    },
+  });
+  assert.equal(mergedNoCache.components.webchat.update_available, true);
+  assert.equal(mergedNoCache.components.webchat.latest_version, "v0.2.0");
+
+  const mergedDeployed = mergeLocalStackStatus(prevWebChatSafariLag, {
+    os: "darwin",
+    arch: "arm64",
+    components: {
+      webchat: { name: "webchat", repo: "Hebi8/h8c-webchat", installed: true, current_version: "v0.2.0", latest_version: "v0.2.0", update_available: false },
+    },
+  });
+  assert.equal(mergedDeployed.components.webchat.update_available, false);
+  assert.equal(mergedDeployed.components.webchat.latest_version, "v0.2.0");
+
+  // Preserve previous remote check_error across local cached refreshes until a real remote check succeeds.
+  const prevCheckFailed: StackStatusResponse = {
+    os: "darwin",
+    arch: "arm64",
+    checked_at_ms: 1766000000000,
+    components: {
+      webchat: { name: "webchat", repo: "Hebi8/h8c-webchat", installed: true, current_version: "v0.2.0", check_error: "network offline", update_available: false },
+    },
+  };
+  const mergedCachedAfterErr = mergeLocalStackStatus(prevCheckFailed, {
+    os: "darwin",
+    arch: "arm64",
+    components: {
+      webchat: { name: "webchat", repo: "Hebi8/h8c-webchat", installed: true, current_version: "v0.2.0", latest_version: "v0.2.0", update_available: false },
+    },
+  });
+  assert.equal(mergedCachedAfterErr.components.webchat.check_error, "network offline");
+  assert.equal(getComponentUpdateState(mergedCachedAfterErr.components.webchat, mergedCachedAfterErr.checked_at_ms), "check_failed");
+
   assert.equal(
     formatManagedExtensionPath("/Users/alice/Applications/SpineWebChatExtension"),
     "~/Applications/SpineWebChatExtension",
@@ -358,6 +408,14 @@ test("Safari extension helpers and preview open_safari_prefs action follow macOS
     }),
     true,
   );
+  assert.equal(
+    needsSafariRestartAfterInstall({
+      ok: true,
+      target: "webchat",
+      results: [{ target: "webchat", changed: true, safari_restart_needed: true }],
+    }),
+    true,
+  );
 
   setPreviewModeForTest(true);
   resetPreviewStore();
@@ -365,6 +423,12 @@ test("Safari extension helpers and preview open_safari_prefs action follow macOS
     const status = await api.getWebChatPluginStatus();
     assert.equal(status.safari_extension?.supported, true);
     assert.equal(status.safari_extension?.appex_installed, true);
+    assert.equal(status.safari_extension?.host_app_path, "/Users/alice/Applications/H8CWebChat.app");
+    assert.equal(
+      status.safari_extension?.appex_path,
+      "/Users/alice/Applications/H8CWebChat.app/Contents/PlugIns/H8CWebChatExtension.appex",
+    );
+    assert.equal(status.safari_extension?.bundle_id, "io.github.hebi8.h8c-webchat.app.Extension");
     assert.equal(status.safari_extension?.pluginkit_registered, true);
     assert.equal(status.safari_extension?.stale_safari_handle, false);
 
