@@ -99,6 +99,10 @@ func renderLaunchAgentPlist(binPath, cleanAddr, home string, paths config.Paths,
 <dict>
   <key>Label</key>
   <string>%s</string>
+  <key>AssociatedBundleIdentifiers</key>
+  <array>
+    <string>com.hebi8.spine-client</string>
+  </array>
   <key>ProgramArguments</key>
   <array>
     <string>%s</string>

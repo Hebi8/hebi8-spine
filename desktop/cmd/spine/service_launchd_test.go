@@ -70,6 +70,8 @@ func TestCLIServiceLaunchAgentLifecycle(t *testing.T) {
 	plistText := string(rawPlist)
 	for _, want := range []string{
 		"io.github.hebi8.spine-desktop",
+		"<key>AssociatedBundleIdentifiers</key>",
+		"<string>com.hebi8.spine-client</string>",
 		"SPINE_DESKTOP_CONFIG_DIR",
 		"127.0.0.1:17880",
 		"<string>daemon</string>",
