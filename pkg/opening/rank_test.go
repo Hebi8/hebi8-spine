@@ -124,6 +124,87 @@ func TestCleanIntentTextStripsUIEchoBlocks(t *testing.T) {
 	}
 }
 
+func TestCleanIntentTextStripsSyntheticWakeupsAndVoiceHints(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name     string
+		raw      string
+		want     string
+		exact    bool
+		contains []string
+		absent   []string
+	}{
+		{
+			name:     "self_closing_inbound_message_keeps_speech",
+			raw:      `<inbound_message id="m1" sender="human" />帮我看看 pkg/spine/reader.go 的只读连接`,
+			contains: []string{"帮我看看 pkg/spine/reader.go 的只读连接"},
+			absent:   []string{"inbound_message", `sender="human"`},
+		},
+		{
+			name: "synthetic_xml_wrappers_stripped",
+			raw: "<session_fold_opening rev=\"3\">\npkg/spine/reader.go old summary\n</session_fold_opening>\n" +
+				"<user_participated_inbox>internal/remotemcp/oauth.go</user_participated_inbox>\n" +
+				"<cross_adapter_delta>mech:sqlite-lock</cross_adapter_delta>\n好的，继续",
+			want:  "好的，继续",
+			exact: true,
+		},
+		{
+			name:     "orphan_synthetic_closing_tag_stripped",
+			raw:      "truncated fold tail pkg/spine/reader.go </session_fold_opening>\nInspect internal/remotemcp/oauth.go",
+			contains: []string{"Inspect internal/remotemcp/oauth.go"},
+			absent:   []string{"truncated fold tail", "reader.go", "session_fold_opening"},
+		},
+		{
+			name:     "inline_voice_mode_hint_keeps_surrounding_words",
+			raw:      "[Voice Mode active: duplex, lang=zh] 顺便查一下 [Voice Mode active: tts=on] pkg/spine/reader.go",
+			contains: []string{"顺便查一下", "pkg/spine/reader.go"},
+			absent:   []string{"Voice Mode active", "duplex", "tts=on"},
+		},
+		{
+			name: "voice_prewarm_standby_head_yields_empty",
+			raw: "<USER_REQUEST>\n<session_fold_opening>old</session_fold_opening>\n" +
+				"[Voice Prewarm Standby]\nWaiting for audio input on pkg/spine/reader.go\n</USER_REQUEST>",
+			want:  "",
+			exact: true,
+		},
+		{
+			name:  "bus_wakeup_head_yields_empty",
+			raw:   "<inbound_message id=\"sys1\" />\n[Bus Wakeup · from=task_1]\nInspect internal/remotemcp/oauth.go",
+			want:  "",
+			exact: true,
+		},
+		{
+			name:  "system_prefix_head_yields_empty",
+			raw:   "[来自 system: scheduler] 定时检查 pkg/spine/reader.go",
+			want:  "",
+			exact: true,
+		},
+		{
+			name:     "mid_sentence_prose_mentions_preserved",
+			raw:      "我们要在 CleanIntentText 里剥掉 [Voice Prewarm Standby]、[Bus Wakeup] 和 [来自 system: cron] 这种块。",
+			contains: []string{"CleanIntentText", "[Voice Prewarm Standby]", "[Bus Wakeup]", "[来自 system: cron]"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := opening.CleanIntentText(tc.raw)
+			if tc.exact && got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+			for _, w := range tc.contains {
+				if !strings.Contains(got, w) {
+					t.Errorf("missing %q in %q", w, got)
+				}
+			}
+			for _, a := range tc.absent {
+				if strings.Contains(got, a) {
+					t.Errorf("leaked %q into %q", a, got)
+				}
+			}
+		})
+	}
+}
+
 func TestDeterministicRankerCJKAndRareIDFPrecision(t *testing.T) {
 	t.Parallel()
 	nowMs := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC).UnixMilli()

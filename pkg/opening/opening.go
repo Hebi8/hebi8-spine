@@ -18,6 +18,7 @@ const (
 	interactiveRadarCap    = 60
 	workerRadarCap         = 25
 	radarDecisionRunes     = 28
+	radarScopedFloorTokens = 220
 	lexicalMatchFloor      = 0.30
 	recentInFlightWindowMs = 72 * 3600 * 1000
 )
@@ -509,6 +510,33 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 	}
 	worksBlock.backfillUpTo(len(worksBlock.origLines), fitsSec2AndTotal)
 
+	packRadar := func(cands []string, tokenCap int) int {
+		packed := 0
+		for _, line := range cands {
+			prevUnits := radarBlock.units
+			prevFolded := notesFolded
+			cost := guard.MeasureTokens(line) + 1
+			if len(radarBlock.lines) == 0 {
+				radarBlock.units = radarBlock.headingCost + cost
+			} else {
+				radarBlock.units += cost
+			}
+			radarBlock.lines = append(radarBlock.lines, line)
+			radarBlock.costs = append(radarBlock.costs, cost)
+			notesFolded = totalScopeNotes - len(noteBlock.lines) - len(radarBlock.lines)
+			if !fitsSec2AndTotal() || (tokenCap > 0 && radarBlock.units.Tokens() > tokenCap) {
+				radarBlock.lines = radarBlock.lines[:len(radarBlock.lines)-1]
+				radarBlock.costs = radarBlock.costs[:len(radarBlock.costs)-1]
+				radarBlock.units = prevUnits
+				notesFolded = prevFolded
+				break
+			}
+			packed++
+		}
+		return packed
+	}
+
+	var extraRadar []string
 	// Pack L2 Intuition Radar for remaining decided notes not shown in L1 Full-Text.
 	if opts.Scope != "workspace:general" && opts.Tier != TierStatic {
 		l1IncludedSet := make(map[*spine.EventNote]struct{}, len(noteBlock.lines))
@@ -536,6 +564,7 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 				break
 			}
 		}
+		yieldedScopedForRadar := false
 		if len(radarCandidates) > 0 {
 			scopedPrefs := 0
 			for _, sr := range renderedPrefs {
@@ -551,31 +580,24 @@ func Render(cfg *config.Config, st *spine.State, opts Options) Rendered {
 			for min(sec2Budget-sec2Cost().Tokens(), totalBudget-totalCost()) < 320 && len(marks.lines) > radarMarkFloor {
 				marks.dropLast()
 			}
+			for !delta && !isWorker && min(sec2Budget-sec2Cost().Tokens(), totalBudget-totalCost()) < radarScopedFloorTokens && len(rules.lines) > prefFloor {
+				rules.dropLast()
+			}
+			yieldedScopedForRadar = len(rules.lines) < radarRuleFloor
 		}
-		for _, line := range radarCandidates {
-			prevUnits := radarBlock.units
-			prevFolded := notesFolded
-			cost := guard.MeasureTokens(line) + 1
-			if len(radarBlock.lines) == 0 {
-				radarBlock.units = radarBlock.headingCost + cost
-			} else {
-				radarBlock.units += cost
-			}
-			radarBlock.lines = append(radarBlock.lines, line)
-			radarBlock.costs = append(radarBlock.costs, cost)
-			notesFolded = totalScopeNotes - len(noteBlock.lines) - len(radarBlock.lines)
-			if !fitsSec2AndTotal() {
-				radarBlock.lines = radarBlock.lines[:len(radarBlock.lines)-1]
-				radarBlock.costs = radarBlock.costs[:len(radarBlock.costs)-1]
-				radarBlock.units = prevUnits
-				notesFolded = prevFolded
-				break
-			}
+		if yieldedScopedForRadar {
+			packed := packRadar(radarCandidates, radarScopedFloorTokens)
+			extraRadar = radarCandidates[packed:]
+		} else {
+			packRadar(radarCandidates, 0)
 		}
 	}
 
 	marks.backfillUpTo(len(marks.origLines), fitsSec2AndTotal)
 	rules.backfillUpTo(len(rules.origLines), fitsSec2AndTotal)
+	if len(extraRadar) > 0 {
+		packRadar(extraRadar, 0)
+	}
 
 	// Collect shown IDs for mid-epoch volatile-tail deduplication (included marks + L1 full notes).
 	var shownIDs []string

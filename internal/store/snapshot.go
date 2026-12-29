@@ -127,6 +127,12 @@ func stripInternalTablesAndVacuum(ctx context.Context, rawPath string) error {
 		"DELETE FROM meta WHERE k GLOB 'core_taint:*' OR k GLOB 'slot_prev_anchor:*' OR k GLOB 'slot_stmt_anchor:*';",
 		"PRAGMA foreign_keys = OFF;",
 		"PRAGMA secure_delete = ON;",
+		"DROP TRIGGER IF EXISTS trunk_nodes_no_delete;",
+		"DELETE FROM trunk_nodes WHERE COALESCE(superseded_by, '') <> '';",
+		`CREATE TRIGGER IF NOT EXISTS trunk_nodes_no_delete BEFORE DELETE ON trunk_nodes
+BEGIN
+  SELECT RAISE(ABORT, 'trunk_nodes rows cannot be deleted; use folded_into, superseded_by, or redacted');
+END;`,
 	}
 	for _, tbl := range schema.InternalTables {
 		stmts = append(stmts, fmt.Sprintf("DROP TABLE IF EXISTS %s;", tbl))

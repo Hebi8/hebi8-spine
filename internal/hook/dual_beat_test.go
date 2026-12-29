@@ -556,6 +556,9 @@ func TestDualBeatMultiTurnReplaySuppressesNoiseAndDedupesAnchors(t *testing.T) {
 		"なるほど、ありがとうございます",
 		"[界面交互操作] 提交选项\n- 选项 A: 批准",
 		"查一下 h8c",
+		"[Voice Prewarm Standby]\ninspect internal/remotemcp/oauth.go",
+		"<session_fold_opening>internal/remotemcp/oauth.go</session_fold_opening>\n<inbound_message id=\"m1\" />\n[Bus Wakeup · id=9] inspect internal/remotemcp/oauth.go",
+		"[来自 system: scheduler] inspect internal/remotemcp/oauth.go",
 	}
 	anchorTurns := []struct{ name, prompt, wantID string }{
 		{"path", "inspect internal/remotemcp/oauth.go", "n_oauth_cross"},

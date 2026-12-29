@@ -460,3 +460,93 @@ func TestStage0CrossCandidateReconcilesPoisonedNoteScopeAndDomain(t *testing.T) 
 		}
 	}
 }
+
+func TestStage0BoundPrimaryUnquotedToolCallAndUIActionBackbind(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	nowMs := int64(1797420000000)
+	propCreated := nowMs - 60000
+	env := newCompileEnv(t, spinetest.WithNowMs(nowMs-120000))
+	env.Config.Quotas.ProposalPendingMaxCount = 6
+	env.Seed(func(tx *sql.Tx) {
+		for _, pid := range []string{"prop_20261229_a", "prop_20261229_b", "prop_20261229_c", "prop_20261229_d", "prop_20261229_e"} {
+			if _, err := store.InsertProposal(ctx, tx, env.Config, store.ProposalInput{
+				ID: pid, Domain: "work", Kind: "manual_tune", Reason: "stable_pattern",
+				TargetKey: "cfg:" + pid, Summary: "待确认提案 " + pid,
+				Anchors: []string{"cli://desk@t1797419900000"}, CreatedAt: propCreated,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
+	fs := spinetest.NewFakeSource()
+	m1 := h8cMsg("antigravity:short-bus", 10, 0, nowMs-3000, "assistant", "")
+	m1.Calls = []source.ToolCall{{Tool: "bus_say", Input: `{"detail":"提案 prop_20261229_a 准备落盘，确认批准吗？"}`}}
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n24", SessionKey: "antigravity:short-bus"}, CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500,
+	}, m1, h8cMsg("antigravity:short-bus", 11, 1, nowMs-2000, "user", "批准"))
+
+	m2 := h8cMsg("antigravity:ui-ok", 20, 0, nowMs-3000, "assistant", "Done.")
+	m2.Calls = []source.ToolCall{{Tool: "bus_say", Input: `{"detail":"待落盘规则 pref:ui-confirm 与提案 prop_20261229_b"}`}}
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n24", SessionKey: "antigravity:ui-ok"}, CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500,
+	}, m2, h8cMsg("antigravity:ui-ok", 21, 1, nowMs-2000, "user", "[界面交互操作] 确认按上述勾选落盘规则并执行\n- 落盘提案与规则: 开启"))
+
+	m3 := h8cMsg("antigravity:ui-off", 30, 0, nowMs-3000, "assistant", "请确认是否批准 prop_20261229_c")
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n24", SessionKey: "antigravity:ui-off"}, CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500,
+	}, m3, h8cMsg("antigravity:ui-off", 31, 1, nowMs-2000, "user", "[界面交互操作] 确认按上述勾选落盘规则并执行\n- 落盘提案与规则：关闭"))
+
+	m4 := h8cMsg("antigravity:short-neg", 40, 0, nowMs-3000, "assistant", "")
+	m4.Calls = []source.ToolCall{{Tool: "bus_say", Input: `{"detail":"方案 A：批准提案 prop_20261229_d"}`}}
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n24", SessionKey: "antigravity:short-neg"}, CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500,
+	}, m4, h8cMsg("antigravity:short-neg", 41, 1, nowMs-2000, "user", "不要按A执行"))
+
+	m5 := h8cMsg("antigravity:ui-view", 50, 0, nowMs-3000, "assistant", "待确认提案 prop_20261229_e")
+	addSessionCandidate(fs, source.SessionCandidate{
+		Ref: source.SessionRef{NodeID: "n24", SessionKey: "antigravity:ui-view"}, CreatedAtMs: nowMs - 30000, UpdatedAtMs: nowMs - 500,
+	}, m5, h8cMsg("antigravity:ui-view", 51, 1, nowMs-2000, "user", "[界面交互操作] 查看详情"))
+
+	enqueueProposalOp(t, env, outbox.Op{OpID: fixtureID("op_short_bus_prop"), Caller: fixtureCaller(), NodeID: "n24", SessionKey: "antigravity:short-bus", CreatedAt: nowMs - 1500},
+		outbox.ProposalPayload{TargetID: "prop_20261229_a", Verdict: "approve", ExpectedCreatedAt: propCreated}, nowMs-1500)
+	enqueueProposalOp(t, env, outbox.Op{OpID: fixtureID("op_ui_prop_ok"), Caller: fixtureCaller(), NodeID: "n24", SessionKey: "antigravity:ui-ok", CreatedAt: nowMs - 1400},
+		outbox.ProposalPayload{TargetID: "prop_20261229_b", Verdict: "approve", ExpectedCreatedAt: propCreated}, nowMs-1400)
+	enqueueRuleOp(t, env, outbox.Op{OpID: fixtureID("op_ui_rule_ok"), Caller: fixtureCaller(), NodeID: "n24", SessionKey: "antigravity:ui-ok", CreatedAt: nowMs - 1350},
+		outbox.RulePayload{SlotKey: "pref:ui-confirm", Statement: "界面确认按钮可直接授权绑定会话落盘"}, nowMs-1350)
+	enqueueProposalOp(t, env, outbox.Op{OpID: fixtureID("op_ui_prop_off"), Caller: fixtureCaller(), NodeID: "n24", SessionKey: "antigravity:ui-off", CreatedAt: nowMs - 1300},
+		outbox.ProposalPayload{TargetID: "prop_20261229_c", Verdict: "approve", ExpectedCreatedAt: propCreated}, nowMs-1300)
+	enqueueProposalOp(t, env, outbox.Op{OpID: fixtureID("op_short_neg_prop"), Caller: fixtureCaller(), NodeID: "n24", SessionKey: "antigravity:short-neg", CreatedAt: nowMs - 1250},
+		outbox.ProposalPayload{TargetID: "prop_20261229_d", Verdict: "approve", ExpectedCreatedAt: propCreated}, nowMs-1250)
+	enqueueProposalOp(t, env, outbox.Op{OpID: fixtureID("op_ui_view_prop"), Caller: fixtureCaller(), NodeID: "n24", SessionKey: "antigravity:ui-view", CreatedAt: nowMs - 1200},
+		outbox.ProposalPayload{TargetID: "prop_20261229_e", Verdict: "approve", ExpectedCreatedAt: propCreated}, nowMs-1200)
+
+	addRecordCall(t, env.Paths, fs, "op_short_bus_prop", "antigravity:short-bus")
+	addRecordCall(t, env.Paths, fs, "op_ui_prop_ok", "antigravity:ui-ok")
+	addRecordCall(t, env.Paths, fs, "op_ui_rule_ok", "antigravity:ui-ok")
+	addRecordCall(t, env.Paths, fs, "op_ui_prop_off", "antigravity:ui-off")
+	addRecordCall(t, env.Paths, fs, "op_short_neg_prop", "antigravity:short-neg")
+	addRecordCall(t, env.Paths, fs, "op_ui_view_prop", "antigravity:ui-view")
+
+	res, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, NowMs: nowMs, Reader: fs})
+	if err != nil || res.Stage0Applied != 3 || res.Stage0Backbound != 3 || res.Stage0Rejected != 3 || res.Stage0Deferred != 0 {
+		t.Fatalf("expected 3 applied, 3 rejected, 0 deferred, got %+v err=%v", res, err)
+	}
+	env.WithWriter(func(w *store.Writer) {
+		db := w.DB()
+		checkRow(t, db, `SELECT status, COALESCE(resolution_anchor, '') FROM proposals WHERE id = 'prop_20261229_a'`, "approved", "h8c://desk/antigravity:short-bus#id11")
+		checkRow(t, db, `SELECT status, COALESCE(resolution_anchor, '') FROM proposals WHERE id = 'prop_20261229_b'`, "approved", "h8c://desk/antigravity:ui-ok#id21")
+		for _, pid := range []string{"prop_20261229_c", "prop_20261229_d", "prop_20261229_e"} {
+			checkRow(t, db, `SELECT status, COALESCE(resolution_anchor, '') FROM proposals WHERE id = '`+pid+`'`, "pending", "")
+		}
+	})
+	if got := querySlotRule(t, env, "pref:ui-confirm"); got != "h8c://desk/antigravity:ui-ok#id21" {
+		t.Fatalf("pref:ui-confirm anchor = %q, want #id21", got)
+	}
+	for _, label := range []string{"op_ui_prop_off", "op_short_neg_prop", "op_ui_view_prop"} {
+		if st, reason := queryProcessedOp(t, env, fixtureID(label)); st != "rejected" || reason != "missing_human_authority" {
+			t.Fatalf("%s = %s/%s, want rejected/missing_human_authority", label, st, reason)
+		}
+	}
+}

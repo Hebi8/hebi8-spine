@@ -304,7 +304,7 @@ func TestOpeningStateMatchesFullRender(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(full.EventNotes) != 4 || len(full.TrunkNodes) != 6 || len(full.ProcessedOps) != 2 {
+		if len(full.EventNotes) != 4 || len(full.TrunkNodes) != 5 || len(full.ProcessedOps) != 2 {
 			t.Fatal("full snapshot was filtered")
 		}
 		if len(scoped.EventNotes) != 3 || len(scoped.TrunkNodes) != 3 || len(scoped.ProcessedOps) != pending || scoped.PendingOutboxCount != pending {

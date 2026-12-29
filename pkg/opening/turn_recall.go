@@ -8,7 +8,9 @@ import (
 	"time"
 
 	"github.com/Hebi8/hebi8-spine/internal/config"
+	"github.com/Hebi8/hebi8-spine/internal/envelope"
 	"github.com/Hebi8/hebi8-spine/internal/guard"
+	"github.com/Hebi8/hebi8-spine/internal/source"
 	"github.com/Hebi8/hebi8-spine/pkg/spine"
 )
 
@@ -59,9 +61,27 @@ func RenderTurnRecall(cfg *config.Config, st *spine.State, opts TurnRecallOption
 		maxItems = defaultTailRecallMaxItems
 	}
 
-	cleanQuery := CleanIntentText(opts.Query)
+	cleaned := envelope.CleanMessages([]source.RawMessage{{Role: "user", Text: opts.Query}}, cfg.EnvelopeRules, nil)
+	if len(cleaned) == 0 || cleaned[0].AuthorKind != envelope.AuthorHuman {
+		return TurnRecallResult{}
+	}
+	trimmed := strings.TrimSpace(cleaned[0].CleanText)
+	if trimmed == "" {
+		return TurnRecallResult{}
+	}
+	cleanQuery := CleanIntentText(trimmed)
 	if cleanQuery == "" {
 		return TurnRecallResult{}
+	}
+	if cleanQuery != trimmed {
+		rechecked := envelope.CleanMessages([]source.RawMessage{{Role: "user", Text: cleanQuery}}, cfg.EnvelopeRules, nil)
+		if len(rechecked) == 0 || rechecked[0].AuthorKind != envelope.AuthorHuman || strings.TrimSpace(rechecked[0].CleanText) == "" {
+			return TurnRecallResult{}
+		}
+		cleanQuery = CleanIntentText(rechecked[0].CleanText)
+		if cleanQuery == "" {
+			return TurnRecallResult{}
+		}
 	}
 
 	if opts.Scope == "" {

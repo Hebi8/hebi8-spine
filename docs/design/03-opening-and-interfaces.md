@@ -75,7 +75,7 @@
 - **开场去冗紧凑寻址**：`full` 开场仅保留紧凑短 ID（`[slot:<slot_key>]`、`id=<id>`、`<trigger_key>`、`<work_key>`），省略行尾长双 UUID `[h8c://...]` 与内联 `原话`，把 Token 留给有效决定与历史定论雷达；完整 `anchors` 列表与 `human_quote` 在快照、`h8s recall` 与 `h8s_recall` 中完整保留。
 - **段 ① 宏观弧线保底（Macro Arc Floor）**：当段 ① 超限时优先从旧到新折叠非置顶日常 L0 节点，保住最多 `2` 条未解挂念、最新 `1` 条 L2 月折与最新 `2` 条 L1 周折；仅在极端窄预算下再依次退让剩余挂念、L1 周折、L2 月折、置顶与最后一条 L0，确保严格不越限。
 - **红线与刻意保留永不退让**：段 ② `2.1` 中的 `redline` 与 `intentional` 享有最高优先级，**绝不在 `h8s open` 时静默裁剪**；防膨胀由写入端（`h8s record` / `h8s_record` / 提案应用）按「单次开场实际生效集（`scope_filter = '*'` + 目标 `scope`）」硬卡 `<= 250 tokens` 实现，满额时通过 `retract(target_id="slot:<slot_key>")` 退役旧规则释放额度。
-- **意图排序、Marks 信号净化与 L1+L2 便签分层**：开场与周期中途补注共用 `Ranker` 接口与内置纯 Go `<2ms` `DeterministicRanker`（剥离 `<spine_context>`/`<SYSTEM_MESSAGE>` 等系统包裹，结合可见域 `lexicon` 双向展开、代码路径/符号/`trigger_key` 精确命中与 IDF 权重排序）。工程与本仓印记排在通用 `tool:*` 印记之前（通用 `tool:*` 至多保留 1 条，保底保护最多 2 条工程印记）；L1 全文之后将同场域其余 `decided` 便签装入 L2 历史定论雷达，`notes_folded` 仅计同时未进入 L1 与 L2 的便签。
+- **意图排序、Marks 信号净化与 L1+L2 便签分层**：开场与周期中途补注共用 `Ranker` 接口与内置纯 Go `<2ms` `DeterministicRanker`（剥离 `<spine_context>`/`<SYSTEM_MESSAGE>`、宿主合成唤醒/预热信封、自闭合 `<inbound_message ... />` 与 `[Voice Mode active: ...]` 提示，周期中途补注同步经 `envelope_rules` 拦截非人类回合；结合可见域 `lexicon` 双向展开、代码路径/符号/`trigger_key` 精确命中与 IDF 权重排序）。工程与本仓印记排在通用 `tool:*` 印记之前（通用 `tool:*` 至多保留 1 条，保底保护最多 2 条工程印记）；L1 全文之后将同场域其余 `decided` 便签装入 L2 历史定论雷达——当大量本仓偏好使段 ② 剩余额度不足 `220 tokens` 时，在不触碰红线、词典与前 2 条保底偏好的前提下按 `220 tokens` 封顶为 L2 雷达让出保底空间并先回填印记与剩余偏好再续装多余雷达——`notes_folded` 仅计同时未进入 L1 与 L2 的便签。
 - **整条裁剪与交接入口**：全文超出预算时，最近两条尚未陈旧的交接可压缩为 `- [wk:export · work · 2h 前]`，剩余空间按优先级恢复完整行。JSON 的 `sections.open_works_included` 含入口，`sections.open_works_compact` 仅计入口，`sections.notes_radar_included` 计 L2 雷达条数，`shown_ids` 记录已全文展示的 L1 便签 ID 与印记键供周期中途去重。
 
 

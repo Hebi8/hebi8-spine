@@ -754,3 +754,61 @@ func TestSlotRulePrevRedactionAndCoreSnapshotSanitization(t *testing.T) {
 		t.Fatalf("taintless snapshot leaked redacted core line: %q err=%v", cpSnap, err)
 	}
 }
+
+func TestExportSnapshotPrunesSupersededTrunkAndKeepsTriggers(t *testing.T) {
+	t.Parallel()
+	ctx, paths, cfg, w := openInitWriter(t, "保持真实判断。", 1796382000000)
+	const anchor = "h8c://desk/codex:trunk-prune#id1"
+
+	tx, err := w.DB().BeginTx(ctx, nil)
+	mustNoErr(t, err)
+	for _, in := range []store.TrunkNodeInput{
+		{ID: "t_fold", Level: 1, Kind: "fold", Domain: "work", DayLocal: "2026-12-07", OccurredAt: 1796382000000, SummaryText: "周折主干", Anchors: []string{anchor}, AuthorModel: "m"},
+		{ID: "t_leaf", Level: 0, Kind: "entry", Domain: "work", DayLocal: "2026-12-04", OccurredAt: 1796300000000, SummaryText: "折叠叶节点", Anchors: []string{anchor}, AuthorModel: "m"},
+		{ID: "t_sup", Level: 0, Kind: "entry", Domain: "work", DayLocal: "2026-12-04", OccurredAt: 1796200000000, SummaryText: "被取代旧日折", Anchors: []string{anchor}, AuthorModel: "m"},
+	} {
+		_, err = store.InsertTrunkNode(ctx, tx, cfg, in)
+		mustNoErr(t, err)
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE trunk_nodes SET folded_into = 't_fold' WHERE id = 't_leaf'`)
+	mustNoErr(t, err)
+	_, err = tx.ExecContext(ctx, `UPDATE trunk_nodes SET superseded_by = 't_fold' WHERE id = 't_sup'`)
+	mustNoErr(t, err)
+	mustNoErr(t, tx.Commit())
+
+	_, err = w.ExportSnapshot(ctx)
+	mustNoErr(t, err)
+	_, err = store.VerifySnapshotFile(ctx, paths.SnapshotDB())
+	mustNoErr(t, err)
+
+	var masterSup int
+	mustNoErr(t, w.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM trunk_nodes WHERE COALESCE(superseded_by,'') <> ''`).Scan(&masterSup))
+	if masterSup != 1 {
+		t.Fatalf("spine.db must keep superseded trunk row, got %d", masterSup)
+	}
+
+	snapDB, err := sql.Open("sqlite", "file:"+filepath.ToSlash(paths.SnapshotDB()))
+	mustNoErr(t, err)
+	defer snapDB.Close()
+
+	rows, err := snapDB.QueryContext(ctx, `SELECT id FROM trunk_nodes ORDER BY id`)
+	mustNoErr(t, err)
+	var snapIDs []string
+	for rows.Next() {
+		var id string
+		mustNoErr(t, rows.Scan(&id))
+		snapIDs = append(snapIDs, id)
+	}
+	rows.Close()
+	if !slices.Equal(snapIDs, []string{"t_fold", "t_leaf"}) {
+		t.Fatalf("snapshot trunk_nodes = %v, want [t_fold t_leaf]", snapIDs)
+	}
+	var triggerCount int
+	mustNoErr(t, snapDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger'`).Scan(&triggerCount))
+	if triggerCount != len(schema.ConstitutionalTriggers) {
+		t.Fatalf("snapshot trigger count = %d, want %d", triggerCount, len(schema.ConstitutionalTriggers))
+	}
+	if _, err := snapDB.ExecContext(ctx, `DELETE FROM trunk_nodes WHERE id = 't_leaf'`); err == nil {
+		t.Fatal("snapshot trunk_nodes_no_delete trigger must still block DELETE")
+	}
+}

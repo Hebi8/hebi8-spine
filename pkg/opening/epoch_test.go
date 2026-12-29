@@ -281,6 +281,65 @@ func TestRenderTurnRecallBoundedUnseenAndDomainIsolated(t *testing.T) {
 	}
 }
 
+func TestRenderTurnRecallSuppressesSyntheticAndEnvelopeNonHumanTurns(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	nowMs := now.UnixMilli()
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.EnvelopeRules.AgentMessageRegexes = []string{`^Relay:`}
+	cfg.EnvelopeRules.SystemMessageRegexes = []string{`^\[SYS-NOTICE\]`}
+	cfg.EnvelopeRules.ScheduledFirstMessageRegex = `^Cron:`
+	cfg.EnvelopeRules.StripBlockRegexes = []string{`(?is)<custom_meta>.*?</custom_meta>`}
+
+	st := &spine.State{
+		EventNotes: []spine.EventNote{
+			{ID: "n_reader", Scope: "repo:acme/other", Domain: "work", DayLocal: "2026-12-26", StatusTag: "decided", OccurredAt: nowMs - 2000, Title: "SQLite 只读连接", Decision: "pkg/spine/reader.go uses mode=ro&immutable=1", AuthorityAnchor: "h8c://desk/codex:s2#id9"},
+		},
+	}
+
+	suppressed := []struct {
+		name  string
+		query string
+	}{
+		{"voice_prewarm", "[Voice Prewarm Standby]\ninspect pkg/spine/reader.go"},
+		{"bus_wakeup", "<session_fold_opening>pkg/spine/reader.go</session_fold_opening>\n[Bus Wakeup · id=1] inspect pkg/spine/reader.go"},
+		{"system_prefix", "[来自 system: scheduler] inspect pkg/spine/reader.go"},
+		{"envelope_agent", "Relay: inspect pkg/spine/reader.go"},
+		{"envelope_agent_after_synthetic_wrapper", "<session_fold_opening>old</session_fold_opening>\n<inbound_message id=\"m2\" />Relay: inspect pkg/spine/reader.go"},
+		{"envelope_system", "[SYS-NOTICE] inspect pkg/spine/reader.go"},
+		{"envelope_schedule", "Cron: inspect pkg/spine/reader.go"},
+		{"unattended_presence", "inspect pkg/spine/reader.go\n<turn_presence mode=\"unattended\">idle</turn_presence>"},
+		{"stripped_block_routine_tail", "<custom_meta>pkg/spine/reader.go</custom_meta>\n好的，跑一下测试"},
+	}
+	for _, tc := range suppressed {
+		t.Run("suppress_"+tc.name, func(t *testing.T) {
+			if got := opening.RenderTurnRecall(cfg, st, opening.TurnRecallOptions{
+				Scope: "repo:acme/app", Query: tc.query, Now: now,
+			}); got.XML != "" || len(got.IncludedIDs) != 0 {
+				t.Fatalf("%s must suppress TurnRecall, got %+v", tc.name, got)
+			}
+		})
+	}
+
+	allowed := []struct {
+		name  string
+		query string
+	}{
+		{"inbound_and_voice_hint", `<inbound_message id="u1" />[Voice Mode active: duplex] inspect pkg/spine/reader.go`},
+		{"prose_discussing_prewarm", "排查 [Voice Prewarm Standby] 为什么会误命中 pkg/spine/reader.go"},
+	}
+	for _, tc := range allowed {
+		t.Run("allow_"+tc.name, func(t *testing.T) {
+			got := opening.RenderTurnRecall(cfg, st, opening.TurnRecallOptions{
+				Scope: "repo:acme/app", Query: tc.query, Now: now,
+			})
+			if !strings.Contains(got.XML, "id=n_reader") {
+				t.Fatalf("%s expected n_reader recall, got %+v", tc.name, got)
+			}
+		})
+	}
+}
+
 func TestPendingAndNonDecidedNotesExcludedFromRadarAndTurnRecall(t *testing.T) {
 	t.Parallel()
 	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)

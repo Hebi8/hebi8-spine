@@ -356,3 +356,88 @@ func TestGeneralNotesYieldBeforeHandoffAtTotalCap(t *testing.T) {
 		t.Fatalf("total cap folded the wrong block: %+v", got.Sections)
 	}
 }
+
+func TestScopedPreferencesYieldBoundedFloorToL2Radar(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	nowMs := now.UnixMilli()
+	const scope = "repo:acme/radar-floor"
+	const anchor = "h8c://desk/codex:radar-floor#id1"
+
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	cfg.Budgets.Section2Max = 1280
+
+	buildState := func(noteCount int) *spine.State {
+		st := &spine.State{Rev: 120}
+		for i := range 5 {
+			st.SlotRules = append(st.SlotRules, spine.SlotRule{
+				SlotKey: fmt.Sprintf("rl:hard-%02d", i), Active: true, Domain: "work", ScopeFilter: "*", Category: "redline",
+				Statement:       fmt.Sprintf("硬红线%d：未经明确授权不得推送远端或改动线上生产实例", i),
+				AuthorityAnchor: anchor, DecidedAt: nowMs - int64(i+1)*86400000,
+			})
+		}
+		st.SlotRules = append(st.SlotRules, spine.SlotRule{
+			SlotKey: "lex:core", Active: true, Domain: "work", ScopeFilter: "*", Category: "lexicon",
+			Statement: "h8s=主体结构层 | h8c=原片归档", AuthorityAnchor: anchor, DecidedAt: nowMs - 86400000,
+		})
+		for i := range 14 {
+			st.SlotRules = append(st.SlotRules, spine.SlotRule{
+				SlotKey: fmt.Sprintf("pref:scoped-%02d", i), Active: true, Domain: "work", ScopeFilter: scope, Category: "preference",
+				Statement:       fmt.Sprintf("本仓工作流约束%02d：优先保持单写者快照导出幂等、先做原语扣除并核查真实运行态边界后再合并", i),
+				AuthorityAnchor: anchor, DecidedAt: nowMs - int64(i+1)*3600000,
+			})
+		}
+		for i := range 3 {
+			st.SlotRules = append(st.SlotRules, spine.SlotRule{
+				SlotKey: fmt.Sprintf("pref:global-%02d", i), Active: true, Domain: "work", ScopeFilter: "*", Category: "preference",
+				Statement:       fmt.Sprintf("全局习惯%02d：提交前运行完整测试与隐私扫描并保持增量收敛", i),
+				AuthorityAnchor: anchor, DecidedAt: nowMs - int64(i+20)*3600000,
+			})
+		}
+		for i := range noteCount {
+			st.EventNotes = append(st.EventNotes, spine.EventNote{
+				ID: fmt.Sprintf("n_202612%02d_%02d", 28-(i%20), i), Scope: scope, Domain: "work",
+				DayLocal: "2026-12-28", StatusTag: "decided", OccurredAt: nowMs - int64(i+1)*3600000,
+				Title:           fmt.Sprintf("历史架构定论%02d：快照与预算分层收敛策略", i),
+				Decision:        fmt.Sprintf("定论正文%02d：保持只读快照热路径确定性并保留历史定论索引", i),
+				Premise:         "单用户本地优先工作台",
+				AuthorityAnchor: fmt.Sprintf("h8c://desk/codex:n%02d#id1", i),
+			})
+		}
+		return st
+	}
+
+	// 1. Heavy scoped preferences + 25 historical decided notes: L2 radar gets >= 5 items without starving redlines or most scoped preferences.
+	res := opening.Render(cfg, buildState(25), opening.Options{Scope: scope, Now: now})
+	if res.EstimatedTokens != guard.EstimateTokens(res.XML) || res.EstimatedTokens > cfg.Budgets.CompanionTotal {
+		t.Fatalf("token invariant failed: est=%d measured=%d cap=%d", res.EstimatedTokens, guard.EstimateTokens(res.XML), cfg.Budgets.CompanionTotal)
+	}
+	_, body, _ := strings.Cut(res.XML, "\n")
+	sec2, _, ok := strings.Cut(body, "\n\n[当下坐标]")
+	if !ok || guard.EstimateTokens(sec2) > cfg.Budgets.Section2Max {
+		t.Fatalf("section 2 exceeded budget %d: got %d", cfg.Budgets.Section2Max, guard.EstimateTokens(sec2))
+	}
+	if res.Sections.RedlinesIncluded != 5 || !strings.Contains(res.XML, "[常用简称]") {
+		t.Fatalf("redlines or lexicon lost: %+v\n%s", res.Sections, res.XML)
+	}
+	if res.Sections.NotesRadarIncluded < 5 {
+		t.Fatalf("expected >= 5 L2 radar items under heavy scoped preferences, got %+v\n%s", res.Sections, res.XML)
+	}
+	scopedKept := strings.Count(res.XML, "[slot:pref:scoped-")
+	if scopedKept < 8 {
+		t.Fatalf("radar greedily evicted too many scoped preferences: kept=%d/14 (%+v)\n%s", scopedKept, res.Sections, res.XML)
+	}
+	if again := opening.Render(cfg, buildState(25), opening.Options{Scope: scope, Now: now}); again.XML != res.XML {
+		t.Fatal("render is not deterministic")
+	}
+
+	// 2. Sparse radar (only 7 notes = 5 L1 + 2 radar): both radar lines appear and yielded scoped preferences reclaim leftover headroom.
+	sparse := opening.Render(cfg, buildState(7), opening.Options{Scope: scope, Now: now})
+	sparseScopedKept := strings.Count(sparse.XML, "[slot:pref:scoped-")
+	if sparse.Sections.NotesRadarIncluded != 2 || sparseScopedKept <= scopedKept {
+		t.Fatalf("expected 2 sparse radar items and scoped preference backfill above %d, got kept=%d (%+v)", scopedKept, sparseScopedKept, sparse.Sections)
+	}
+	if sparse.EstimatedTokens != guard.EstimateTokens(sparse.XML) {
+		t.Fatalf("sparse token mismatch: est=%d measured=%d", sparse.EstimatedTokens, guard.EstimateTokens(sparse.XML))
+	}
+}

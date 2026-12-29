@@ -2,6 +2,7 @@ package compile
 
 import (
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -14,6 +15,168 @@ import (
 	"github.com/Hebi8/hebi8-spine/internal/outbox"
 	"github.com/Hebi8/hebi8-spine/internal/source"
 )
+
+var (
+	reShortApprove = regexp.MustCompile(`(?i)^(?:行|好|好的|可以|同意|批准|确认|按(?:照)?\s*(?:方案\s*)?[A-Za-z0-9一二三四](?:来|办|执行|落盘)?)[。！!？?]*$`)
+	reShortReject  = regexp.MustCompile(`(?i)^(?:驳回|拒绝|不同意|不批准)[。！!？?]*$`)
+
+	reUIHeaderDeny    = regexp.MustCompile(`(?i)取消|算了|放弃|暂不|暂缓|关闭|跳过|查看|预览|详情|刷新|复制|不落盘|不执行|不写入|\b(?:cancel|close|skip|view|preview|inspect|details|defer)\b`)
+	reUIHeaderReject  = regexp.MustCompile(`(?i)驳回|拒绝|不同意|不批准|不通过|不确认|不采纳|\b(?:reject|deny|decline)\b`)
+	reUIHeaderApprove = regexp.MustCompile(`(?i)批准|同意|确认|按此落盘|落盘|通过|采纳|写入|\b(?:approve|confirm|accept)\b`)
+
+	reUIBulletOff     = regexp.MustCompile(`(?i)^(?:关闭|否|取消|算了|放弃|暂不|暂缓|待定|搁置|观望|稍后|先不|不处理|不落盘|不执行|不写入|不启用|无|跳过|查看|预览|(?:off|false|no|none|disabled|cancel|skip|close|view|defer|deferred|hold|pending|later)\b)`)
+	reUIBulletOn      = regexp.MustCompile(`(?i)^(?:开启|是|启用|(?:on|true|yes|enabled)\b)`)
+	reUIBulletReject  = regexp.MustCompile(`(?i)^(?:驳回|拒绝|不同意|不批准|不通过|不确认|不采纳|(?:reject|rejected|deny|decline)\b)`)
+	reUIBulletApprove = regexp.MustCompile(`(?i)^(?:批准|同意|确认|通过|落盘|采纳|写入|(?:approve|approved|confirm|accept)\b)`)
+	reUILedgerKey     = regexp.MustCompile(`(?i)提案|规则|落盘|账本|写入|便签|撤回|\b(?:proposal|rule|note|record|retract|ledger)\b`)
+
+	reSpecificTargetID = regexp.MustCompile(`\b(?:prop_[0-9A-Za-z_]+|n_[0-9]{8}_[0-9A-Za-z_]+|(?:slot:)?(?:rl|int|lex|pref):[0-9A-Za-z._-]+)\b`)
+)
+
+type uiBulletKind uint8
+
+const (
+	uiNeutral uiBulletKind = iota
+	uiOff
+	uiOn
+	uiApprove
+	uiReject
+)
+
+func classifyUIBulletValue(val string, bare bool) uiBulletKind {
+	if reUIBulletOff.MatchString(val) {
+		return uiOff
+	}
+	if !bare && reUIHeaderReject.MatchString(val) && reUIHeaderApprove.MatchString(reUIHeaderReject.ReplaceAllString(val, " ")) {
+		return uiOff
+	}
+	if reUIBulletReject.MatchString(val) {
+		return uiReject
+	}
+	if reUIBulletApprove.MatchString(val) {
+		return uiApprove
+	}
+	if reUIBulletOn.MatchString(val) {
+		return uiOn
+	}
+	return uiNeutral
+}
+
+func matchesBareTarget(item string, targets []string) bool {
+	norm := normalizeShortReply(item)
+	if norm == "" {
+		return false
+	}
+	for _, tgt := range targets {
+		if nt := normalizeShortReply(tgt); nt != "" && norm == nt {
+			return true
+		}
+	}
+	return false
+}
+
+func uiActionAllowsOp(text string, targets []string, verdict string) bool {
+	body, ok := strings.CutPrefix(text, "[界面交互操作]")
+	if !ok {
+		return false
+	}
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return false
+	}
+	lines := strings.Split(body, "\n")
+	header := strings.TrimSpace(lines[0])
+	if reUIHeaderDeny.MatchString(header) {
+		return false
+	}
+	headerReject := reUIHeaderReject.MatchString(header)
+	headerApprove := reUIHeaderApprove.MatchString(reUIHeaderReject.ReplaceAllString(header, " "))
+	if headerApprove && headerReject {
+		return false
+	}
+	wantReject := verdict == "reject"
+	headerMatches := (wantReject && headerReject) || (!wantReject && headerApprove)
+	headerConflicts := (wantReject && headerApprove) || (!wantReject && headerReject)
+
+	type uiBullet struct {
+		raw, key, val string
+		bare          bool
+		kind          uiBulletKind
+	}
+	var bullets, matched []uiBullet
+	for _, rawLine := range lines[1:] {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		item := strings.TrimSpace(strings.TrimLeft(line, "-*"))
+		key, val := "", item
+		if idx := strings.IndexAny(item, ":："); idx >= 0 {
+			_, size := utf8.DecodeRuneInString(item[idx:])
+			key = strings.TrimSpace(item[:idx])
+			val = strings.TrimSpace(item[idx+size:])
+		}
+		bare := matchesBareTarget(val, targets)
+		b := uiBullet{raw: item, key: key, val: val, bare: bare, kind: classifyUIBulletValue(val, bare)}
+		bullets = append(bullets, b)
+		if textMentionsAnyTarget(item, targets) {
+			matched = append(matched, b)
+		}
+	}
+
+	if len(bullets) == 0 {
+		if !textMentionsAnyTarget(header, targets) && reSpecificTargetID.MatchString(header) {
+			return false
+		}
+		return headerMatches
+	}
+
+	if len(matched) > 0 {
+		for _, b := range matched {
+			if len(reSpecificTargetID.FindAllString(b.raw, -1)) > 1 || b.kind == uiOff || (!b.bare && reUIHeaderDeny.MatchString(b.val)) {
+				return false
+			}
+			switch b.kind {
+			case uiApprove:
+				if wantReject {
+					return false
+				}
+			case uiReject:
+				if !wantReject {
+					return false
+				}
+			case uiOn:
+				if !headerMatches {
+					return false
+				}
+			default:
+				if !(b.bare && headerMatches) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+
+	if headerConflicts || (!textMentionsAnyTarget(header, targets) && reSpecificTargetID.MatchString(header)) {
+		return false
+	}
+	hasApprove, hasReject := false, false
+	for _, b := range bullets {
+		if reSpecificTargetID.MatchString(b.raw) || b.kind == uiOff {
+			return false
+		}
+		if b.kind == uiNeutral && reUILedgerKey.MatchString(b.key) {
+			return false
+		}
+		hasApprove = hasApprove || b.kind == uiApprove
+		hasReject = hasReject || b.kind == uiReject
+	}
+	if wantReject {
+		return !hasApprove && (headerReject || hasReject)
+	}
+	return !hasReject && (headerApprove || hasApprove)
+}
 
 func parseH8CAnchorNodeAndSession(anchor string) (nodeName, sessionKey string) {
 	if !strings.HasPrefix(anchor, "h8c://") {
@@ -106,7 +269,9 @@ func authorize(op outbox.Op, p queuedRecord, prior []envelope.CleanedMessage, ke
 		quote := strings.TrimSpace(p.HumanQuote)
 		unquotedNote := op.Kind == outbox.KindNote && p.StatusTag != "" && p.StatusTag != "decided" && quote == ""
 		short := !unquotedNote && utf8.RuneCountInString(text) < 12
+		uiAction := !crossedCallback && !unquotedNote && quote == "" && op.BoundCaller() && op.Caller.PersonaMode != "worker" && strings.HasPrefix(text, "[界面交互操作]")
 		var prev *envelope.CleanedMessage
+		dualAnchor := short
 		if crossedCallback {
 			if op.Caller != nil && op.Caller.PersonaMode == "worker" {
 				return op, denied
@@ -119,6 +284,25 @@ func authorize(op outbox.Op, p queuedRecord, prior []envelope.CleanedMessage, ke
 					return op, denied
 				}
 			}
+		} else if uiAction {
+			if !uiActionAllowsOp(text, targets, p.Verdict) {
+				return op, denied
+			}
+			prev = previousProposal(prior[:i])
+			if prev != nil && prev.Raw.Truncated {
+				return op, pendingSource
+			}
+			target := textMentionsAnyTarget(text, targets)
+			if !target && prev != nil && prev.Raw.Anchor != "" {
+				target = textMentionsAnyTarget(prev.CleanText, targets) || assistantCallsMentionAnyTarget(prev.Raw.Calls, targets)
+			}
+			if !target && prev != nil && prev.Raw.Anchor != "" && (prev.Raw.CallsDropped != 0 || slices.ContainsFunc(prev.Raw.Calls, func(call source.ToolCall) bool { return call.Truncated })) {
+				return op, pendingSource
+			}
+			if !target {
+				return op, denied
+			}
+			dualAnchor = true
 		} else if short {
 			prev = previousProposal(prior[:i])
 			if prev == nil || prev.Raw.Anchor == "" {
@@ -127,13 +311,17 @@ func authorize(op outbox.Op, p queuedRecord, prior []envelope.CleanedMessage, ke
 			if prev.Raw.Truncated {
 				return op, pendingSource
 			}
-			target := textMentionsAnyTarget(prev.CleanText, targets) || quote != "" && assistantCallsMentionAnyTarget(prev.Raw.Calls, targets)
+			target := textMentionsAnyTarget(prev.CleanText, targets) || assistantCallsMentionAnyTarget(prev.Raw.Calls, targets)
 			if !target && (prev.Raw.CallsDropped != 0 || slices.ContainsFunc(prev.Raw.Calls, func(call source.ToolCall) bool { return call.Truncated })) {
 				return op, pendingSource
 			}
 			if quote == "" {
-				// An unquoted short reply needs a clear confirmation in a known session.
-				if !op.BoundCaller() || !target || !reUltraShortDecision.MatchString(text) || strings.HasPrefix(text, "算了") || strings.HasPrefix(text, "驳回") && p.Verdict != "reject" {
+				// An unquoted short reply needs an unambiguous direction-matched decision in a known session.
+				ok := reShortApprove.MatchString(text)
+				if p.Verdict == "reject" {
+					ok = reShortReject.MatchString(text)
+				}
+				if !op.BoundCaller() || !target || !ok {
 					return op, denied
 				}
 			} else if normalizeShortReply(quote) == "" || normalizeShortReply(quote) != normalizeShortReply(text) || !target {
@@ -149,7 +337,7 @@ func authorize(op outbox.Op, p queuedRecord, prior []envelope.CleanedMessage, ke
 		} else if !unquotedNote {
 			return op, denied
 		}
-		result, err := rewriteMCPOpAnchors(op, cm, prev, short, key, cfg)
+		result, err := rewriteMCPOpAnchors(op, cm, prev, dualAnchor, key, cfg)
 		if err != nil {
 			return op, "invalid_record"
 		}

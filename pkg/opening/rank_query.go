@@ -15,21 +15,28 @@ import (
 const maxIntentRunes = 4096
 
 var (
-	reWrapperBlocks = regexp.MustCompile(`(?is)<(?:spine_context|spine_turn_recall|SYSTEM_MESSAGE|turn_presence|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b[^>]*>.*?</(?:spine_context|spine_turn_recall|SYSTEM_MESSAGE|turn_presence|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>`)
-	reSysMsgIntro   = regexp.MustCompile(`(?im)^\s*The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*\n?`)
-	reUserReqTag    = regexp.MustCompile(`(?i)</?USER_REQUEST\b[^>]*>`)
-	reUIEchoBlock   = regexp.MustCompile(`(?m)^\[界面交互(?:调整|操作)\][^\r\n]*(?:\r?\n|$)(?:[ \t]*-[ \t]+[^\r\n]*(?:\r?\n|$))*`)
-	reCodeExt       = regexp.MustCompile(`(?i)\.(?:go|ts|tsx|js|cjs|mjs|py|rs|sh|sql|json|jsonl|toml|ya?ml|md|swift|db|lock|proto|css|html|c|cc|cpp|h|hpp)$`)
+	reWrapperBlocks        = regexp.MustCompile(`(?is)<(?:spine_context|spine_turn_recall|SYSTEM_MESSAGE|turn_presence|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)\b[^>]*>.*?</(?:spine_context|spine_turn_recall|SYSTEM_MESSAGE|turn_presence|ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>`)
+	reSyntheticXMLBlocks   = regexp.MustCompile(`(?is)<(?:[a-z][a-z0-9_-]*_)?fold_opening\b[^>]*>.*?</(?:[a-z][a-z0-9_-]*_)?fold_opening>|<(?:[a-z][a-z0-9_-]*_)?participated_inbox\b[^>]*>.*?</(?:[a-z][a-z0-9_-]*_)?participated_inbox>|<(?:[a-z][a-z0-9_-]*_)?adapter_delta\b[^>]*>.*?</(?:[a-z][a-z0-9_-]*_)?adapter_delta>`)
+	reOrphanSyntheticClose = regexp.MustCompile(`(?i)</((?:[a-z][a-z0-9_-]*_)?(?:fold_opening|participated_inbox|adapter_delta))>`)
+	reSysMsgIntro          = regexp.MustCompile(`(?im)^\s*The following is a <SYSTEM_MESSAGE> not actually sent by the user\.[^\n]*\n?`)
+	reUserReqTag           = regexp.MustCompile(`(?i)</?USER_REQUEST\b[^>]*>`)
+	reInboundMsgTag        = regexp.MustCompile(`(?is)<inbound_message\b[^>]*/\s*>`)
+	reVoiceModeHint        = regexp.MustCompile(`(?i)\[Voice Mode active:[^\r\n\]]*\]`)
+	reSyntheticWakeupHead  = regexp.MustCompile(`(?i)^\[(?:Voice Prewarm Standby\]|Bus Wakeup\b|来自\s+system:)`)
+	reUIEchoBlock          = regexp.MustCompile(`(?m)^\[界面交互(?:调整|操作)\][^\r\n]*(?:\r?\n|$)(?:[ \t]*-[ \t]+[^\r\n]*(?:\r?\n|$))*`)
+	reCodeExt              = regexp.MustCompile(`(?i)\.(?:go|ts|tsx|js|cjs|mjs|py|rs|sh|sql|json|jsonl|toml|ya?ml|md|swift|db|lock|proto|css|html|c|cc|cpp|h|hpp)$`)
 )
 
-// CleanIntentText strips XML/system hook wrappers, UI control echo sections, unwraps
-// <USER_REQUEST>, and truncates clean intent text to at most 4,096 runes.
+// CleanIntentText strips XML/system hook wrappers, runtime synthetic wakeup blocks,
+// voice-mode hint brackets, UI control echo sections, unwraps <USER_REQUEST>,
+// and truncates clean intent text to at most 4,096 runes.
 func CleanIntentText(raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return ""
 	}
 	s := reSysMsgIntro.ReplaceAllString(raw, "")
 	s = reWrapperBlocks.ReplaceAllString(s, "\n")
+	s = reSyntheticXMLBlocks.ReplaceAllString(s, "\n")
 	// If a 16 KB transcript tail cut into the middle of an injected context block,
 	// drop everything up to and including the orphaned closing tag.
 	for _, closing := range []string{"</spine_context>", "</spine_turn_recall>", "</SYSTEM_MESSAGE>"} {
@@ -40,10 +47,27 @@ func CleanIntentText(raw string) string {
 			}
 		}
 	}
+	for offset := 0; offset < len(s); {
+		loc := reOrphanSyntheticClose.FindStringSubmatchIndex(s[offset:])
+		if loc == nil {
+			break
+		}
+		matchStart := offset + loc[0]
+		matchEnd := offset + loc[1]
+		tagName := strings.ToLower(s[offset+loc[2] : offset+loc[3]])
+		if !strings.Contains(strings.ToLower(s[:matchStart]), "<"+tagName) {
+			s = s[matchEnd:]
+			offset = 0
+			continue
+		}
+		offset = matchEnd
+	}
 	s = reUserReqTag.ReplaceAllString(s, "\n")
+	s = reInboundMsgTag.ReplaceAllString(s, "\n")
+	s = reVoiceModeHint.ReplaceAllString(s, " ")
 	s = reUIEchoBlock.ReplaceAllString(s, "\n")
 	s = strings.TrimSpace(s)
-	if s == "" {
+	if s == "" || reSyntheticWakeupHead.MatchString(s) {
 		return ""
 	}
 	return truncateRunes(s, maxIntentRunes)

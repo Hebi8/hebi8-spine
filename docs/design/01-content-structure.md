@@ -208,7 +208,7 @@ Go 写入层通用格式与按协议分流强校验正则（全部采用 Go 标�
 ### 1. 两层平面划分与写连接强制纪律
 
 全部 **14 张标准表（0 张虚表）**显式划分为两层平面，上层只读包严格隔离内部实现：
-- **A. 只读快照契约平面（10 张）**：`meta`、`core_files`、`slot_rules`、`open_works`、`trunk_nodes`、`event_notes`、`marks`、`threads`、`proposals`、`processed_ops`——构成 `pkg/spine` 与 `pkg/opening` 的稳定只读契约；
+- **A. 只读快照契约平面（10 张）**：`meta`、`core_files`、`slot_rules`、`open_works`、`trunk_nodes`、`event_notes`、`marks`、`threads`、`proposals`、`processed_ops`——构成 `pkg/spine` 与 `pkg/opening` 的稳定只读契约（导出临时 `snapshot.db` 在 `VACUUM` 前会物理清理 `trunk_nodes` 中已 `superseded_by` 取代的废弃中间节点并重建 `trunk_nodes_no_delete` 触发器，保留 `folded_into` 叶子行供 `h8s recall` 检索，权威主库 `spine.db` 保持全量不可删）；
 - **B. 编译器内部账本平面（4 张）**：`core_diffs`、`session_bindings`、`episodes`、`tombstones`——纯属 Hub 编译内部状态，`pkg/spine` 只读接口不向外暴露其内部耦合。
 
 **Go 写连接强制纪律（防触发器旁路与迁移漏列）**：
