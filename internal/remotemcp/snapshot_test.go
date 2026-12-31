@@ -257,3 +257,21 @@ func TestRemoteOpeningTiers(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestOpenDefaultScopeVisibility(t *testing.T) {
+	t.Parallel()
+	f := setup(t)
+	f.publish(t, snapshot(t, 72))
+	f.cfg.ScopeVisibility = map[string][]string{"workspace:general": {"work"}}
+	client := f.registerClient(t, "none")
+	all := bearer(f.authorize(t, client, "all").Access)
+
+	denied := f.request(t, "POST", "/mcp", toolBody("h8s_open", `{"domain":"life"}`), all, 200).Body.String()
+	if !strings.Contains(denied, `"isError":true`) || !strings.Contains(denied, "domain not visible in this scope") {
+		t.Fatalf("expected life domain denied under restricted workspace:general, got %s", denied)
+	}
+	allowed := f.request(t, "POST", "/mcp", toolBody("h8s_open", `{"domain":"work"}`), all, 200).Body.String()
+	if strings.Contains(allowed, `"isError":true`) || !strings.Contains(allowed, "work-memo-72") {
+		t.Fatalf("expected work domain allowed under restricted workspace:general, got %s", allowed)
+	}
+}

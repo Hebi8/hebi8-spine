@@ -89,6 +89,9 @@ func (s *server) callSnapshot(ctx context.Context, bound, name string, args argu
 		domain = bound
 	}
 	scope := strings.TrimSpace(args.Scope)
+	if name == "h8s_open" && scope == "" {
+		scope = "workspace:general"
+	}
 	if domain != "" && !s.cfg.IsDomainVisible(scope, domain) {
 		return nil, errors.New("domain not visible in this scope")
 	}
@@ -103,9 +106,6 @@ func (s *server) callSnapshot(ctx context.Context, bound, name string, args argu
 			res.Marks = []spine.Mark{}
 		}
 		return res, nil
-	}
-	if scope == "" {
-		scope = "workspace:general"
 	}
 	if args.Mode != "" && args.Mode != "interactive" && args.Mode != "worker" {
 		return nil, errors.New("invalid opening mode")

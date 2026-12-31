@@ -84,11 +84,11 @@ func newServer(opts Options) (*server, error) {
 	if err != nil {
 		return nil, err
 	}
-	auth, err := openAuthorization(opts.StateDir, issuer)
+	cfg := config.DefaultConfig(config.ProfileCompanion)
+	auth, err := openAuthorization(opts.StateDir, issuer, cfg.Domains)
 	if err != nil {
 		return nil, err
 	}
-	cfg := config.DefaultConfig(config.ProfileCompanion)
 	s := &server{
 		issuer: issuer, version: buildinfo.IntegrationVersion(opts.Version), cfg: cfg,
 		snapshotPath: path, reader: spine.NewSnapshotReader(path, cfg), auth: auth,
@@ -108,6 +108,7 @@ func newServer(opts Options) (*server, error) {
 	s.mux.HandleFunc("GET /oauth/passkey", s.passkeySetupPage)
 	s.mux.HandleFunc("POST /oauth/passkey", auth.registerPasskey)
 	s.mux.HandleFunc("POST /oauth/token", auth.token)
+	s.mux.HandleFunc("POST /oauth/revoke", s.revoke)
 	s.mux.HandleFunc("/mcp", s.mcp)
 	s.mux.HandleFunc("/mcp/{$}", s.mcp)
 	return s, nil
@@ -118,7 +119,7 @@ func isCORSEndpoint(path string) bool {
 	case "/mcp", "/mcp/",
 		"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
 		"/.well-known/oauth-authorization-server", "/.well-known/oauth-authorization-server/mcp",
-		"/oauth/register", "/oauth/token":
+		"/oauth/register", "/oauth/token", "/oauth/revoke":
 		return true
 	default:
 		return false
@@ -185,6 +186,7 @@ func (s *server) authorizationMetadata(w http.ResponseWriter, _ *http.Request) {
 	respond(w, 200, map[string]any{
 		"issuer": s.issuer, "authorization_endpoint": s.issuer + "/oauth/authorize",
 		"token_endpoint": s.issuer + "/oauth/token", "registration_endpoint": s.issuer + "/oauth/register",
+		"revocation_endpoint":      s.issuer + "/oauth/revoke",
 		"response_types_supported": []string{"code"}, "grant_types_supported": []string{"authorization_code", "refresh_token"},
 		"code_challenge_methods_supported": []string{"S256"}, "scopes_supported": []string{"mcp:read"},
 		"token_endpoint_auth_methods_supported": []string{"none", "client_secret_post", "client_secret_basic"},

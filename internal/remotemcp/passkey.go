@@ -132,7 +132,7 @@ func (s *server) passkeySetupPage(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
 	w.Header().Set("X-Frame-Options", "DENY")
 	challenge := randomToken()
-	now := time.Now()
+	now := a.now()
 	a.mu.Lock()
 	if a.regChallenges == nil {
 		a.regChallenges = make(map[string]time.Time)
@@ -187,24 +187,24 @@ func (a *authorization) registerPasskey(w http.ResponseWriter, r *http.Request) 
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	now := time.Now()
+	now := a.now()
 	exp, ok := a.regChallenges[cookie.Value]
 	if !ok || !now.Before(exp) {
 		oauthError(w, 403, "invalid_request")
 		return
 	}
-	if now.Before(a.nextAttempt) {
-		w.Header().Set("Retry-After", strconv.Itoa(int(a.nextAttempt.Sub(now).Seconds())+1))
+	bucket := remoteBucket(r, cookie.Value)
+	if wait, ok := a.checkAuthBackoff(bucket, now); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
 		oauthError(w, 429, "slow_down")
 		return
 	}
 	if !verifies(strings.TrimSpace(req.AdminKey), a.adminHash) {
-		a.nextAttempt = now.Add(time.Second << min(a.failures, 5))
-		a.failures++
+		a.recordAuthFailure(bucket, now)
 		oauthError(w, 403, "access_denied")
 		return
 	}
-	a.failures = 0
+	a.clearAuthFailure(bucket)
 	clientData, err := decodeB64URL(req.ClientData)
 	if err != nil {
 		oauthError(w, 400, "invalid_request")

@@ -3,6 +3,7 @@ package remotemcp
 import (
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"html/template"
 	"maps"
 	"net/http"
@@ -57,7 +58,7 @@ func (a *authorization) register(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	now := time.Now()
+	now := a.now()
 	c := client{ID: randomToken(), Name: req.Name, Redirects: req.Redirects, Method: req.Method}
 	result := map[string]any{
 		"client_id": c.ID, "client_id_issued_at": now.Unix(), "client_name": c.Name, "redirect_uris": c.Redirects,
@@ -100,7 +101,7 @@ func (s *server) start(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, 400, "invalid_request")
 		return
 	}
-	now := time.Now()
+	now := a.now()
 	form := approval{clientID: q.Get("client_id"), redirect: q.Get("redirect_uri"), state: q.Get("state"),
 		challenge: q.Get("code_challenge"), until: now.Add(10 * time.Minute)}
 	csrf := randomToken()
@@ -151,7 +152,7 @@ func (a *authorization) approve(w http.ResponseWriter, r *http.Request) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	now := time.Now()
+	now := a.now()
 	// The browser chooses the domain. All OAuth parameters are bound to
 	// the validated GET, never reconstructed from mutable hidden fields.
 	form, ok := a.forms[cookie.Value]
@@ -161,16 +162,15 @@ func (a *authorization) approve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	form.domain = r.PostForm.Get("domain")
-	switch form.domain {
-	case "":
+	if form.domain == "" {
 		form.domain = "all"
-	case "all", "work", "life":
-	default:
+	} else if form.domain != "all" && !slices.Contains(a.domains, form.domain) {
 		oauthError(w, 400, "invalid_request")
 		return
 	}
-	if now.Before(a.nextAttempt) {
-		w.Header().Set("Retry-After", strconv.Itoa(int(a.nextAttempt.Sub(now).Seconds())+1))
+	bucket := remoteBucket(r, cookie.Value)
+	if wait, ok := a.checkAuthBackoff(bucket, now); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
 		oauthError(w, 429, "slow_down")
 		return
 	}
@@ -187,12 +187,11 @@ func (a *authorization) approve(w http.ResponseWriter, r *http.Request) {
 		approved = verifies(strings.TrimSpace(r.PostForm.Get("admin_key")), a.adminHash)
 	}
 	if !approved {
-		a.nextAttempt = now.Add(time.Second << min(a.failures, 5))
-		a.failures++
+		a.recordAuthFailure(bucket, now)
 		oauthError(w, 403, "access_denied")
 		return
 	}
-	a.failures = 0
+	a.clearAuthFailure(bucket)
 	delete(a.forms, cookie.Value)
 	code := randomToken()
 	form.until = now.Add(2 * time.Minute)
@@ -242,7 +241,7 @@ func (a *authorization) token(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, 400, "invalid_target")
 		return
 	}
-	now := time.Now()
+	now := a.now()
 	var g grant
 	var previous, code, keepRefresh string
 	switch f.Get("grant_type") {
@@ -255,7 +254,8 @@ func (a *authorization) token(w http.ResponseWriter, r *http.Request) {
 			oauthError(w, 400, "invalid_grant")
 			return
 		}
-		g = grant{Subject: randomToken(), ClientID: c.ID, Domain: form.domain}
+		subject := randomToken()
+		g = grant{Subject: subject, ClientID: c.ID, Domain: form.domain, Epoch: a.subjectEpoch(subject), Created: now.Unix()}
 	case "refresh_token":
 		var err error
 		incoming := f.Get("refresh_token")
@@ -273,14 +273,76 @@ func (a *authorization) token(w http.ResponseWriter, r *http.Request) {
 		oauthError(w, 400, "unsupported_grant_type")
 		return
 	}
-	access, refresh, err := a.issue(g, previous, keepRefresh, now)
+	access, refresh, expiresIn, err := a.issue(g, previous, keepRefresh, now)
+	if errors.Is(err, errGrantExpired) {
+		oauthError(w, 400, "invalid_grant")
+		return
+	}
 	if err != nil {
 		oauthError(w, 500, "server_error")
 		return
 	}
 	delete(a.codes, code)
 	respond(w, 200, map[string]any{
-		"access_token": access, "token_type": "Bearer", "expires_in": int(accessLife.Seconds()),
+		"access_token": access, "token_type": "Bearer", "expires_in": expiresIn,
 		"refresh_token": refresh, "scope": "mcp:read",
 	})
+}
+
+func (s *server) revoke(w http.ResponseWriter, r *http.Request) {
+	if r.ParseForm() != nil {
+		oauthError(w, 400, "invalid_request")
+		return
+	}
+	a := s.auth
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.now()
+	subjects := make(map[string]bool)
+	if r.PostForm.Has("admin_key") {
+		bucket := remoteBucket(r, "")
+		if wait, ok := a.checkAuthBackoff(bucket, now); !ok {
+			w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+			oauthError(w, 429, "slow_down")
+			return
+		}
+		if !verifies(strings.TrimSpace(r.PostForm.Get("admin_key")), a.adminHash) {
+			a.recordAuthFailure(bucket, now)
+			oauthError(w, 403, "access_denied")
+			return
+		}
+		a.clearAuthFailure(bucket)
+		if subj := strings.TrimSpace(r.PostForm.Get("subject")); subj != "" {
+			subjects[subj] = true
+		}
+		if cid := strings.TrimSpace(r.PostForm.Get("client_id")); cid != "" {
+			for _, g := range a.state.Grants {
+				if g.ClientID == cid {
+					subjects[g.Subject] = true
+				}
+			}
+		}
+		for subj := range a.findTokenSubjects("", strings.TrimSpace(r.PostForm.Get("token")), now) {
+			subjects[subj] = true
+		}
+		n, err := a.revokeSubjects(subjects)
+		if err != nil {
+			oauthError(w, 500, "server_error")
+			return
+		}
+		respond(w, 200, map[string]any{"ok": true, "revoked_subjects": n})
+		return
+	}
+	c, ok := a.authenticateClient(r)
+	if !ok {
+		w.Header().Set("WWW-Authenticate", `Basic realm="mcp"`)
+		oauthError(w, 401, "invalid_client")
+		return
+	}
+	subjects = a.findTokenSubjects(c.ID, strings.TrimSpace(r.PostForm.Get("token")), now)
+	if _, err := a.revokeSubjects(subjects); err != nil {
+		oauthError(w, 500, "server_error")
+		return
+	}
+	respond(w, 200, map[string]any{})
 }
