@@ -680,6 +680,10 @@ func TestDeterministicRankerGenericFilenameGate(t *testing.T) {
 	cands := []opening.RankCandidate{
 		{ID: "n_cfg_bar", Kind: "note", Title: "cmd/bar/config.go defaults", Body: "tuned timeout in cmd/bar/config.go and updated README.md", Timestamp: nowMs - 86400000*2},
 		{ID: "n_cfg_foo", Kind: "note", Title: "internal/foo/config.go schema", Body: "migrated loader inside internal/foo/config.go", Timestamp: nowMs - 86400000*3},
+		{ID: "n_cfg_json", Kind: "note", Title: "config.json fields", Body: "updated defaults in config.json and settings.json and default.json", Timestamp: nowMs - 86400000*3},
+		{ID: "n_cfg_misc", Kind: "note", Title: "schema.json manifest.json", Body: "synced config.yaml config.yml config.toml", Timestamp: nowMs - 86400000*3},
+		{ID: "n_tibo", Kind: "note", Title: "Authority snapshot", Body: "exported tibo-authority-live.json for replay check", Timestamp: nowMs - 86400000*4},
+		{ID: "n_rank_query", Kind: "note", Title: "Query parsing", Body: "updated genericFileBasenames in pkg/opening/rank_query.go", Timestamp: nowMs - 86400000*4},
 		{ID: "n_main", Kind: "note", Title: "cmd/other/main.go entrypoint", Body: "wired flags in main.go and Makefile", Timestamp: nowMs - 86400000*4},
 		{ID: "n_srv_beta", Kind: "note", Title: "cmd/beta/server.go listener", Body: "graceful shutdown in server.go and go.mod", Timestamp: nowMs - 86400000*5},
 		{ID: "n_idx_tsx", Kind: "note", Title: "web/src/index.tsx layout", Body: "updated root render in index.tsx", Timestamp: nowMs - 86400000*5},
@@ -700,6 +704,14 @@ func TestDeterministicRankerGenericFilenameGate(t *testing.T) {
 	}{
 		// Bare generic filenames must NOT trigger HighConfidenceHit (including vs mark:mech:config).
 		{name: "bare_config_go", query: "check config.go", wantHit: false},
+		{name: "bare_config_json_zh", query: "config.json 里面加个字段怎么写", wantHit: false},
+		{name: "bare_settings_json_zh", query: "settings.json 怎么配", wantHit: false},
+		{name: "bare_default_json", query: "edit default.json", wantHit: false},
+		{name: "bare_schema_json", query: "check schema.json", wantHit: false},
+		{name: "bare_manifest_json", query: "update manifest.json", wantHit: false},
+		{name: "bare_config_yaml", query: "edit config.yaml", wantHit: false},
+		{name: "bare_config_yml", query: "edit config.yml", wantHit: false},
+		{name: "bare_config_toml", query: "edit config.toml", wantHit: false},
 		{name: "bare_main_go", query: "inspect main.go", wantHit: false},
 		{name: "bare_server_go", query: "update server.go", wantHit: false},
 		{name: "bare_readme_md", query: "edit README.md", wantHit: false},
@@ -719,6 +731,8 @@ func TestDeterministicRankerGenericFilenameGate(t *testing.T) {
 		{name: "distinctive_cross_dir_basename_turn_recall", query: "check cmd/tool/turn_recall.go", wantID: "n_turn", wantHit: true},
 		{name: "distinctive_bare_dag_orchestrator", query: "check dag_orchestrator.go", wantID: "n_dag", wantHit: true},
 		{name: "distinctive_bare_swift", query: "check PersonalPreVadVDSP.swift", wantID: "n_swift", wantHit: true},
+		{name: "distinctive_bare_tibo_json", query: "check tibo-authority-live.json", wantID: "n_tibo", wantHit: true},
+		{name: "distinctive_bare_rank_query_go", query: "check rank_query.go", wantID: "n_rank_query", wantHit: true},
 		{name: "qualified_distinctive_basename", query: "inspect pkg/opening/rank.go", wantID: "n_rank", wantHit: true},
 	}
 

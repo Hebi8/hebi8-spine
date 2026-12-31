@@ -727,6 +727,9 @@ var genericFileBasenames = map[string]bool{
 	"claude.md": true, "focus.md": true, "makefile": true, "dockerfile": true,
 	"go.mod": true, "go.sum": true, "go.work": true, "package.json": true,
 	"tsconfig.json": true, "cargo.toml": true,
+	"config.json": true, "settings.json": true, "default.json": true,
+	"schema.json": true, "manifest.json": true,
+	"config.yaml": true, "config.yml": true, "config.toml": true,
 }
 
 var englishStopwords = map[string]bool{
