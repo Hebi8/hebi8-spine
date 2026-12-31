@@ -780,10 +780,19 @@ func TestOffRevocationAndPerGenerationClosingReceipts(t *testing.T) {
 			if err != nil || len(ops) != 3 {
 				t.Fatalf("expected 3 pending ops, got %d err=%v", len(ops), err)
 			}
+			closingSeen := map[string]bool{}
 			for i, op := range ops {
-				if !op.BoundCaller() || op.Caller.Generation != i || !seen[op.ClosingID()] {
+				cid := op.ClosingID()
+				if !op.BoundCaller() || !seen[cid] || closingSeen[cid] {
 					t.Fatalf("op %d: %+v", i, op)
 				}
+				if (!syncEach || i < 2) && op.Caller.Generation != i {
+					t.Fatalf("op %d generation=%d want %d", i, op.Caller.Generation, i)
+				}
+				if syncEach && i == 2 && op.Caller.BindNonce == "" {
+					t.Fatalf("op %d missing bind_nonce after cache+outbox eviction: %+v", i, op.Caller)
+				}
+				closingSeen[cid] = true
 			}
 		})
 	}

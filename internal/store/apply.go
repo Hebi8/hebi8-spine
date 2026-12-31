@@ -366,6 +366,22 @@ WHERE node_id = ? AND session_key = ?;`, p.NodeID, p.SessionKey).Scan(
 		return false, err
 	}
 
+	if p.PersonaMode == "off" && p.BoundAt > 0 && p.NodeID != "" && p.SessionKey != "" {
+		metaKey := "session_off_at:" + p.NodeID + ":" + p.SessionKey
+		var curVal string
+		mErr := tx.QueryRowContext(ctx, `SELECT v FROM meta WHERE k = ?`, metaKey).Scan(&curVal)
+		var curAt int64
+		if mErr == nil {
+			fmt.Sscanf(curVal, "%d", &curAt)
+		} else if !errors.Is(mErr, sql.ErrNoRows) {
+			return false, mErr
+		}
+		if p.BoundAt > curAt {
+			if err := SetMeta(ctx, tx, metaKey, fmt.Sprintf("%d", p.BoundAt)); err != nil {
+				return false, err
+			}
+		}
+	}
 	if prevExists {
 		// Stale out-of-order session_bind did not update stored binding; never trigger late correction or redaction.
 		if p.BoundAt < prevBoundAt || p.BoundAt == prevBoundAt && prevMode == "off" {

@@ -321,14 +321,16 @@ func runLocalSync(ctx context.Context, paths config.Paths, cfg *config.Config, n
 		return Result{}, err
 	}
 
-	_ = WriteState(paths.SyncStateFile(), SyncState{
+	if err := WriteState(paths.SyncStateFile(), SyncState{
 		SchemaVersion:   snapMeta.SchemaVersion,
 		Epoch:           snapMeta.Epoch,
 		Rev:             snapMeta.Rev,
 		SHA256:          snapMeta.SHA256,
 		LastSyncedAt:    nowMs,
 		LastAttemptedAt: nowMs,
-	})
+	}); err != nil {
+		return Result{}, fmt.Errorf("persist sync state: %w", err)
+	}
 
 	return Result{
 		Transport:   config.SyncTransportLocal,

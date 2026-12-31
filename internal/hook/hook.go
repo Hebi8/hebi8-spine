@@ -193,6 +193,7 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 	}
 
 	fallbackRecent := outbox.RecentSession{
+		BindNonce:     previous.BindNonce,
 		NodeID:        node.NodeID,
 		NodeName:      node.NodeName,
 		SessionKey:    sessionKey,
@@ -225,13 +226,45 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 	// Epoch Beat 1: SessionStart / SubagentStart
 	// ------------------------------------------------------------------------
 	var generation int
+	var activeNonce string
+	var storedNonce string
 	if sessionKey != "" {
 		var exists bool
 		generation, exists, err = bindingGeneration(ctx, reader, node.NodeID, sessionKey, personaMode, previous)
 		if err != nil {
 			return out, err
 		}
-		bindOpID := outbox.BindingID(node.NodeID, sessionKey, personaMode, generation)
+		var outboxGen int
+		var closedOff bool
+		activeNonce, outboxGen, closedOff, err = recoverActiveBindNonce(ctx, reader, paths.OutboxFile(), node.NodeID, sessionKey, previous)
+		if err != nil {
+			return out, err
+		}
+		if closedOff && personaMode != "off" {
+			if outboxGen >= generation {
+				generation = outboxGen + 1
+			}
+		} else if outboxGen > generation {
+			generation = outboxGen
+		}
+		if personaMode != "off" && previous.SessionKey == sessionKey && previous.PersonaMode == "off" && previous.BindNonce != "" && previous.Generation >= generation {
+			generation = previous.Generation + 1
+		}
+		if personaMode != "off" {
+			if closedOff || activeNonce == "" {
+				activeNonce = outbox.NewBindNonce()
+			}
+		} else if activeNonce == "" && previous.SessionKey == sessionKey && previous.BindNonce != "" {
+			activeNonce = previous.BindNonce
+		}
+		storedNonce = activeNonce
+		bindOpID := outbox.BindingIDWithNonce(node.NodeID, sessionKey, personaMode, generation, activeNonce)
+		if activeNonce != "" {
+			exists, err = reader.HasOpIDLockFree(ctx, bindOpID)
+			if err != nil {
+				return out, err
+			}
+		}
 		// Route changes within the same active period do not invalidate
 		// earlier pending writes. Only the matching off receipt does.
 		if exists && personaMode != "off" && paths.CacheDir != "" &&
@@ -243,6 +276,7 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 		if !exists {
 			payload, err := outbox.MarshalPayload(outbox.SessionBindPayload{
 				Generation:    generation,
+				BindNonce:     activeNonce,
 				NodeID:        node.NodeID,
 				NodeName:      node.NodeName,
 				SessionKey:    sessionKey,
@@ -285,6 +319,7 @@ func Run(ctx context.Context, paths config.Paths, cfg *config.Config, reader *sp
 		}
 		_ = outbox.UpsertRecentSession(paths.RecentSessionsLock(), paths.RecentSessionsFile(), outbox.RecentSession{
 			Generation:       generation,
+			BindNonce:        storedNonce,
 			NodeID:           node.NodeID,
 			NodeName:         node.NodeName,
 			SessionKey:       sessionKey,
@@ -544,6 +579,61 @@ func bindingGeneration(ctx context.Context, r *spine.Reader, node, key, mode str
 		}
 	}
 	return g, false, nil
+}
+
+// recoverActiveBindNonce returns the active binding nonce (if any), its generation,
+// and whether the latest observed epoch for this session is already closed ("off").
+// Reads recent_sessions.json first, falling back to unpruned session_bind and bound MCP ops in outbox.jsonl.
+func recoverActiveBindNonce(ctx context.Context, reader *spine.Reader, outboxPath, nodeID, sessionKey string, prev outbox.RecentSession) (string, int, bool, error) {
+	checkOpen := func(nonce string, gen int) (string, int, bool, error) {
+		if nonce == "" {
+			return "", gen, false, nil
+		}
+		closed, err := reader.HasOpIDLockFree(ctx, outbox.BindingIDWithNonce(nodeID, sessionKey, "off", gen, nonce))
+		if err != nil {
+			return "", 0, false, err
+		}
+		if closed {
+			return nonce, gen, true, nil
+		}
+		return nonce, gen, false, nil
+	}
+	if prev.SessionKey == sessionKey && prev.PersonaMode != "off" && prev.BindNonce != "" {
+		return checkOpen(prev.BindNonce, prev.Generation)
+	}
+	ops, err := outbox.ReadAll(outboxPath)
+	if err != nil {
+		return "", 0, false, nil
+	}
+	var candNonce string
+	var candGen int
+	var candTs int64
+	var candOff, found bool
+	consider := func(ts int64, gen int, nonce string, isOff bool) {
+		if !found || ts > candTs || (ts == candTs && (isOff || !candOff)) {
+			candTs, candGen, candNonce, candOff, found = ts, gen, nonce, isOff, true
+		}
+	}
+	for _, op := range ops {
+		switch {
+		case op.Origin == outbox.OriginHook && op.Kind == outbox.KindSessionBind:
+			var p outbox.SessionBindPayload
+			if json.Unmarshal(op.Payload, &p) == nil && p.NodeID == nodeID && p.SessionKey == sessionKey {
+				consider(p.BoundAt, p.Generation, strings.TrimSpace(p.BindNonce), p.PersonaMode == "off")
+			}
+		case op.Origin == outbox.OriginMCP && op.NodeID == nodeID && op.SessionKey == sessionKey && op.Caller != nil:
+			if n := strings.TrimSpace(op.Caller.BindNonce); n != "" {
+				consider(op.CreatedAt, op.Caller.Generation, n, false)
+			}
+		}
+	}
+	if !found {
+		return "", 0, false, nil
+	}
+	if candOff {
+		return candNonce, candGen, true, nil
+	}
+	return checkOpen(candNonce, candGen)
 }
 
 func resolveHookCwd(cwdFlag string, env StdinEnvelope, getenv func(string) string) string {

@@ -52,7 +52,7 @@ func (s *Server) localBindings() (map[string]outbox.RecentSession, error) {
 		}
 		var p outbox.SessionBindPayload
 		if json.Unmarshal(op.Payload, &p) == nil {
-			add(outbox.RecentSession{Generation: p.Generation, NodeID: p.NodeID, SessionKey: p.SessionKey, HostSessionID: p.HostSessionID,
+			add(outbox.RecentSession{Generation: p.Generation, BindNonce: p.BindNonce, NodeID: p.NodeID, SessionKey: p.SessionKey, HostSessionID: p.HostSessionID,
 				Scope: p.Scope, Domain: p.Domain, PersonaMode: p.PersonaMode, BoundAt: p.BoundAt})
 		}
 	}
@@ -252,7 +252,8 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 	}
 	if closed := s.closed; closed != nil {
 		// Dropping a cache entry cannot reopen an explicitly closed caller.
-		if b.SessionKey != closed.SessionKey || b.Generation <= closed.Generation ||
+		sameEpoch := b.Generation <= closed.Generation && (b.BindNonce == "" || b.BindNonce == closed.BindNonce)
+		if b.SessionKey != closed.SessionKey || sameEpoch ||
 			b.InstanceID != closed.InstanceID || b.HostSessionID != closed.HostSessionID {
 			return c, errOff
 		}
@@ -321,6 +322,7 @@ func (s *Server) resolveCaller(nowMs int64) (caller, error) {
 		c.key = b.SessionKey
 		c.HookBound = true
 		c.Generation = b.Generation
+		c.BindNonce = b.BindNonce
 		c.Scope = b.Scope
 		c.Domain = b.Domain
 		c.PersonaMode = b.PersonaMode

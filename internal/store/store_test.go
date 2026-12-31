@@ -812,3 +812,34 @@ func TestExportSnapshotPrunesSupersededTrunkAndKeepsTriggers(t *testing.T) {
 		t.Fatal("snapshot trunk_nodes_no_delete trigger must still block DELETE")
 	}
 }
+
+func TestApplySessionBindRecordsStaleOffMeta(t *testing.T) {
+	t.Parallel()
+	ctx, cfg := t.Context(), config.DefaultConfig(config.ProfileCompanion)
+	cfg.NodeID, cfg.NodeName = "node0123456789ab", "desk"
+	base := t.TempDir()
+	w, err := store.OpenWriter(ctx, config.Paths{ConfigDir: filepath.Join(base, "c"), DataDir: filepath.Join(base, "d"), CacheDir: filepath.Join(base, "k")})
+	mustNoErr(t, err)
+	defer w.Close()
+	mustNoErr(t, w.Init(ctx, cfg, "", 1000))
+	tx, err := w.DB().BeginTx(ctx, nil)
+	mustNoErr(t, err)
+	defer tx.Rollback()
+	for _, b := range []struct {
+		mode string
+		at   int64
+	}{{"interactive", 300}, {"off", 200}} {
+		p, merr := outbox.MarshalPayload(outbox.SessionBindPayload{NodeID: cfg.NodeID, NodeName: cfg.NodeName, SessionKey: "codex:ooo", Host: "codex", Scope: "workspace:general", Domain: "work", PersonaMode: b.mode, BoundAt: b.at})
+		mustNoErr(t, merr)
+		_, aerr := store.ApplySessionBindWithLateCorrection(ctx, tx, cfg, outbox.Op{V: outbox.EnvelopeVersion, OpID: outbox.NewOpID("bind"), Kind: outbox.KindSessionBind, Origin: outbox.OriginHook, NodeID: cfg.NodeID, SessionKey: "codex:ooo", CreatedAt: b.at, Payload: p}, 1000)
+		mustNoErr(t, aerr)
+	}
+	mustNoErr(t, tx.Commit())
+	var mode string
+	mustNoErr(t, w.DB().QueryRowContext(ctx, `SELECT persona_mode FROM session_bindings WHERE node_id = ? AND session_key = 'codex:ooo'`, cfg.NodeID).Scan(&mode))
+	offAt, ok, err := w.GetMeta(ctx, "session_off_at:"+cfg.NodeID+":codex:ooo")
+	mustNoErr(t, err)
+	if mode != "interactive" || !ok || offAt != "200" {
+		t.Fatalf("mode=%q offAt=(%q,%v), want interactive and (200,true)", mode, offAt, ok)
+	}
+}

@@ -393,3 +393,83 @@ func TestInboxWriteReadRemoveAndValidation(t *testing.T) {
 		t.Fatalf("expected strictly 1 concurrent WriteInboxOp winner, got %d", wins.Load())
 	}
 }
+
+func TestPruneQuarantinesCorruptLines(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	lockPath := filepath.Join(dir, "outbox.lock")
+	outboxPath := filepath.Join(dir, "outbox.jsonl")
+	corruptPath := filepath.Join(dir, "outbox.corrupt.jsonl")
+
+	validDone, err := json.Marshal(outbox.Op{V: 1, OpID: "op_done", Kind: outbox.KindHandoff, Origin: outbox.OriginCLI, NodeID: "n1", SessionKey: "s1", CreatedAt: 1, Payload: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	validKeep, err := json.Marshal(outbox.Op{V: 1, OpID: "op_keep", Kind: outbox.KindHandoff, Origin: outbox.OriginCLI, NodeID: "n1", SessionKey: "s1", CreatedAt: 2, Payload: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	corruptLine := `{"v":1,"op_id":"op_half_written"`
+	raw := string(validDone) + "\n" + corruptLine + "\n" + string(validKeep) + "\n"
+	if err := os.WriteFile(outboxPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	processed := map[string]outbox.ProcessedEntry{
+		"op_done": {OpID: "op_done", Kind: outbox.KindHandoff, Status: "applied", ProcessedAt: 10},
+	}
+	removed, remaining, err := outbox.Prune(lockPath, outboxPath, processed, nil)
+	if err != nil {
+		t.Fatalf("Prune failed: %v", err)
+	}
+	if removed != 1 || remaining != 1 {
+		t.Fatalf("Prune = (removed=%d, remaining=%d), want (1, 1)", removed, remaining)
+	}
+
+	ops, err := outbox.ReadAll(outboxPath)
+	if err != nil || len(ops) != 1 || ops[0].OpID != "op_keep" {
+		t.Fatalf("unexpected remaining ops: %+v err=%v", ops, err)
+	}
+	info, err := os.Stat(corruptPath)
+	if err != nil {
+		t.Fatalf("expected quarantine file: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("quarantine file mode = %o, want 0600", info.Mode().Perm())
+	}
+	data, err := os.ReadFile(corruptPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != corruptLine+"\n" {
+		t.Fatalf("quarantine content = %q, want %q", string(data), corruptLine+"\n")
+	}
+
+	t.Run("append_after_torn_tail_without_newline", func(t *testing.T) {
+		t.Parallel()
+		subDir := t.TempDir()
+		lp := filepath.Join(subDir, "outbox.lock")
+		opPath := filepath.Join(subDir, "outbox.jsonl")
+		cp := filepath.Join(subDir, "outbox.corrupt.jsonl")
+
+		torn := `{"v":1,"op_id":"op_torn"`
+		if err := os.WriteFile(opPath, []byte(torn), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		good := outbox.Op{V: 1, OpID: "op_after_torn", Kind: outbox.KindHandoff, Origin: outbox.OriginCLI, NodeID: "n1", SessionKey: "s1", CreatedAt: 3, Payload: json.RawMessage(`{}`)}
+		if err := outbox.Append(lp, opPath, good, false); err != nil {
+			t.Fatalf("Append after torn tail: %v", err)
+		}
+		if _, remaining, err := outbox.Prune(lp, opPath, nil, nil); err != nil || remaining != 1 {
+			t.Fatalf("Prune after torn tail = (remaining=%d, err=%v), want (1, nil)", remaining, err)
+		}
+		gotOps, err := outbox.ReadAll(opPath)
+		if err != nil || len(gotOps) != 1 || gotOps[0].OpID != "op_after_torn" {
+			t.Fatalf("expected op_after_torn to survive, got %+v err=%v", gotOps, err)
+		}
+		qData, err := os.ReadFile(cp)
+		if err != nil || string(qData) != torn+"\n" {
+			t.Fatalf("quarantine = (%q, %v), want %q", string(qData), err, torn+"\n")
+		}
+	})
+}

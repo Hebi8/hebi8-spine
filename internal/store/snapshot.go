@@ -124,7 +124,7 @@ func stripInternalTablesAndVacuum(ctx context.Context, rawPath string) error {
 	}
 
 	stmts := []string{
-		"DELETE FROM meta WHERE k GLOB 'core_taint:*' OR k GLOB 'slot_prev_anchor:*' OR k GLOB 'slot_stmt_anchor:*';",
+		"DELETE FROM meta WHERE k GLOB 'core_taint:*' OR k GLOB 'slot_prev_anchor:*' OR k GLOB 'slot_stmt_anchor:*' OR k GLOB 'session_off_at:*';",
 		"PRAGMA foreign_keys = OFF;",
 		"PRAGMA secure_delete = ON;",
 		"DROP TRIGGER IF EXISTS trunk_nodes_no_delete;",

@@ -20,6 +20,7 @@ const recentSessionsMaxEntries = 64
 // hints even after outbox.jsonl has been pruned on edge nodes.
 type RecentSession struct {
 	Generation       int      `json:"generation,omitempty"`
+	BindNonce        string   `json:"bind_nonce,omitempty"`
 	Resume           bool     `json:"-"` // only an explicit SessionStart resume may reactivate a replaced key
 	ResetEpochShown  bool     `json:"-"` // true when an epoch-start render explicitly replaces EpochShownIDs
 	NodeID           string   `json:"node_id"`
@@ -64,6 +65,7 @@ func ReadRecentSessions(filePath string) ([]RecentSession, error) {
 }
 
 func normalizeRecentSession(e RecentSession) RecentSession {
+	e.BindNonce = strings.TrimSpace(e.BindNonce)
 	e.NodeID = strings.TrimSpace(e.NodeID)
 	e.NodeName = strings.TrimSpace(e.NodeName)
 	e.SessionKey = strings.TrimSpace(e.SessionKey)

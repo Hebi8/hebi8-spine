@@ -283,6 +283,9 @@ func TestRecordDeadlineAndSourceRestrictions(t *testing.T) {
 			}
 			deadline := exampleTime + 24*time.Hour.Milliseconds()
 			if kind == "timeout" {
+				// Missing source transcript must still expire to source_verification_timeout after 6h.
+				fs.Messages = map[string][]source.RawMessage{}
+				fs.Candidates = nil
 				env.Config.Sync.Transport = config.SyncTransportLocal
 				for _, offset := range []int64{0, 1000} {
 					if _, err := syncer.RunWithOptions(ctx, env.Paths, env.Config, syncer.RunOptions{NowMs: deadline + offset}); err != nil {
@@ -615,4 +618,149 @@ func TestLegacyHintCannotVetoOriginalCallOrBypassLimits(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeferredBackbindTimeoutAndStaleSnapshotReopen(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+
+	t.Run("transcript_present_after_6h_applies_while_missing_times_out", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name       string
+			withSource bool
+			wantStatus string
+			wantReason string
+		}{
+			{name: "source_present_applies_past_deadline", withSource: true, wantStatus: "applied", wantReason: ""},
+			{name: "source_missing_expires_past_deadline", withSource: false, wantStatus: "rejected", wantReason: "source_verification_timeout"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				env := newCompileEnv(t)
+				const key = "codex:deferred"
+				bindExample(t, env, key, "interactive", exampleTime-1000)
+				req := record.Request{
+					Action: "rule", Category: "preference", SlotKey: "pref:deferred", Statement: exampleQuote,
+					HumanQuote: exampleQuote, Origin: outbox.OriginMCP, NodeID: exampleNode, NodeName: "desk",
+					SessionKey: key, Scope: "repo:example/app", Domain: "work", NowMs: exampleTime,
+					Caller: &outbox.Caller{HookBound: true, Scope: "repo:example/app", Domain: "work", PersonaMode: "interactive", VisibleDomains: []string{"work"}},
+				}
+				res, err := record.Execute(ctx, env.Paths, env.Config, nil, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fs := spinetest.NewFakeSource()
+				if tc.withSource {
+					callMsg := h8cMsg(key, 2, 1, exampleTime, "assistant", "")
+					callMsg.Calls = []source.ToolCall{{Tool: "h8s_record", Input: jsonText(t, req), Output: jsonText(t, res)}}
+					addSessionCandidate(fs, source.SessionCandidate{Ref: source.SessionRef{NodeID: exampleNode, SessionKey: key}},
+						h8cMsg(key, 1, 0, exampleTime-1000, "user", exampleQuote), callMsg)
+				}
+				env.Config.Sync.Transport = config.SyncTransportLocal
+				if _, err := syncer.RunWithOptions(ctx, env.Paths, env.Config, syncer.RunOptions{NowMs: exampleTime}); err != nil {
+					t.Fatal(err)
+				}
+				after6h := exampleTime + 6*time.Hour.Milliseconds() + 10*60*1000
+				if _, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, Reader: fs, NowMs: after6h}); err != nil {
+					t.Fatal(err)
+				}
+				var entry outbox.ProcessedEntry
+				env.WithWriter(func(w *store.Writer) {
+					seen, err := w.ReadProcessedOps(ctx)
+					if err != nil {
+						t.Fatal(err)
+					}
+					entry = seen[res.OpID]
+				})
+				if entry.Status != tc.wantStatus || entry.Reason != tc.wantReason {
+					t.Fatalf("got %+v, want status=%q reason=%q", entry, tc.wantStatus, tc.wantReason)
+				}
+			})
+		}
+	})
+
+	t.Run("stale_snapshot_reopen_uses_bind_nonce_epoch", func(t *testing.T) {
+		t.Parallel()
+		env := newCompileEnv(t)
+		const key = "codex:reopen-nonce"
+		nonce1 := outbox.NewBindNonce()
+		nonce2 := outbox.NewBindNonce()
+		bindWithNonce := func(mode, nonce string, gen int, ts int64) {
+			t.Helper()
+			p, err := outbox.MarshalPayload(outbox.SessionBindPayload{
+				Generation: gen, BindNonce: nonce, NodeID: exampleNode, NodeName: "desk",
+				SessionKey: key, Host: "codex", Scope: "repo:example/app", Domain: "work",
+				PersonaMode: mode, BoundAt: ts,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			op := outbox.Op{
+				V: outbox.EnvelopeVersion, OpID: outbox.BindingIDWithNonce(exampleNode, key, mode, gen, nonce),
+				Kind: outbox.KindSessionBind, Origin: outbox.OriginHook, NodeID: exampleNode,
+				SessionKey: key, CreatedAt: ts, Payload: p,
+			}
+			if err := outbox.Append(env.Paths.OutboxLock(), env.Paths.OutboxFile(), op, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		bindWithNonce("interactive", nonce1, 0, exampleTime-5000)
+		bindWithNonce("off", nonce1, 0, exampleTime-3000)
+		env.Config.Sync.Transport = config.SyncTransportLocal
+		if _, err := syncer.RunWithOptions(ctx, env.Paths, env.Config, syncer.RunOptions{NowMs: exampleTime - 2000}); err != nil {
+			t.Fatal(err)
+		}
+		// Verify session_off_at meta exists in spine.db.
+		env.WithWriter(func(w *store.Writer) {
+			if _, ok, err := w.GetMeta(ctx, "session_off_at:"+exampleNode+":"+key); err != nil || !ok {
+				t.Fatalf("expected session_off_at meta in spine.db, ok=%v err=%v", ok, err)
+			}
+		})
+		// Reopen with generation=0 (simulating stale snapshot + evicted cache) and a fresh nonce2.
+		bindWithNonce("interactive", nonce2, 0, exampleTime-1000)
+		if _, err := syncer.RunWithOptions(ctx, env.Paths, env.Config, syncer.RunOptions{NowMs: exampleTime - 500}); err != nil {
+			t.Fatal(err)
+		}
+		fs := spinetest.NewFakeSource()
+		var ms []source.RawMessage
+		ms = append(ms, h8cMsg(key, 1, 0, exampleTime-1000, "user", exampleQuote))
+		addRecordOp := func(slotKey, nonce string, ts int64) string {
+			t.Helper()
+			req := record.Request{
+				Action: "rule", Category: "preference", SlotKey: slotKey, Statement: exampleQuote,
+				HumanQuote: exampleQuote, Origin: outbox.OriginMCP, NodeID: exampleNode, NodeName: "desk",
+				SessionKey: key, Scope: "repo:example/app", Domain: "work", NowMs: ts,
+				Caller: &outbox.Caller{Generation: 0, BindNonce: nonce, HookBound: true, Scope: "repo:example/app", Domain: "work", PersonaMode: "interactive", VisibleDomains: []string{"work"}},
+			}
+			rec, err := record.Execute(ctx, env.Paths, env.Config, nil, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := h8cMsg(key, int64(len(ms)+1), int64(len(ms)), ts, "assistant", "")
+			m.Calls = []source.ToolCall{{Tool: "h8s_record", Input: jsonText(t, req), Output: jsonText(t, rec)}}
+			ms = append(ms, m)
+			return rec.OpID
+		}
+		opN2 := addRecordOp("pref:n2", nonce2, exampleTime)
+		opN1 := addRecordOp("pref:n1", nonce1, exampleTime+100)
+		addSessionCandidate(fs, source.SessionCandidate{Ref: source.SessionRef{NodeID: exampleNode, SessionKey: key}}, ms...)
+		if _, err := compile.Run(ctx, env.Paths, env.Config, compile.Options{Stage0Only: true, Reader: fs, NowMs: exampleTime + 1000}); err != nil {
+			t.Fatal(err)
+		}
+		var seen map[string]outbox.ProcessedEntry
+		env.WithWriter(func(w *store.Writer) {
+			var err error
+			seen, err = w.ReadProcessedOps(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		if seen[opN2].Status != "applied" {
+			t.Fatalf("expected nonce2 write applied, got %+v", seen[opN2])
+		}
+		if seen[opN1].Status != "rejected" || seen[opN1].Reason != "source_not_allowed" {
+			t.Fatalf("expected stale nonce1 write rejected with source_not_allowed, got %+v", seen[opN1])
+		}
+	})
 }

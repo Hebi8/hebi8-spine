@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/Hebi8/hebi8-spine/internal/lock"
@@ -50,6 +51,7 @@ type Op struct {
 // adapter supplies it. Older queues have no proof of caller identity.
 type Caller struct {
 	Generation     int      `json:"generation,omitempty"` // number of preceding off transitions
+	BindNonce      string   `json:"bind_nonce,omitempty"`
 	HookBound      bool     `json:"hook_bound,omitempty"`
 	CallIDHash     string   `json:"call_id_hash,omitempty"`
 	Scope          string   `json:"scope,omitempty"`
@@ -76,6 +78,7 @@ func (op Op) BoundCaller() bool {
 // SessionBindPayload records session binding metadata emitted by h8s hook.
 type SessionBindPayload struct {
 	Generation    int    `json:"generation,omitempty"` // number of preceding off transitions
+	BindNonce     string `json:"bind_nonce,omitempty"`
 	NodeID        string `json:"node_id"`
 	NodeName      string `json:"node_name"`
 	SessionKey    string `json:"session_key"`
@@ -200,8 +203,30 @@ func BindingID(nodeID, sessionKey, mode string, generation int) string {
 	return DeterministicBindOpID(nodeID, sessionKey, mode)
 }
 
+// NewBindNonce generates a random 12-hex-char binding epoch nonce.
+func NewBindNonce() string {
+	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("crypto/rand failed: %v", err))
+	}
+	return hex.EncodeToString(b[:])
+}
+
+// BindingIDWithNonce scopes deterministic binding IDs by bindNonce when present
+// so reopens after stale-snapshot eviction never collide with prior off receipts.
+// Empty bindNonce preserves exact legacy BindingID behavior.
+func BindingIDWithNonce(nodeID, sessionKey, mode string, generation int, bindNonce string) string {
+	if n := strings.TrimSpace(bindNonce); n != "" {
+		return DeterministicBindOpID(nodeID, sessionKey, mode+"#"+n)
+	}
+	return BindingID(nodeID, sessionKey, mode, generation)
+}
+
 func (op Op) ClosingID() string {
-	return BindingID(op.NodeID, op.SessionKey, "off", op.Caller.Generation)
+	if op.Caller == nil {
+		return BindingID(op.NodeID, op.SessionKey, "off", 0)
+	}
+	return BindingIDWithNonce(op.NodeID, op.SessionKey, "off", op.Caller.Generation, op.Caller.BindNonce)
 }
 
 // NewOpID generates a random 24-hex-char operation ID with prefix (default "op").
@@ -228,17 +253,23 @@ func MarshalPayload(v any) (json.RawMessage, error) {
 // ReadAll reads all operations from outbox.jsonl without taking any lock.
 // Returns (nil, nil) if the file does not exist yet.
 func ReadAll(outboxPath string) ([]Op, error) {
+	ops, _, err := readAllWithCorrupt(outboxPath)
+	return ops, err
+}
+
+func readAllWithCorrupt(outboxPath string) ([]Op, [][]byte, error) {
 	f, err := os.Open(outboxPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil, nil
+			return nil, nil, nil
 		}
-		return nil, fmt.Errorf("open outbox %s: %w", outboxPath, err)
+		return nil, nil, fmt.Errorf("open outbox %s: %w", outboxPath, err)
 	}
 	defer f.Close()
 
 	reader := bufio.NewReaderSize(f, 64*1024)
 	var ops []Op
+	var corrupt [][]byte
 	for {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
@@ -247,6 +278,8 @@ func ReadAll(outboxPath string) ([]Op, error) {
 				var op Op
 				if uerr := json.Unmarshal([]byte(trimmed), &op); uerr == nil && op.OpID != "" {
 					ops = append(ops, op)
+				} else {
+					corrupt = append(corrupt, []byte(trimmed))
 				}
 			}
 		}
@@ -254,10 +287,10 @@ func ReadAll(outboxPath string) ([]Op, error) {
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return nil, fmt.Errorf("read outbox %s: %w", outboxPath, err)
+			return nil, nil, fmt.Errorf("read outbox %s: %w", outboxPath, err)
 		}
 	}
-	return ops, nil
+	return ops, corrupt, nil
 }
 
 // Append acquires exclusive flock on lockPath BEFORE opening outboxPath (O_APPEND|O_CREATE|O_WRONLY, 0600),
@@ -288,9 +321,28 @@ func Append(lockPath, outboxPath string, op Op, doFsync bool) error {
 	if err := os.MkdirAll(filepath.Dir(outboxPath), 0o700); err != nil {
 		return fmt.Errorf("mkdir outbox dir: %w", err)
 	}
-	f, err := os.OpenFile(outboxPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(outboxPath, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
 		return fmt.Errorf("open outbox for append: %w", err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return fmt.Errorf("stat outbox for append: %w", err)
+	}
+	if fi.Size() > 0 {
+		var last [1]byte
+		if _, err := f.ReadAt(last[:], fi.Size()-1); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("read outbox tail: %w", err)
+		}
+		if last[0] != '\n' {
+			line = append([]byte{'\n'}, line...)
+		}
+	}
+	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("seek outbox end: %w", err)
 	}
 	if _, err := f.Write(line); err != nil {
 		_ = f.Close()
@@ -308,12 +360,15 @@ func Append(lockPath, outboxPath string, op Op, doFsync bool) error {
 	return nil
 }
 
-// Prune removes operations that have reached a terminal status (applied or rejected) in processed_ops.
+// Prune removes operations that have reached a terminal status (applied or rejected) in processed_ops,
+// quarantining any corrupt lines into outbox.corrupt.jsonl (0600) before rewriting outbox.jsonl.
 // Runs under outbox.lock and atomically replaces outbox.jsonl using temp file + fsync + os.Rename.
 func Prune(lockPath, outboxPath string, processed map[string]ProcessedEntry, onRejected func(Op, ProcessedEntry)) (removed int, remaining int, err error) {
 	if len(processed) == 0 {
-		ops, rerr := ReadAll(outboxPath)
-		return 0, len(ops), rerr
+		ops, corrupt, rerr := readAllWithCorrupt(outboxPath)
+		if rerr != nil || len(corrupt) == 0 {
+			return 0, len(ops), rerr
+		}
 	}
 
 	fl, err := lock.AcquireExclusive(lockPath)
@@ -322,11 +377,11 @@ func Prune(lockPath, outboxPath string, processed map[string]ProcessedEntry, onR
 	}
 	defer fl.Close()
 
-	ops, err := ReadAll(outboxPath)
+	ops, corrupt, err := readAllWithCorrupt(outboxPath)
 	if err != nil {
 		return 0, 0, err
 	}
-	if len(ops) == 0 {
+	if len(ops) == 0 && len(corrupt) == 0 {
 		return 0, 0, nil
 	}
 
@@ -341,7 +396,7 @@ func Prune(lockPath, outboxPath string, processed map[string]ProcessedEntry, onR
 		}
 		kept = append(kept, op)
 	}
-	if removed == 0 {
+	if removed == 0 && len(corrupt) == 0 {
 		return 0, len(ops), nil
 	}
 
@@ -349,6 +404,27 @@ func Prune(lockPath, outboxPath string, processed map[string]ProcessedEntry, onR
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return 0, 0, fmt.Errorf("mkdir outbox dir: %w", err)
 	}
+	if len(corrupt) > 0 {
+		corruptPath := filepath.Join(dir, "outbox.corrupt.jsonl")
+		cf, cerr := os.OpenFile(corruptPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if cerr != nil {
+			return 0, 0, fmt.Errorf("open corrupt outbox quarantine: %w", cerr)
+		}
+		for _, raw := range corrupt {
+			if _, werr := cf.Write(append(slices.Clone(raw), '\n')); werr != nil {
+				_ = cf.Close()
+				return 0, 0, fmt.Errorf("write corrupt outbox quarantine: %w", werr)
+			}
+		}
+		if cerr := cf.Sync(); cerr != nil {
+			_ = cf.Close()
+			return 0, 0, fmt.Errorf("fsync corrupt outbox quarantine: %w", cerr)
+		}
+		if cerr := cf.Close(); cerr != nil {
+			return 0, 0, fmt.Errorf("close corrupt outbox quarantine: %w", cerr)
+		}
+	}
+
 	tmp, err := os.CreateTemp(dir, "outbox-*.jsonl.tmp")
 	if err != nil {
 		return 0, 0, fmt.Errorf("create temp outbox: %w", err)

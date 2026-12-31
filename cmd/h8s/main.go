@@ -961,9 +961,7 @@ func runSync(ctx context.Context, paths config.Paths, args []string, stdout io.W
 	if err != nil {
 		return err
 	}
-	syncCtx, cancel := context.WithTimeout(ctx, syncer.SyncHardTimeout)
-	defer cancel()
-	res, err := syncer.RunWithOptions(syncCtx, paths, cfg, syncer.RunOptions{
+	res, err := syncer.RunWithOptions(ctx, paths, cfg, syncer.RunOptions{
 		EnvSyncURL: os.Getenv("H8S_SYNC_URL"),
 		Quiet:      *quiet,
 		RemoteOnly: *remoteOnly,

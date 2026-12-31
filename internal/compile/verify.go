@@ -153,10 +153,18 @@ type recordEvidence struct {
 // A source error leaves the op in the inbox. Database errors abort the
 // transaction. Only complete, attributable evidence can yield a terminal verdict.
 func (v *recordVerifier) verify(ctx context.Context, tx *sql.Tx, it outbox.InboxItem, nowMs int64) (outbox.Op, string, error) {
-	op := it.Op
-	if nowMs-it.ReceivedAt >= mcpBackbindTimeoutMs {
+	op, verdict, err := v.verifyOnce(ctx, tx, it)
+	if err != nil {
+		return op, verdict, err
+	}
+	if verdict == pendingSource && nowMs-it.ReceivedAt >= mcpBackbindTimeoutMs {
 		return op, "source_verification_timeout", nil
 	}
+	return op, verdict, nil
+}
+
+func (v *recordVerifier) verifyOnce(ctx context.Context, tx *sql.Tx, it outbox.InboxItem) (outbox.Op, string, error) {
+	op := it.Op
 	p, valid := readQueuedRecord(op)
 	if !valid {
 		return op, "invalid_record", nil
@@ -417,6 +425,15 @@ func hasPreReopenOffBinding(ctx context.Context, tx *sql.Tx, nodeID, sessionKey 
 		nodeID, sessionKey, createdAt,
 	).Scan(&reboundAtOrAfter); err != nil || !reboundAtOrAfter {
 		return false, err
+	}
+	metaKey := "session_off_at:" + nodeID + ":" + sessionKey
+	var offVal string
+	if mErr := tx.QueryRowContext(ctx, `SELECT v FROM meta WHERE k = ?`, metaKey).Scan(&offVal); mErr == nil {
+		if lastOffAt, pErr := strconv.ParseInt(strings.TrimSpace(offVal), 10, 64); pErr == nil && lastOffAt > 0 {
+			return true, nil
+		}
+	} else if !errors.Is(mErr, sql.ErrNoRows) {
+		return false, mErr
 	}
 	for g := 0; g < maxPreReopenGenerations; g++ {
 		offID := outbox.BindingID(nodeID, sessionKey, "off", g)

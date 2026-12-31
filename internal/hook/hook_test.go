@@ -526,3 +526,155 @@ func TestHookRecentSessionsCacheRefreshOffOverwriteAndCap(t *testing.T) {
 		t.Fatalf("unexpected cap ordering: first=%s last=%s", entries[0].SessionKey, entries[63].SessionKey)
 	}
 }
+
+func TestHookBindNonceLifecycleAndBeat2Preservation(t *testing.T) {
+	t.Parallel()
+	env := spinetest.NewEnv(t)
+	env.SeedAndExport(nil)
+	repoDir := env.MakeGitRepo("nonce-repo", "team/nonce-repo")
+	t0 := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
+
+	start1, err := hook.Run(t.Context(), env.Paths, env.Config, env.Reader(), hook.Options{
+		Host:             hook.HostClaude,
+		Stdin:            strings.NewReader(fmt.Sprintf(`{"hook_event_name":"SessionStart","session_id":"nonce-s1","cwd":%q}`, repoDir)),
+		Getenv:           func(string) string { return "" },
+		Now:              t0,
+		DisableSpawnSync: true,
+	})
+	if err != nil || !start1.BindWritten {
+		t.Fatalf("initial SessionStart failed: res=%+v err=%v", start1, err)
+	}
+	entries, err := outbox.ReadRecentSessions(env.Paths.RecentSessionsFile())
+	if err != nil || len(entries) != 1 || entries[0].BindNonce == "" {
+		t.Fatalf("expected BindNonce persisted after SessionStart, got %+v err=%v", entries, err)
+	}
+	nonce := entries[0].BindNonce
+
+	// Repeated SessionStart with same active epoch must stay 0-byte deduplicated.
+	start2, err := hook.Run(t.Context(), env.Paths, env.Config, env.Reader(), hook.Options{
+		Host:             hook.HostClaude,
+		Stdin:            strings.NewReader(fmt.Sprintf(`{"hook_event_name":"SessionStart","session_id":"nonce-s1","cwd":%q}`, repoDir)),
+		Getenv:           func(string) string { return "" },
+		Now:              t0.Add(time.Second),
+		DisableSpawnSync: true,
+	})
+	if err != nil || start2.BindWritten || start2.BindOpID != start1.BindOpID {
+		t.Fatalf("expected repeated SessionStart deduped, got start1=%+v start2=%+v err=%v", start1, start2, err)
+	}
+
+	// Beat-2 UserPromptSubmit must preserve BindNonce in recent_sessions.json.
+	if _, err := hook.Run(t.Context(), env.Paths, env.Config, env.Reader(), hook.Options{
+		Host:             hook.HostClaude,
+		Stdin:            strings.NewReader(fmt.Sprintf(`{"hook_event_name":"UserPromptSubmit","session_id":"nonce-s1","cwd":%q,"prompt":"check nonce"}`, repoDir)),
+		Getenv:           func(string) string { return "" },
+		Now:              t0.Add(2 * time.Second),
+		DisableSpawnSync: true,
+	}); err != nil {
+		t.Fatalf("UserPromptSubmit failed: %v", err)
+	}
+	entries, err = outbox.ReadRecentSessions(env.Paths.RecentSessionsFile())
+	if err != nil || len(entries) != 1 || entries[0].BindNonce != nonce {
+		t.Fatalf("Beat-2 lost BindNonce: got %+v want %q err=%v", entries, nonce, err)
+	}
+
+	// Recover active BindNonce from a pending bound MCP op when session_bind is gone and cache was evicted.
+	t.Run("recover_nonce_from_pending_mcp_op_for_off", func(t *testing.T) {
+		t.Parallel()
+		sub := spinetest.NewEnv(t)
+		sub.SeedAndExport(nil)
+		dir := sub.MakeGitRepo("recover-repo", "team/recover-repo")
+		mcpNonce := outbox.NewBindNonce()
+		mcpOp := outbox.Op{
+			V: outbox.EnvelopeVersion, OpID: outbox.NewOpID("op"), Kind: outbox.KindNote, Origin: outbox.OriginMCP,
+			NodeID: sub.Config.NodeID, SessionKey: "claude-code:recover-s1", CreatedAt: t0.UnixMilli(),
+			Caller:  &outbox.Caller{Generation: 2, BindNonce: mcpNonce, HookBound: true, Scope: "repo:team/recover-repo", Domain: "work", PersonaMode: "interactive"},
+			Payload: json.RawMessage(`{}`),
+		}
+		if err := outbox.Append(sub.Paths.OutboxLock(), sub.Paths.OutboxFile(), mcpOp, false); err != nil {
+			t.Fatal(err)
+		}
+		offRes, err := hook.Run(t.Context(), sub.Paths, sub.Config, sub.Reader(), hook.Options{
+			Host:  hook.HostClaude,
+			Stdin: strings.NewReader(fmt.Sprintf(`{"hook_event_name":"SessionStart","session_id":"recover-s1","cwd":%q}`, dir)),
+			Getenv: func(k string) string {
+				if k == "H8S_MODE" {
+					return "off"
+				}
+				return ""
+			},
+			Now:              t0.Add(time.Second),
+			DisableSpawnSync: true,
+		})
+		if err != nil || !offRes.BindWritten {
+			t.Fatalf("off hook failed: res=%+v err=%v", offRes, err)
+		}
+		if offRes.BindOpID != mcpOp.ClosingID() {
+			t.Fatalf("off bind_op_id=%q != mcp ClosingID=%q", offRes.BindOpID, mcpOp.ClosingID())
+		}
+	})
+
+	// Stale recent_sessions.json still showing active nonce after off landed must mint a new nonce on reopen.
+	t.Run("stale_recent_nonce_with_closed_off_mints_fresh_nonce", func(t *testing.T) {
+		t.Parallel()
+		sub := spinetest.NewEnv(t)
+		sub.SeedAndExport(nil)
+		dir := sub.MakeGitRepo("reopen-repo", "team/reopen-repo")
+		first, err := hook.Run(t.Context(), sub.Paths, sub.Config, sub.Reader(), hook.Options{
+			Host:             hook.HostClaude,
+			Stdin:            strings.NewReader(fmt.Sprintf(`{"hook_event_name":"SessionStart","session_id":"reopen-s1","cwd":%q}`, dir)),
+			Getenv:           func(string) string { return "" },
+			Now:              t0,
+			DisableSpawnSync: true,
+		})
+		if err != nil || !first.BindWritten {
+			t.Fatalf("first start failed: %+v %v", first, err)
+		}
+		rec, err := outbox.ReadRecentSessions(sub.Paths.RecentSessionsFile())
+		if err != nil || len(rec) != 1 || rec[0].BindNonce == "" {
+			t.Fatalf("missing recent session nonce: %+v %v", rec, err)
+		}
+		oldNonce := rec[0].BindNonce
+		offPayload, _ := outbox.MarshalPayload(outbox.SessionBindPayload{
+			Generation: rec[0].Generation, BindNonce: oldNonce, NodeID: sub.Config.NodeID, NodeName: sub.Config.NodeName,
+			SessionKey: first.SessionKey, Host: hook.HostClaude, Scope: first.Scope, Domain: first.Domain,
+			PersonaMode: "off", BoundAt: t0.Add(time.Second).UnixMilli(),
+		})
+		offOp := outbox.Op{
+			V: outbox.EnvelopeVersion, OpID: outbox.BindingIDWithNonce(sub.Config.NodeID, first.SessionKey, "off", rec[0].Generation, oldNonce),
+			Kind: outbox.KindSessionBind, Origin: outbox.OriginHook, NodeID: sub.Config.NodeID,
+			SessionKey: first.SessionKey, CreatedAt: t0.Add(time.Second).UnixMilli(), Payload: offPayload,
+		}
+		if err := outbox.Append(sub.Paths.OutboxLock(), sub.Paths.OutboxFile(), offOp, false); err != nil {
+			t.Fatal(err)
+		}
+		retryOff, err := hook.Run(t.Context(), sub.Paths, sub.Config, sub.Reader(), hook.Options{
+			Host:  hook.HostClaude,
+			Stdin: strings.NewReader(fmt.Sprintf(`{"hook_event_name":"SessionStart","session_id":"reopen-s1","cwd":%q}`, dir)),
+			Getenv: func(k string) string {
+				if k == "H8S_MODE" {
+					return "off"
+				}
+				return ""
+			},
+			Now:              t0.Add(1500 * time.Millisecond),
+			DisableSpawnSync: true,
+		})
+		if err != nil || retryOff.BindWritten || retryOff.BindOpID != offOp.OpID {
+			t.Fatalf("expected interrupted-off retry deduped to %s, got %+v err=%v", offOp.OpID, retryOff, err)
+		}
+		reopen, err := hook.Run(t.Context(), sub.Paths, sub.Config, sub.Reader(), hook.Options{
+			Host:             hook.HostClaude,
+			Stdin:            strings.NewReader(fmt.Sprintf(`{"hook_event_name":"SessionStart","session_id":"reopen-s1","cwd":%q}`, dir)),
+			Getenv:           func(string) string { return "" },
+			Now:              t0.Add(2 * time.Second),
+			DisableSpawnSync: true,
+		})
+		if err != nil || !reopen.BindWritten || reopen.BindOpID == first.BindOpID {
+			t.Fatalf("expected fresh reopen bind, got first=%+v reopen=%+v err=%v", first, reopen, err)
+		}
+		rec, err = outbox.ReadRecentSessions(sub.Paths.RecentSessionsFile())
+		if err != nil || len(rec) != 1 || rec[0].BindNonce == "" || rec[0].BindNonce == oldNonce {
+			t.Fatalf("expected fresh BindNonce != %q, got %+v err=%v", oldNonce, rec, err)
+		}
+	})
+}

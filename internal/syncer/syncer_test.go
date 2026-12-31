@@ -514,3 +514,19 @@ func TestHandleSyncRequestRejectsMismatchedMetaAndArchive(t *testing.T) {
 		t.Fatalf("expected HandleSyncRequest to reject mismatched meta+archive, got: %v", err)
 	}
 }
+
+func TestRunLocalSyncFailsOnUnwritableStateFile(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	nowMs := int64(1796450000000)
+	env := spinetest.NewEnv(t, spinetest.WithNowMs(nowMs))
+	env.Config.Sync.Transport = config.SyncTransportLocal
+
+	// Place a directory at SyncStateFile() so atomic rename over it fails deterministically.
+	if err := os.MkdirAll(env.Paths.SyncStateFile(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := syncer.RunWithOptions(ctx, env.Paths, env.Config, syncer.RunOptions{NowMs: nowMs}); err == nil {
+		t.Fatal("expected local sync to return error when SyncStateFile is unwritable")
+	}
+}
