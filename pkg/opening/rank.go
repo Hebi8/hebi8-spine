@@ -199,12 +199,31 @@ func (DeterministicRanker) Rank(req RankRequest, candidates []RankCandidate) []R
 			if f.kind != qTokLexiconAlias && f.lexGroup < 0 {
 				domainCount++
 			}
-			if inTitleOrKey && (f.kind == qTokLexiconAlias || f.lexGroup >= 0 || f.kind == qTokPath || highIDF[fi]) {
+			isGenericPath := f.kind == qTokPath && genericFileBasenames[f.text]
+			if inTitleOrKey && (f.kind == qTokLexiconAlias || f.lexGroup >= 0 || (f.kind == qTokPath && !isGenericPath) || highIDF[fi]) {
 				hasTitleLexOrHighIDF = true
 			}
 
 			switch f.kind {
 			case qTokPath:
+				if isGenericPath {
+					score += 2.0 * idf[fi] * boost
+					if highIDF[fi] {
+						distinctHighIDF++
+						distinctHighIDFSources++
+						isTitleAnchor := inTitleOrKey && (c.Kind != "mark" || (ct.key != "" && matchFeature(ct.key, "", f)))
+						if isTitleAnchor {
+							titleDistinctHighIDF++
+						}
+						if rareIDF[fi] {
+							distinctRareHighIDF++
+							if isTitleAnchor {
+								hasTitleRareHighIDF = true
+							}
+						}
+					}
+					continue
+				}
 				score += 8.0 * (1.0 + 0.5*idf[fi]) * boost
 				scoreExactHit = true
 				injectExactHit = true
@@ -435,7 +454,7 @@ func matchesTriggerKeyDirectly(cleanQuery, triggerKey string) bool {
 
 func matchesEffectiveTriggerKey(cleanQuery, triggerKey string, feats []queryFeature, highIDF []bool) bool {
 	okTok := func(lq, tok string) bool {
-		if !containsASCIIExactToken(lq, tok) {
+		if !containsNonGenericFilenameToken(lq, tok) {
 			return false
 		}
 		for fi, f := range feats {
@@ -451,4 +470,35 @@ func matchesEffectiveTriggerKey(cleanQuery, triggerKey string, feats []queryFeat
 	}
 	_, rest, ok := strings.Cut(triggerKey, ":")
 	return ok && len(rest) >= 4 && okTok(lq, rest)
+}
+
+func containsNonGenericFilenameToken(hay, tok string) bool {
+	if tok == "" || hay == "" {
+		return false
+	}
+	offset := 0
+	for {
+		idx := strings.Index(hay[offset:], tok)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(tok)
+		leftOK := start == 0 || !isASCIIAlnumByte(hay[start-1])
+		rightOK := end == len(hay) || !isASCIIAlnumByte(hay[end])
+		if leftOK && rightOK {
+			if end < len(hay) && hay[end] == '.' {
+				extEnd := end + 1
+				for extEnd < len(hay) && isASCIIAlnumByte(hay[extEnd]) {
+					extEnd++
+				}
+				if extEnd > end+1 && genericFileBasenames[tok+hay[end:extEnd]] && reCodeExt.MatchString(hay[end:extEnd]) {
+					offset = start + 1
+					continue
+				}
+			}
+			return true
+		}
+		offset = start + 1
+	}
 }

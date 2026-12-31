@@ -671,3 +671,101 @@ func TestDeterministicRankerParityAndEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestDeterministicRankerGenericFilenameGate(t *testing.T) {
+	t.Parallel()
+	nowMs := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC).UnixMilli()
+	ranker := opening.DeterministicRanker{}
+
+	cands := []opening.RankCandidate{
+		{ID: "n_cfg_bar", Kind: "note", Title: "cmd/bar/config.go defaults", Body: "tuned timeout in cmd/bar/config.go and updated README.md", Timestamp: nowMs - 86400000*2},
+		{ID: "n_cfg_foo", Kind: "note", Title: "internal/foo/config.go schema", Body: "migrated loader inside internal/foo/config.go", Timestamp: nowMs - 86400000*3},
+		{ID: "n_main", Kind: "note", Title: "cmd/other/main.go entrypoint", Body: "wired flags in main.go and Makefile", Timestamp: nowMs - 86400000*4},
+		{ID: "n_srv_beta", Kind: "note", Title: "cmd/beta/server.go listener", Body: "graceful shutdown in server.go and go.mod", Timestamp: nowMs - 86400000*5},
+		{ID: "n_idx_tsx", Kind: "note", Title: "web/src/index.tsx layout", Body: "updated root render in index.tsx", Timestamp: nowMs - 86400000*5},
+		{ID: "n_turn", Kind: "note", Title: "Turn recall budget", Body: "capped volatile tail in pkg/opening/turn_recall.go", Timestamp: nowMs - 86400000*6},
+		{ID: "n_dag", Kind: "note", Title: "DAG scheduling", Body: "fixed cycle guard in dag_orchestrator.go", Timestamp: nowMs - 86400000*7},
+		{ID: "n_swift", Kind: "note", Title: "Audio VAD pipeline", Body: "tuned PersonalPreVadVDSP.swift windowing", Timestamp: nowMs - 86400000*8},
+		{ID: "n_rank", Kind: "note", Title: "Ranking precision", Body: "tightened IDF threshold in pkg/opening/rank.go", Timestamp: nowMs - 86400000*9},
+		{ID: "mark:mech:config", Kind: "mark", TriggerKey: "mech:config", Title: "go,config", Body: "guard configuration loading defaults", Timestamp: nowMs - 86400000*10},
+		{ID: "n_pad_01", Kind: "note", Title: "Routine note 1", Body: "general maintenance log", Timestamp: nowMs - 86400000*10},
+		{ID: "n_pad_02", Kind: "note", Title: "Routine note 2", Body: "general maintenance log", Timestamp: nowMs - 86400000*11},
+	}
+
+	cases := []struct {
+		name    string
+		query   string
+		wantID  string
+		wantHit bool
+	}{
+		// Bare generic filenames must NOT trigger HighConfidenceHit (including vs mark:mech:config).
+		{name: "bare_config_go", query: "check config.go", wantHit: false},
+		{name: "bare_main_go", query: "inspect main.go", wantHit: false},
+		{name: "bare_server_go", query: "update server.go", wantHit: false},
+		{name: "bare_readme_md", query: "edit README.md", wantHit: false},
+		{name: "bare_makefile", query: "check Makefile", wantHit: false},
+		{name: "bare_go_mod", query: "update go.mod", wantHit: false},
+		{name: "bare_index_ts_no_tsx_collision", query: "edit index.ts", wantHit: false},
+		// Qualified path with generic basename must NOT falsely match a different directory's copy or mark:mech:config.
+		{name: "qualified_generic_cross_dir_config", query: "fix internal/baz/config.go", wantHit: false},
+		{name: "qualified_generic_cross_dir_server", query: "fix internal/alpha/server.go", wantHit: false},
+		// Explicit trigger-key and bare non-filename stem queries MUST still match mark:mech:config.
+		{name: "explicit_trigger_key_mech_config", query: "fix mech:config", wantID: "mark:mech:config", wantHit: true},
+		{name: "explicit_stem_config", query: "check config", wantID: "mark:mech:config", wantHit: true},
+		// Qualified path with generic basename MUST still match its exact full path.
+		{name: "qualified_generic_exact_path", query: "fix internal/foo/config.go", wantID: "n_cfg_foo", wantHit: true},
+		// Distinctive bare filenames and cross-directory distinctive basenames remain exact anchors.
+		{name: "distinctive_bare_turn_recall", query: "check turn_recall.go", wantID: "n_turn", wantHit: true},
+		{name: "distinctive_cross_dir_basename_turn_recall", query: "check cmd/tool/turn_recall.go", wantID: "n_turn", wantHit: true},
+		{name: "distinctive_bare_dag_orchestrator", query: "check dag_orchestrator.go", wantID: "n_dag", wantHit: true},
+		{name: "distinctive_bare_swift", query: "check PersonalPreVadVDSP.swift", wantID: "n_swift", wantHit: true},
+		{name: "qualified_distinctive_basename", query: "inspect pkg/opening/rank.go", wantID: "n_rank", wantHit: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ranked := ranker.Rank(opening.RankRequest{Query: tc.query, NowMs: nowMs}, cands)
+			if tc.wantHit {
+				if len(ranked) == 0 || ranked[0].ID != tc.wantID || !ranked[0].HighConfidenceHit {
+					t.Fatalf("query %q: got top=%+v, want ID=%s HighConfidenceHit=true", tc.query, ranked[0], tc.wantID)
+				}
+				return
+			}
+			for _, it := range ranked {
+				if it.HighConfidenceHit {
+					t.Fatalf("query %q unexpectedly triggered HighConfidenceHit on %s (score=%.2f)", tc.query, it.ID, it.Score)
+				}
+			}
+		})
+	}
+
+	t.Run("bare_config_go_keeps_positive_lexical_score", func(t *testing.T) {
+		ranked := ranker.Rank(opening.RankRequest{Query: "check config.go", NowMs: nowMs}, cands)
+		var cfgScore, padScore float64
+		for _, it := range ranked {
+			if it.ID == "n_cfg_bar" {
+				cfgScore = it.Score
+			} else if it.ID == "n_pad_01" {
+				padScore = it.Score
+			}
+		}
+		if cfgScore <= padScore+1.0 {
+			t.Fatalf("expected bare config.go match to retain lexical ranking boost: n_cfg_bar=%.4f vs n_pad_01=%.4f", cfgScore, padScore)
+		}
+	})
+
+	t.Run("index_ts_does_not_score_index_tsx", func(t *testing.T) {
+		ranked := ranker.Rank(opening.RankRequest{Query: "edit index.ts", NowMs: nowMs}, cands)
+		var tsxScore, srvScore float64
+		for _, it := range ranked {
+			if it.ID == "n_idx_tsx" {
+				tsxScore = it.Score
+			} else if it.ID == "n_srv_beta" {
+				srvScore = it.Score // same timestamp as n_idx_tsx, unrelated content
+			}
+		}
+		if tsxScore != srvScore {
+			t.Fatalf("index.ts must not match index.tsx: n_idx_tsx=%.6f vs unrelated same-ts n_srv_beta=%.6f", tsxScore, srvScore)
+		}
+	})
+}

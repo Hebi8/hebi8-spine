@@ -253,10 +253,10 @@ func parseIntentQuery(clean string, lexMap map[string][]string) parsedQuery {
 		// Check if raw span is a file path or code file name.
 		if isPathOrFileToken(tok) {
 			addFeature(queryFeature{text: lower, kind: qTokPath, lexGroup: -1})
-			// Also extract distinctive basename (e.g., "rank.go") if path has '/'.
+			// Also extract distinctive basename (e.g., "rank.go"), skipping generic names like "config.go".
 			if idx := strings.LastIndexByte(lower, '/'); idx >= 0 && idx+1 < len(lower) {
 				base := lower[idx+1:]
-				if len(base) >= 4 && !genericPathSegments[base] {
+				if len(base) >= 4 && !genericPathSegments[base] && !genericFileBasenames[base] {
 					addFeature(queryFeature{text: base, kind: qTokPath, lexGroup: -1})
 				}
 			}
@@ -715,6 +715,18 @@ func isCJKIntentRune(r rune) bool {
 var genericPathSegments = map[string]bool{
 	"src": true, "pkg": true, "internal": true, "cmd": true, "lib": true,
 	"app": true, "bin": true, "doc": true, "docs": true, "test": true, "tests": true,
+}
+
+var genericFileBasenames = map[string]bool{
+	"config.go": true, "main.go": true, "server.go": true, "types.go": true,
+	"handler.go": true, "client.go": true, "store.go": true, "model.go": true,
+	"models.go": true, "util.go": true, "utils.go": true, "helper.go": true,
+	"helpers.go": true, "doc.go": true, "init.go": true, "version.go": true,
+	"index.ts": true, "index.tsx": true, "index.js": true, "app.ts": true,
+	"app.tsx": true, "app.js": true, "readme.md": true, "agents.md": true,
+	"claude.md": true, "focus.md": true, "makefile": true, "dockerfile": true,
+	"go.mod": true, "go.sum": true, "go.work": true, "package.json": true,
+	"tsconfig.json": true, "cargo.toml": true,
 }
 
 var englishStopwords = map[string]bool{
